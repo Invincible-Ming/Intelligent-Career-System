@@ -48,19 +48,30 @@ def relevant_excerpt(text: str, query: str) -> str:
     return text[start:start + limit]
 
 
-def validate_media_url(url: str) -> None:
-    """Do not turn signed media links into an arbitrary outbound HTTP client."""
+def _trusted_media_url(url: str) -> None:
+    """来源白名单与协议/端口校验，不做 DNS 查询。"""
     parts = urlsplit(url)
     host = (parts.hostname or "").lower()
     trusted = host.endswith((".myqcloud.com", ".qq.com"))
     if parts.scheme != "https" or not trusted or parts.port not in (None, 443):
         raise FetchBlocked("ima 原文地址不属于受信内容域名")
+    if parts.username or parts.password:
+        raise FetchBlocked("不允许携带凭据的地址")
+
+
+def validate_media_url(url: str) -> None:
+    """独立校验入口（脚本、测试用）：白名单 + 解析结果必须为公网地址。"""
+    _trusted_media_url(url)
     _check_url(url)
 
 
 def media_targets(url: str) -> list[tuple[str, dict[str, str], dict[str, str]]]:
-    """校验来源后返回按已校验 IP 绑定的请求候选；HTTPS 证书仍按原主机名校验。"""
-    validate_media_url(url)
+    """校验来源后返回按已校验 IP 绑定的请求候选；HTTPS 证书仍按原主机名校验。
+
+    解析只做一次：`pinned_variants` 内部同时完成静态校验与公网地址校验，
+    这里不必再调用 `validate_media_url`，否则同一域名会被解析两次。
+    """
+    _trusted_media_url(url)
     return pinned_variants(url)
 
 

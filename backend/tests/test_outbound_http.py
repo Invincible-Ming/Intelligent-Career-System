@@ -85,6 +85,33 @@ async def test_fetch_page_text_connects_to_validated_ip(monkeypatch):
 
 
 @pytest.mark.anyio
+async def test_fetch_resolves_dns_once_per_hop(monkeypatch):
+    calls = []
+
+    def resolve(host, port, **kwargs):
+        calls.append(host)
+        return addrinfo(PUBLIC_IP)
+
+    def handler(request):
+        return httpx.Response(200, text="<html><body>正文</body></html>",
+                              headers={"content-type": "text/html"})
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    monkeypatch.setattr(web_fetch.httpx, "AsyncClient",
+                        lambda *args, **kwargs: REAL_CLIENT(transport=httpx.MockTransport(handler)))
+    await web_fetch.fetch_page_text("https://example.com/a")
+    assert calls == ["example.com"]        # 首跳只解析一次，不再重复校验
+
+
+@pytest.mark.anyio
+async def test_fetch_rejects_non_http_and_credential_urls(monkeypatch):
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: addrinfo(PUBLIC_IP))
+    for url in ("ftp://example.com/a", "https://user:password@example.com/a"):
+        with pytest.raises(web_fetch.FetchBlocked):
+            await web_fetch.fetch_page_text(url)
+
+
+@pytest.mark.anyio
 async def test_redirect_to_private_literal_ip_is_blocked(monkeypatch):
     fake_resolver(monkeypatch)
 

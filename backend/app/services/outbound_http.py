@@ -41,8 +41,8 @@ def resolve_public_ips(host: str, port: int) -> list[str]:
     return ips
 
 
-def validate_url(url: str) -> None:
-    """协议、端口、凭据与解析结果的基础校验（不建立连接）。"""
+def _validate_parts(url: str) -> None:
+    """协议、端口、凭据与主机名的静态校验；不做 DNS 查询。"""
     parts = urlsplit(url)
     if parts.scheme not in ALLOWED_SCHEMES:
         raise OutboundBlocked("仅支持 http/https 地址")
@@ -52,15 +52,24 @@ def validate_url(url: str) -> None:
         raise OutboundBlocked("不允许携带凭据的地址")
     if not parts.hostname:
         raise OutboundBlocked("地址无效")
+
+
+def validate_url(url: str) -> None:
+    """协议、端口、凭据与解析结果的基础校验（不建立连接）。"""
+    parts = urlsplit(url)
+    _validate_parts(url)
     resolve_public_ips(parts.hostname, parts.port or (443 if parts.scheme == "https" else 80))
 
 
 def pinned_variants(url: str) -> list[tuple[str, dict[str, str], dict[str, str]]]:
-    """把 URL 的主机名换成已校验 IP，返回每个 IP 一个候选。
+    """校验并把 URL 的主机名换成已校验 IP，返回每个 IP 一个候选。
 
+    单次调用即完成静态校验与一次 DNS 解析，调用方不必再单独 `validate_url`，
+    否则同一个域名会被重复解析、平白拉长首跳延迟。
     每项为 `(替换后的 URL, 额外请求头, httpx 扩展)`；扩展里的 `sni_hostname`
     让 TLS 握手与证书校验仍针对原主机名。调用方按顺序尝试，连接失败换下一个 IP。
     """
+    _validate_parts(url)
     parts = urlsplit(url)
     host = parts.hostname or ""
     port = parts.port or (443 if parts.scheme == "https" else 80)

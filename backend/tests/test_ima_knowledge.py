@@ -159,6 +159,25 @@ def test_media_url_restrictions(url):
         validate_media_url(url)
 
 
+def test_media_targets_resolves_the_host_once(monkeypatch):
+    import socket
+
+    from app.services.ima_service import media_targets
+
+    calls = []
+
+    def resolve(host, port, **kwargs):
+        calls.append(host)
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("93.184.216.34", port or 443))]
+
+    monkeypatch.setattr("app.services.outbound_http.socket.getaddrinfo", resolve)
+    [(target, headers, extensions)] = media_targets("https://docs.ima.myqcloud.com/a.txt")
+    assert calls == ["docs.ima.myqcloud.com"]      # 校验与绑定共用一次解析
+    assert target == "https://93.184.216.34/a.txt"
+    assert headers["Host"] == "docs.ima.myqcloud.com"
+    assert extensions["sni_hostname"] == "docs.ima.myqcloud.com"
+
+
 @pytest.mark.anyio
 async def test_remote_empty_library_is_searchable_without_local_documents(ima_config):
     session = MagicMock()

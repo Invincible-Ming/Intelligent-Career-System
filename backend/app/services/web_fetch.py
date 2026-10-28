@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 from urllib.parse import urljoin, urlsplit
 
 import httpx
@@ -38,9 +39,13 @@ def _check_url(url: str) -> None:
 
 
 async def _send_pinned(client: httpx.AsyncClient, url: str) -> httpx.Response:
-    """把连接固定到已校验 IP：Host 头与 TLS SNI 仍用原主机名，逐个 IP 尝试。"""
+    """校验地址并把连接固定到已校验 IP：Host 头与 TLS SNI 仍用原主机名。
+
+    校验与解析都在 pinned_variants 内一次完成，放到线程里跑：
+    getaddrinfo 是同步调用，直接放在事件循环里会阻塞其他请求。
+    """
     try:
-        variants = pinned_variants(url)
+        variants = await asyncio.to_thread(pinned_variants, url)
     except OutboundBlocked as exc:
         raise FetchBlocked(str(exc)) from exc
     last_error: Exception | None = None
@@ -56,7 +61,6 @@ async def _send_pinned(client: httpx.AsyncClient, url: str) -> httpx.Response:
 
 async def fetch_page_text(url: str, *, max_chars: int = 8000) -> str:
     """抓取网页正文（去脚本/样式），超长截断。重定向逐跳重新校验。"""
-    _check_url(url)
     current = url
     async with httpx.AsyncClient(
         follow_redirects=False, timeout=FETCH_TIMEOUT, trust_env=False,
@@ -66,7 +70,7 @@ async def fetch_page_text(url: str, *, max_chars: int = 8000) -> str:
         links: list[str] = []
         html = ""
         for _ in range(MAX_REDIRECTS):
-            _check_url(current)
+            # 每一跳都在 _send_pinned 内重新校验并固定 IP，重定向目标不会被放过。
             resp = await _send_pinned(client, current)
             try:
                 if resp.status_code in (301, 302, 303, 307, 308):
