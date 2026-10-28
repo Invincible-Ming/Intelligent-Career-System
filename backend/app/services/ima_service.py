@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from app.core.config import settings
+from app.services.outbound_http import pinned_variants
 from app.services.web_fetch import FetchBlocked, _check_url
 
 logger = logging.getLogger(__name__)
@@ -56,9 +58,18 @@ def validate_media_url(url: str) -> None:
     _check_url(url)
 
 
+def media_targets(url: str) -> list[tuple[str, dict[str, str], dict[str, str]]]:
+    """校验来源后返回按已校验 IP 绑定的请求候选；HTTPS 证书仍按原主机名校验。"""
+    validate_media_url(url)
+    return pinned_variants(url)
+
+
 class ImaService:
     def __init__(self) -> None:
         self._client: httpx.AsyncClient | None = None
+        # 知识库元信息缓存：成功与失败都缓存，避免状态接口每次都等一次远端。
+        self._library_cache: tuple[float, dict] | None = None
+        self._library_failure: tuple[float, str] | None = None
 
     @property
     def client(self) -> httpx.AsyncClient:
@@ -117,7 +128,30 @@ class ImaService:
         except (httpx.HTTPError, ValueError, TypeError) as exc:
             raise ImaUnavailable("ima 服务暂时不可用，请稍后重试") from exc
 
-    async def library_info(self) -> dict:
+    async def library_info(self, *, refresh: bool = False) -> dict:
+        """知识库元信息，缓存 IMA_LIBRARY_CACHE_TTL 秒，失败结果同样缓存。
+
+        启动自检与 /api/knowledge/status 共用这份缓存：进入知识库设置页不会每次都
+        承担一次最长 IMA_TIMEOUT 的远端等待，ima 抖动时也快速返回同一原因。
+        """
+        now = time.monotonic()
+        ttl = settings.IMA_LIBRARY_CACHE_TTL
+        if not refresh and ttl > 0:
+            if self._library_cache and now - self._library_cache[0] < ttl:
+                return dict(self._library_cache[1])
+            if self._library_failure and now - self._library_failure[0] < ttl:
+                raise ImaUnavailable(self._library_failure[1])
+        try:
+            info = await self._fetch_library_info()
+        except ImaUnavailable as exc:
+            self._library_cache = None
+            self._library_failure = (now, str(exc))
+            raise
+        self._library_cache = (now, info)
+        self._library_failure = None
+        return dict(info)
+
+    async def _fetch_library_info(self) -> dict:
         identifier = self._library_id()
         data = await self._post("get_knowledge_base", {"ids": [identifier]})
         infos = data.get("infos") or {}
@@ -142,6 +176,7 @@ class ImaService:
                 "is_end": bool(data.get("is_end", True)), "next_cursor": data.get("next_cursor", "")}
 
     async def search(self, *, query: str, owner_id: str, top_k: int) -> list[dict[str, Any]]:
+        """只返回候选与搜索摘要，不下载原文；入选名单确定后再调用 hydrate()。"""
         # A valid application user is mandatory even though this library is shared.
         owner_id = str(uuid.UUID(owner_id))
         query = query.strip()
@@ -154,7 +189,6 @@ class ImaService:
         results: list[dict] = []
         seen: set[str] = set()
         cursor = ""
-        fetched = 0
         for _ in range(2):
             data = await self._post("search_knowledge", {
                 "query": query, "knowledge_base_id": self._library_id(), "cursor": cursor,
@@ -166,24 +200,18 @@ class ImaService:
                 seen.add(media_id)
                 title = str(item.get("title", "未命名资料"))[:300]
                 content = plain_text(str(item.get("highlight_content") or ""))
-                evidence = "search_excerpt"
-                if not content and fetched < settings.IMA_MAX_SOURCES:
-                    fetched += 1
-                    try:
-                        content = await self._media_content(media_id=media_id, owner_id=owner_id, query=query)
-                        evidence = "original_excerpt"
-                    except Exception as exc:
-                        logger.info("ima 原文不可读取（%s），跳过无正文资料", type(exc).__name__)
-                # A title is not evidence. Never feed an unavailable document to the model as a fact.
-                if not content.strip():
-                    continue
                 rank = len(results) + 1
+                # 没有摘要的条目先保留为候选：是否值得下载原文由合并后的入选名单决定，
+                # 否则会出现“解析了却没有出现在最终结果里”的浪费。
                 results.append({
                     "document_id": f"ima:{media_id}", "document_type": "knowledge",
                     "content": f"资料标题：{title}\n{content[:settings.IMA_MAX_CONTENT_CHARS]}",
                     "score": 1.0 / rank, "source": "ima",
-                    "chunk_metadata": {"title": title, "evidence": evidence,
-                                       "score_kind": "rank", "shared_knowledge": True},
+                    "chunk_metadata": {"title": title,
+                                       "evidence": "search_excerpt" if content.strip() else "pending",
+                                       "score_kind": "rank", "shared_knowledge": True,
+                                       "media_id": media_id,
+                                       "needs_hydration": not content.strip()},
                 })
                 if len(results) >= top_k:
                     return results
@@ -192,6 +220,44 @@ class ImaService:
                 break
             cursor = next_cursor
         return results
+
+    async def hydrate(self, results: list[dict], *, query: str, owner_id: str) -> list[dict]:
+        """为最终入选的条目补正文：已有摘要的直接采用，缺摘要的按预算取原文。
+
+        A title is not evidence. 取不到正文的条目直接丢弃，绝不把标题当事实喂给模型。
+        下载次数受 IMA_MAX_SOURCES 限制，且只对合并后的入选条目生效。
+        """
+        if not results:
+            return results
+        owner_id = str(uuid.UUID(owner_id))
+        budget = settings.IMA_MAX_SOURCES
+        # 整批补正文共用一个时间预算，避免 N 条原文各自超时把一次问答拖到一分钟。
+        deadline = asyncio.get_running_loop().time() + settings.IMA_SEARCH_TIMEOUT
+        hydrated: list[dict] = []
+        for item in results:
+            metadata = dict(item.get("chunk_metadata") or {})
+            needs = metadata.pop("needs_hydration", False)
+            media_id = metadata.pop("media_id", "")
+            if needs:
+                remaining = deadline - asyncio.get_running_loop().time()
+                if not media_id or budget <= 0 or remaining <= 0:
+                    continue
+                budget -= 1
+                try:
+                    async with asyncio.timeout(remaining):
+                        content = await self._media_content(media_id=media_id, owner_id=owner_id, query=query)
+                except Exception as exc:
+                    logger.info("ima 原文不可读取（%s），跳过无正文资料", type(exc).__name__)
+                    content = ""
+                if not content.strip():
+                    continue
+                metadata["evidence"] = "original_excerpt"
+                item = {**item, "content": f"资料标题：{metadata.get('title', '未命名资料')}\n"
+                                           f"{content[:settings.IMA_MAX_CONTENT_CHARS]}"}
+            if "chunk_metadata" in item or metadata:
+                item = {**item, "chunk_metadata": metadata}
+            hydrated.append(item)
+        return hydrated
 
     async def _media_content(self, *, media_id: str, owner_id: str, query: str) -> str:
         # Called only for media returned by search in the configured library.
@@ -204,18 +270,27 @@ class ImaService:
         url = url_info.get("url", "")
         if not url:
             return ""
-        await asyncio.to_thread(validate_media_url, url)
+        # 校验来源后把连接固定到已校验 IP：Host 头与 TLS SNI 仍是原主机名。
+        targets = await asyncio.to_thread(media_targets, url)
         # A separate request prevents ima API headers from reaching object storage.
         headers = {k: str(v) for k, v in (url_info.get("headers") or {}).items()
                    if k.lower() in {"authorization", "x-cos-security-token"}}
-        async with self.client.stream("GET", url, headers=headers) as response:
-            if response.status_code != 200:
-                return ""
-            buffer = bytearray()
-            async for block in response.aiter_bytes():
-                buffer.extend(block)
-                if len(buffer) > settings.max_upload_size_bytes:
-                    raise ValueError("ima 原文超过读取大小限制")
+        buffer = bytearray()
+        for target, pinned_headers, extensions in targets:
+            try:
+                async with self.client.stream("GET", target, headers={**headers, **pinned_headers},
+                                              extensions=extensions) as response:
+                    if response.status_code != 200:
+                        return ""
+                    async for block in response.aiter_bytes():
+                        buffer.extend(block)
+                        if len(buffer) > settings.max_upload_size_bytes:
+                            raise ValueError("ima 原文超过读取大小限制")
+                break
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                buffer.clear()   # 换个 IP 重来，不保留半个响应体
+        else:
+            return ""
         extension = {1: ".pdf", 3: ".docx", 5: ".xlsx", 7: ".md", 13: ".txt"}.get(data.get("media_type"))
         if extension:
             from app.services.sandbox_client import parse_document

@@ -69,7 +69,11 @@ async def test_titles_and_denied_content_are_not_evidence(ima_config):
     service = ImaService()
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         service._client = client
-        assert await service.search(query="RAG", owner_id=str(OWNER), top_k=5) == []
+        candidates = await service.search(query="RAG", owner_id=str(OWNER), top_k=5)
+        # 候选阶段只保留标题与摘要，是否下载原文由入选名单决定。
+        assert len(candidates) == 1
+        assert candidates[0]["chunk_metadata"]["needs_hydration"] is True
+        assert await service.hydrate(candidates, query="RAG", owner_id=str(OWNER)) == []
 
 
 @pytest.mark.anyio
@@ -90,7 +94,8 @@ async def test_private_note_plaintext_is_read_after_scoped_search(ima_config):
     service = ImaService()
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         service._client = client
-        results = await service.search(query="检索", owner_id=str(OWNER), top_k=5)
+        candidates = await service.search(query="检索", owner_id=str(OWNER), top_k=5)
+        results = await service.hydrate(candidates, query="检索", owner_id=str(OWNER))
     assert "外部资料" in results[0]["content"]
     assert results[0]["chunk_metadata"]["evidence"] == "original_excerpt"
 
@@ -112,10 +117,11 @@ async def test_signed_download_does_not_receive_api_credentials_and_uses_sandbox
     parse = AsyncMock(return_value=[SimpleNamespace(text="RAG document")])
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         service._client = client
-        with patch("app.services.ima_service.validate_media_url"), patch(
+        with patch("app.services.ima_service.media_targets", lambda url: [(url, {}, {})]), patch(
             "app.services.sandbox_client.parse_document", parse,
         ):
-            results = await service.search(query="RAG", owner_id=str(OWNER), top_k=5)
+            candidates = await service.search(query="RAG", owner_id=str(OWNER), top_k=5)
+            results = await service.hydrate(candidates, query="RAG", owner_id=str(OWNER))
     assert "RAG document" in results[0]["content"]
     assert parse.await_args.kwargs["owner_id"] == OWNER
     assert parse.await_args.kwargs["extension"] == ".txt"

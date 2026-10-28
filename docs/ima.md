@@ -1,7 +1,8 @@
 # ima 知识库接入
 
-通过 `backend/.env` 的 `KNOWLEDGE_PROVIDER=ima` 切换；默认值 `milvus` 保留原有本地混合检索。
-切换后重启后端，并刷新前端。不会删除本地文件、数据库记录、Milvus Collection 或 Docker 数据卷。
+通过 `backend/.env` 的 `KNOWLEDGE_PROVIDER` 切换，取值 `milvus` / `ima` / `subscription` / `credits`，
+**代码默认是 `credits`**：按用户在知识库页面的选择路由到 ima 或本地混合检索。`milvus` 与 `ima` 是部署级
+统一开关，忽略用户选择。切换后重启后端并刷新前端。不会删除本地文件、数据库记录、Milvus Collection 或 Docker 数据卷。
 
 ## 实际能力与边界
 
@@ -10,10 +11,17 @@
 同时兼容实际响应中的 `code/msg` 和 `retcode/errmsg` 格式。
 
 `search_knowledge` 提供知识条目及可选的 `highlight_content`；它不暴露与 Milvus 等价的向量、
-相似度或 Dense/BM25 调参接口。适配器使用搜索正文摘要，摘要缺失时尝试读取原文：笔记调用
-`get_doc_content`，支持的文件通过受信内容域名下载后交给原有文档沙箱解析。
-每次检索最多两页、三份原文，默认总耗时不超过 20 秒。不自动对扫描文档执行付费 OCR。
+相似度或 Dense/BM25 调参接口。检索分两步：先只取搜索摘要参与排名，合并出最终入选名单后，
+才对缺摘要的条目读取原文——笔记调用 `get_doc_content`，支持的文件通过受信内容域名下载后交给
+原有文档沙箱解析。这样不会出现“原文下载解析完却被 `top_k` 截掉”的浪费。
+每次检索最多两页，原文获取次数受 `IMA_MAX_SOURCES` 限制，整批补正文共用一个
+`IMA_SEARCH_TIMEOUT` 预算（默认 20 秒）。不自动对扫描文档执行付费 OCR。
 只有标题、文件夹、无原文权限的条目不会冒充正文进入模型。
+
+交给模型的正文另有总预算 `KNOWLEDGE_TOTAL_CONTENT_CHARS`（默认 12000 字符，上限为聊天上下文预算）：
+命中条目按剩余预算均摊，超出部分截断并在 `chunk_metadata.truncated` 标注，不再等到模型调用时
+以“请缩短资料”报错。知识库元信息缓存 `IMA_LIBRARY_CACHE_TTL` 秒（默认 45 秒，0 表示不缓存），
+启动自检与状态接口共用同一份缓存，失败结果同样缓存以避免反复等待。
 
 因此 ima 适合减少部署和在客户端维护知识资料；需要控制召回、分块、混合检索和消融评测时，
 Milvus 模式更适合。本项目的两种模式不是同一种算法，不应直接比较其分数。
@@ -30,6 +38,7 @@ Milvus 模式更适合。本项目的两种模式不是同一种算法，不应�
 目录权限 0700，文件权限 0600。后端 `.env` 配置文件路径，不复制密钥：
 
 ```dotenv
+# 强制所有用户使用 ima；不设置或设为 credits 时由用户在知识库页面选择
 KNOWLEDGE_PROVIDER=ima
 IMA_BASE_URL=https://ima.qq.com/openapi/wiki/v1
 IMA_CLIENT_ID_FILE=/实际路径/.config/ima/client_id
@@ -39,6 +48,8 @@ IMA_TIMEOUT=8
 IMA_SEARCH_TIMEOUT=20
 IMA_MAX_SOURCES=3
 IMA_MAX_CONTENT_CHARS=6000
+IMA_LIBRARY_CACHE_TTL=45
+KNOWLEDGE_TOTAL_CONTENT_CHARS=12000
 ```
 
 系统只检索这个指定库。凭证可访问的其他个人库、订阅库不会自动公开给应用用户。

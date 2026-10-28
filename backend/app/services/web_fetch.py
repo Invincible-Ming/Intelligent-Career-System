@@ -1,23 +1,27 @@
-"""受限网页抓取：SSRF 防护 + 重定向逐跳校验 + 大小/超时限制 + 正文提取。
+"""受限网页抓取：SSRF 防护 + IP 绑定 + 重定向逐跳校验 + 大小/超时限制 + 正文提取。
 
 仅供 Agent 的网页阅读工具使用；抓取地址可能来自不可信的用户输入，
 因此按"不可信外部内容"处理：只允许公网 http/https、禁止携带凭据、
-逐跳重校验解析结果、限制大小与超时。
+逐跳重校验并把连接固定到已校验 IP、限制大小与超时。
 """
 from __future__ import annotations
 
-import ipaddress
-import socket
 from urllib.parse import urljoin, urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
 
+from app.services.outbound_http import (
+    ALLOWED_PORTS,
+    ALLOWED_SCHEMES,
+    OutboundBlocked,
+    pinned_variants,
+    validate_url,
+)
+
 MAX_REDIRECTS = 3
 MAX_BYTES = 2_000_000
 FETCH_TIMEOUT = 15.0
-ALLOWED_PORTS = {80, 443}
-ALLOWED_SCHEMES = {"http", "https"}
 USER_AGENT = "CareerSystem-Agent/1.0 (personal job-assistant; document reader)"
 
 
@@ -27,26 +31,27 @@ class FetchBlocked(Exception):
 
 def _check_url(url: str) -> None:
     """校验 URL：协议、端口、凭据，并确认解析出的 IP 均为公网地址。"""
-    parts = urlsplit(url)
-    if parts.scheme not in ALLOWED_SCHEMES:
-        raise FetchBlocked("仅支持 http/https 地址")
-    if parts.port is not None and parts.port not in ALLOWED_PORTS:
-        raise FetchBlocked("仅允许 80/443 端口")
-    if parts.username or parts.password:
-        raise FetchBlocked("不允许携带凭据的地址")
-    host = parts.hostname
-    if not host:
-        raise FetchBlocked("地址无效")
     try:
-        infos = socket.getaddrinfo(
-            host, parts.port or (443 if parts.scheme == "https" else 80),
-            proto=socket.IPPROTO_TCP)
-    except socket.gaierror as exc:
-        raise FetchBlocked("域名无法解析") from exc
-    for info in infos:
-        ip = ipaddress.ip_address(info[4][0])
-        if not ip.is_global:
-            raise FetchBlocked("禁止访问内网或保留地址")
+        validate_url(url)
+    except OutboundBlocked as exc:
+        raise FetchBlocked(str(exc)) from exc
+
+
+async def _send_pinned(client: httpx.AsyncClient, url: str) -> httpx.Response:
+    """把连接固定到已校验 IP：Host 头与 TLS SNI 仍用原主机名，逐个 IP 尝试。"""
+    try:
+        variants = pinned_variants(url)
+    except OutboundBlocked as exc:
+        raise FetchBlocked(str(exc)) from exc
+    last_error: Exception | None = None
+    for target, headers, extensions in variants:
+        request = client.build_request("GET", target, headers={"User-Agent": USER_AGENT, **headers},
+                                       extensions=extensions)
+        try:
+            return await client.send(request, stream=True)
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            last_error = exc
+    raise FetchBlocked("无法连接目标站点") from last_error
 
 
 async def fetch_page_text(url: str, *, max_chars: int = 8000) -> str:
@@ -54,19 +59,21 @@ async def fetch_page_text(url: str, *, max_chars: int = 8000) -> str:
     _check_url(url)
     current = url
     async with httpx.AsyncClient(
-        follow_redirects=False, timeout=FETCH_TIMEOUT, headers={"User-Agent": USER_AGENT},
+        follow_redirects=False, timeout=FETCH_TIMEOUT,
     ) as client:
         text = ""
         title = ""
         links: list[str] = []
+        html = ""
         for _ in range(MAX_REDIRECTS):
             _check_url(current)
-            async with client.stream("GET", current) as resp:
+            resp = await _send_pinned(client, current)
+            try:
                 if resp.status_code in (301, 302, 303, 307, 308):
                     location = resp.headers.get("location")
                     if not location:
                         raise FetchBlocked("重定向缺少目标地址")
-                    current = str(resp.url.join(location))
+                    current = urljoin(current, location)
                     continue
                 if resp.status_code >= 400:
                     raise FetchBlocked(f"网页返回错误状态 {resp.status_code}")
@@ -79,16 +86,17 @@ async def fetch_page_text(url: str, *, max_chars: int = 8000) -> str:
                     if len(buffer) >= MAX_BYTES:
                         break
                 html = bytes(buffer[:MAX_BYTES]).decode(resp.encoding or "utf-8", errors="replace")
+            finally:
+                await resp.aclose()
 
             soup = BeautifulSoup(html, "html.parser")
             for tag in soup(["script", "style", "noscript", "template", "svg"]):
                 tag.decompose()
             title = (soup.title.get_text(strip=True) if soup.title else "")[:120]
-            base = str(resp.url) if resp else current
             for anchor in soup.find_all("a", href=True):
                 if len(links) >= 15:
                     break
-                absolute = urljoin(base, anchor["href"])
+                absolute = urljoin(current, anchor["href"])
                 parts = urlsplit(absolute)
                 if parts.scheme in ALLOWED_SCHEMES and parts.hostname:
                     label = anchor.get_text(strip=True)[:60]
@@ -109,3 +117,6 @@ async def fetch_page_text(url: str, *, max_chars: int = 8000) -> str:
     if links:
         parts_out.append("页面链接：\n" + "\n".join(links))
     return "\n\n".join(parts_out)
+
+
+__all__ = ["ALLOWED_PORTS", "FetchBlocked", "fetch_page_text"]

@@ -179,6 +179,9 @@ class Settings(BaseSettings):
 
     # 检索
     RETRIEVAL_TOP_K: int = 5
+    # 单次检索交给模型的正文总预算（字符）。命中条目按剩余预算均摊正文，
+    # 超出部分截断并在元数据标注，避免 top_k × 单份上限一次性挤占上下文。
+    KNOWLEDGE_TOTAL_CONTENT_CHARS: int = 12000
 
     # ima 模式不连接 Milvus、不生成向量；本地文件仍按用户归属保存与解析。
     KNOWLEDGE_PROVIDER: Literal["milvus", "ima", "subscription", "credits"] = "credits"
@@ -191,6 +194,8 @@ class Settings(BaseSettings):
     IMA_KNOWLEDGE_BASE_ID: str = ""
     IMA_TIMEOUT: float = 8.0
     IMA_SEARCH_TIMEOUT: float = 20.0
+    # 知识库元信息缓存秒数：启动自检与状态接口共用，0 表示每次都请求远端。
+    IMA_LIBRARY_CACHE_TTL: float = 45.0
     IMA_MAX_SOURCES: int = 3
     IMA_MAX_CONTENT_CHARS: int = 6000
 
@@ -228,10 +233,14 @@ class Settings(BaseSettings):
 
         if self.IMA_TIMEOUT <= 0 or self.IMA_SEARCH_TIMEOUT <= 0:
             raise ValueError("ima 超时必须为正数")
+        if self.IMA_LIBRARY_CACHE_TTL < 0:
+            raise ValueError("ima 知识库信息缓存时间不能为负")
         if self.KNOWLEDGE_INDEX_TIMEOUT <= 0 or self.KNOWLEDGE_INDEX_MAX_CALLS < 1:
             raise ValueError("文件索引耗时和调用次数预算必须为正数")
         if not 1 <= self.IMA_MAX_SOURCES <= 5 or not 500 <= self.IMA_MAX_CONTENT_CHARS <= 12000:
             raise ValueError("ima 正文来源数应为 1～5，单份正文预算应为 500～12000 字符")
+        if not 1000 <= self.KNOWLEDGE_TOTAL_CONTENT_CHARS <= self.CHAT_CONTEXT_BUDGET:
+            raise ValueError("检索正文总预算应在 1000 字符到聊天上下文预算之间")
 
         if not Path(self.SANDBOX_RUNNER_SOCKET).is_absolute():
             raise ValueError("SANDBOX_RUNNER_SOCKET 必须是绝对路径")

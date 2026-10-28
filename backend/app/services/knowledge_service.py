@@ -42,6 +42,31 @@ def rank_local_chunks(rows, query: str, top_k: int) -> list[dict]:
     return sorted(matches, key=lambda x: x["score"], reverse=True)[:top_k]
 
 
+def fit_content_budget(results: list[dict], budget: int) -> list[dict]:
+    """按总字符预算均摊正文，短结果让出的余量留给后续条目。
+
+    只裁剪正文，不改排序与条数（预算彻底用尽时才会少返回几条），
+    被截断的条目在 chunk_metadata 标记 truncated，避免模型把半句话当完整原文引用。
+    """
+    if not results or budget <= 0:
+        return results
+    remaining = budget
+    fitted: list[dict] = []
+    for index, item in enumerate(results):
+        if remaining <= 0:
+            break
+        content = item.get("content") or ""
+        allowance = max(1, remaining // (len(results) - index))
+        if len(content) > allowance:
+            item = {**item, "content": content[:allowance],
+                    "chunk_metadata": {**(item.get("chunk_metadata") or {}), "truncated": True}}
+            remaining -= allowance
+        else:
+            remaining -= len(content)
+        fitted.append(item)
+    return fitted
+
+
 class KnowledgeService:
     async def provider(self, session, owner_id):
         if settings.KNOWLEDGE_PROVIDER not in ("subscription", "credits"):
@@ -53,6 +78,15 @@ class KnowledgeService:
 
     async def search(self, *, session, owner_id: uuid.UUID, query: str,
                      document_type: str | None = None, top_k: int = 5, strategy: str = "hybrid") -> list[dict]:
+        """检索入口：结果统一按总字符预算裁剪后再交给模型或聊天工具。"""
+        results = await self._search(
+            session=session, owner_id=owner_id, query=query,
+            document_type=document_type, top_k=top_k, strategy=strategy,
+        )
+        return fit_content_budget(results, settings.KNOWLEDGE_TOTAL_CONTENT_CHARS)
+
+    async def _search(self, *, session, owner_id: uuid.UUID, query: str,
+                      document_type: str | None = None, top_k: int = 5, strategy: str = "hybrid") -> list[dict]:
         owner_id = uuid.UUID(str(owner_id))
         query = query.strip()
         if not query or len(query) > 2000:
@@ -117,13 +151,29 @@ class KnowledgeService:
             except TimeoutError as exc:
                 raise ImaUnavailable("ima 检索超时，请稍后重试") from exc
         # Scores from two providers are not comparable. Interleave in provider rank order.
-        results = []
+        ordered = []
         for index in range(max(len(remote), len(local))):
             if index < len(remote):
-                results.append(remote[index])
+                ordered.append(remote[index])
             if index < len(local):
-                results.append(local[index])
-        return results[:top_k]
+                ordered.append(local[index])
+        # 先按名次定入选名单，再只为入选的 ima 条目取原文：
+        # 否则会出现“下载并解析了几份原文，却被 top_k 截掉”的浪费。
+        selected, reserve = ordered[:top_k], ordered[top_k:]
+        chosen_remote = [item for item in selected if item["source"] == "ima"]
+        if chosen_remote:
+            hydrated = await ima_service.hydrate(chosen_remote, query=query, owner_id=str(owner_id))
+            kept = {item["document_id"]: item for item in hydrated}
+            selected = [kept.get(item["document_id"]) if item["source"] == "ima" else item
+                        for item in selected]
+            selected = [item for item in selected if item is not None]
+            # 取不到正文的条目已被丢弃，用剩余名额补上本地命中（无需下载原文）。
+            for item in reserve:
+                if len(selected) >= top_k:
+                    break
+                if item["source"] != "ima":
+                    selected.append(item)
+        return selected[:top_k]
 
 
 knowledge_service = KnowledgeService()
