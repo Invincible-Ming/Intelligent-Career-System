@@ -99,6 +99,10 @@ python scripts/ima_kb.py export --kb ima_kb_nkxx5XK6 --folder-id folder_xxx --ou
 # 2. 本地文件批量上传到目标库（默认预演，--execute 才真正写入）
 python scripts/ima_kb.py upload ~/Downloads/agent资料
 python scripts/ima_kb.py upload ~/Downloads/agent资料 --execute --limit 20
+
+# 3. 网页/公众号文章：贴链接直接让服务端抓正文（每批最多 10 个）
+python scripts/ima_kb.py urls https://mp.weixin.qq.com/s/xxxxx
+python scripts/ima_kb.py urls --file links.txt --execute
 ```
 
 限制：`get_knowledge_list` 只返回标题、类型与文件夹（大小、摘要仅客户端可见）；

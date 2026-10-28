@@ -227,7 +227,9 @@ async def run_upload(args) -> None:
     if args.limit:
         files = files[:args.limit]
     if not files:
-        print("没有可上传的文件（支持 PDF/Word/PPT/Excel/Markdown/TXT/图片/HTML/EPUB）")
+        scanned = "、".join(str(Path(raw).expanduser()) for raw in args.paths)
+        print(f"没有可上传的文件：{scanned} 存在，但里面没有 PDF/Word/PPT/Excel/Markdown/TXT/图片/HTML/EPUB。")
+        print("订阅库资料需要先在 ima 客户端导出/下载到该目录；如果只是文章，可以用 urls 子命令直接贴链接。")
         return
     client = ImaClient()
     try:
@@ -261,6 +263,59 @@ async def run_upload(args) -> None:
         print(f"以上为预演（{len(files)} 个文件）。确认无误后加 --execute 真正写入。")
 
 
+async def run_urls(args) -> None:
+    if args.file:
+        raw = Path(args.file).expanduser().read_text(encoding="utf-8").splitlines()
+    else:
+        raw = args.urls
+    urls = [line.strip() for line in raw if line.strip() and not line.strip().startswith("#")]
+    if not urls:
+        print("没有可导入的链接：把链接一行一个写进文件，或直接作为参数传入")
+        return
+    if args.limit:
+        urls = urls[:args.limit]
+    batches = [urls[index:index + 10] for index in range(0, len(urls), 10)]
+    print(f"待导入 {len(urls)} 个链接，分 {len(batches)} 批（每批最多 10 个）→ 目标库 {args.target}")
+    if not args.execute:
+        for index, batch in enumerate(batches, 1):
+            print(f"  批次 {index}: " + "  ".join(batch))
+        print("以上为预演。确认无误后加 --execute 真正导入。")
+        return
+    client = ImaClient()
+    ok = failed = 0
+    try:
+        for index, batch in enumerate(batches, 1):
+            try:
+                data = await client.post("import_urls", {
+                    "knowledge_base_id": args.target, "folder_id": args.folder_id, "urls": batch,
+                })
+            except (ImaError, httpx.HTTPError) as exc:
+                failed += len(batch)
+                print(f"批次 {index} 失败：{type(exc).__name__}: {exc}")
+                continue
+            rows = data.get("results")
+            if isinstance(rows, dict):
+                rows = list(rows.values())
+            rows = rows or data.get("data_list") or data.get("url_list") or []
+            if not rows:
+                print(f"批次 {index} 返回无可解析结果，原始字段 {sorted(data.keys())}："
+                      f"{json.dumps(data, ensure_ascii=False)[:160]}")
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                code = row.get("ret_code", row.get("code", 0))
+                if code == 0:
+                    ok += 1
+                    print(f"  ✓ {row.get('url', '')[:90]} → {row.get('media_id', '')}")
+                else:
+                    failed += 1
+                    print(f"  ✗ {row.get('url', '')[:90]} → ret_code={code}")
+            await asyncio.sleep(0.3)
+    finally:
+        await client.close()
+    print(f"完成：成功 {ok}，失败 {failed}")
+
+
 async def main(args) -> None:
     if args.command == "export":
         client = ImaClient()
@@ -268,6 +323,8 @@ async def main(args) -> None:
             await export_tree(client, args.kb, Path(args.out), args.folder_id)
         finally:
             await client.close()
+    elif args.command == "urls":
+        await run_urls(args)
     else:
         await run_upload(args)
 
@@ -290,6 +347,14 @@ def parse_args():
                         help="不跳过同名资料（默认会跳过目标库中已存在的同名文件）")
     upload.add_argument("--dry-run", action="store_true", help="只预演，不写入（默认行为，显式写出便于脚本调用）")
     upload.add_argument("--execute", action="store_true", help="真正写入；不加则只预演")
+    urls = sub.add_parser("urls", help="把网页/公众号链接批量导入目标库（服务端抓正文）")
+    urls.add_argument("urls", nargs="*", help="链接列表")
+    urls.add_argument("--file", default="", help="从文本文件读取链接，一行一个")
+    urls.add_argument("--target", default=settings.IMA_KNOWLEDGE_BASE_ID, help="目标知识库 ID")
+    urls.add_argument("--folder-id", default="", help="目标文件夹 ID，留空为根目录")
+    urls.add_argument("--limit", type=int, default=0, help="最多导入多少个链接")
+    urls.add_argument("--execute", action="store_true", help="真正写入；不加则只预演")
+
     parsed = parser.parse_args()
     if getattr(parsed, "command", "") == "upload" and parsed.dry_run:
         parsed.execute = False
