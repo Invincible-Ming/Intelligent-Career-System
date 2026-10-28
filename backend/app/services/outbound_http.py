@@ -27,11 +27,15 @@ def resolve_public_ips(host: str, port: int) -> list[str]:
         raise OutboundBlocked("域名无法解析") from exc
     ips: list[str] = []
     for info in infos:
-        ip = str(ipaddress.ip_address(info[4][0]))
-        if not ipaddress.ip_address(ip).is_global:
+        try:
+            address = ipaddress.ip_address(info[4][0])
+        except ValueError as exc:   # 例如带 %scope 的 IPv6 链路本地地址
+            raise OutboundBlocked("地址无效") from exc
+        if not address.is_global:
             raise OutboundBlocked("禁止访问内网或保留地址")
-        if ip not in ips:
-            ips.append(ip)
+        text = str(address)
+        if text not in ips:
+            ips.append(text)
     if not ips:
         raise OutboundBlocked("域名无法解析")
     return ips

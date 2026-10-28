@@ -59,7 +59,7 @@ async def fetch_page_text(url: str, *, max_chars: int = 8000) -> str:
     _check_url(url)
     current = url
     async with httpx.AsyncClient(
-        follow_redirects=False, timeout=FETCH_TIMEOUT,
+        follow_redirects=False, timeout=FETCH_TIMEOUT, trust_env=False,
     ) as client:
         text = ""
         title = ""

@@ -32,6 +32,19 @@ def test_private_resolution_is_rejected(monkeypatch):
         resolve_public_ips("example.com", 443)
 
 
+def test_unparsable_address_is_rejected(monkeypatch):
+    # 解析器返回无法识别的内容时按地址无效处理，不能把 ValueError 漏成 500。
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: addrinfo("300.300.300.300"))
+    with pytest.raises(OutboundBlocked, match="地址无效"):
+        resolve_public_ips("example.com", 443)
+
+
+def test_scoped_ipv6_is_rejected(monkeypatch):
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: addrinfo("fe80::1%en0"))
+    with pytest.raises(OutboundBlocked, match="内网"):
+        resolve_public_ips("example.com", 443)
+
+
 def test_pinned_variants_keep_host_header_and_sni(monkeypatch):
     fake_resolver(monkeypatch)
     [(target, headers, extensions)] = pinned_variants("https://example.com/a?b=1")
