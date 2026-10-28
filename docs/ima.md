@@ -16,6 +16,8 @@
 原有文档沙箱解析。这样不会出现“原文下载解析完却被 `top_k` 截掉”的浪费。
 每次检索最多两页，原文获取次数受 `IMA_MAX_SOURCES` 限制，整批补正文共用一个
 `IMA_SEARCH_TIMEOUT` 预算（默认 20 秒）。不自动对扫描文档执行付费 OCR。
+原文不可读取时，先用剩余本地正文或远端摘要补位；仍有空位才尝试其他原文，
+初选与补位共用原文获取次数和截止时间，不会因补位重置预算。
 只有标题、文件夹、无原文权限的条目不会冒充正文进入模型。
 
 交给模型的正文另有总预算 `KNOWLEDGE_TOTAL_CONTENT_CHARS`（默认 12000 字符，上限为聊天上下文预算）：
@@ -82,6 +84,25 @@ python scripts/check_ima.py --query RAG
 
 空库可以正常连接，但没有正文可用于问答。部分订阅库能搜索到条目，却可能没有读取原文的权限；
 不能因搜索接口成功就认定原文读取或语义召回质量已经验证。
+
+## 批量导出与上传（scripts/ima_kb.py）
+
+跨知识库直接复制资料不被 ima 支持：`add_knowledge` 传入其他库的 `media_id` 返回
+`220030 权限不足`（OpenAPI 与个人账号 MCP 都一样），订阅库条目的 `get_media_info`
+同样 220030。因此正文只能由 ima 客户端导出后重新上传，脚本负责清单与批量写入。
+
+```bash
+cd backend
+# 1. 只读导出清单（整库递归，或 --folder-id 指定文件夹）
+python scripts/ima_kb.py export --kb ima_kb_nkxx5XK6 --folder-id folder_xxx --out /tmp/sub.csv
+
+# 2. 本地文件批量上传到目标库（默认预演，--execute 才真正写入）
+python scripts/ima_kb.py upload ~/Downloads/agent资料
+python scripts/ima_kb.py upload ~/Downloads/agent资料 --execute --limit 20
+```
+
+限制：`get_knowledge_list` 只返回标题、类型与文件夹（大小、摘要仅客户端可见）；
+上传占用目标库配额；ima 未提供删除接口，写入后只能在客户端手动删除，预演确认后再 `--execute`。
 
 ## Docker 保留项与回退
 
