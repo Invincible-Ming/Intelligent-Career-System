@@ -12,7 +12,9 @@ LOCAL_TZ = timezone(timedelta(hours=8))
 KIND_NAMES = {"initial": "初始赠送", "checkin": "每日签到", "usage": "模型调用"}
 STATUS_NAMES = {"pending": "预留中", "settled": "已结算", "released": "已退回预留"}
 OPERATIONS = {"/api/chat/completions": "智能对话（含摘要与意图识别）", "knowledge_index": "文件索引",
-              "/api/documents/upload": "文档识别", "/api/match": "岗位匹配", "evaluation": "评测"}
+              "/api/documents/upload": "文档识别", "/api/match": "岗位匹配",
+              "/api/interview": "面试准备", "/api/learning-plan": "学习计划",
+              "evaluation": "评测", "admin_grant": "管理员发放"}
 
 
 def operation_name(value):
