@@ -60,6 +60,9 @@ class Settings(BaseSettings):
     CREDITS_DAILY_CHECKIN_POINTS: int = Field(default=10, ge=0, le=1000000)
     # 1000 单位 = 1 积分；默认每 Token 扣 1 单位，避免逐次向上取整多扣分。
     CREDITS_UNITS_PER_TOKEN: int = Field(default=1, ge=1, le=1000000)
+    # 积分结算（含钱包行锁）的独立预算：超时保留 pending 记录，由过期回收补偿，
+    # 既不能让请求无限等待，也不能把失败当成功扣费。
+    CREDIT_SETTLE_TIMEOUT: float = Field(default=15.0, gt=0, le=120)
     API_REQUESTS_PER_MINUTE: int = 120
     AUTH_REQUESTS_PER_MINUTE: int = 30
     GENERATION_REQUESTS_PER_MINUTE: int = 10

@@ -146,5 +146,7 @@ F03（调用预算重复计数）、F04（积分结算无独立截止时间）�
 | 编号 | 状态 | 处理方式 |
 |---|---|---|
 | F05 | 已修复 | 新增 `app/services/outbound_http.py`：解析一次、确认所有结果为公网地址后，把连接固定到该 IP（`Host` 头与 `sni_hostname` 保留原主机名，证书仍按主机名校验），堵住校验后再次解析的时窗。`web_fetch.fetch_page_text` 与 ima 签名原文下载都改走该路径，重定向仍逐跳重新校验；连接失败按解析出的多个 IP 依次重试。`tests/test_outbound_http.py` 覆盖私网解析拒绝、Host/SNI 保持、重定向到私网地址被拦截 |
+| F03 | 已修复 | 回调只挂在模型实例上（`get_chat_mcp_agent` 的 `callbacks=[ModelBudgetCallback(), CreditModelCallback()]`），新增 `chat_agent_config()` 只携带 `recursion_limit`，`chat_api` 两处调用改用它，不再重复传 `ModelBudgetCallback`。`tests/test_budget_and_settlement.py` 验证一次模型请求只计一次，并保留“重复挂载会计两次”的回归说明 |
+| F04 | 已修复 | `ModelCharge.finish()` 拆出 `_settle_with_budget()`：结算带独立的 `CREDIT_SETTLE_TIMEOUT`（默认 15 秒），超时取消结算任务并保留 pending 记录交 `release_expired` 回收，不把失败当成功扣费；取消路径同样受该预算约束。结算事务追加 `SET LOCAL lock_timeout = '5s'`，避免钱包行锁无限等待。`tests/test_budget_and_settlement.py` 覆盖超时有界与取消后仍完成结算 |
 
-F03（调用预算重复计数）、F04（积分结算无独立截止时间）仍待处理。
+F01/F02/F03/F04/F05/F06 全部处理完毕。

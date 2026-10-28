@@ -984,6 +984,15 @@ def get_chat_agent_tools(*, owner_id: str | None = None):
     return tools
 
 
+def chat_agent_config(*, recursion_limit: int = 24) -> dict:
+    """对话 Agent 的调用配置。
+
+    预算与积分回调已经挂在模型实例上（见 get_chat_mcp_agent），这里再传 callbacks
+    会让同一次模型请求触发两份计数（F03：一次请求消耗两次调用预算）。
+    """
+    return {"recursion_limit": recursion_limit}
+
+
 def get_chat_mcp_agent(*, temperature: float | None = None, owner_id: str | None = None):
     """
     提供给通用对话接口使用（如 app/api/chat_api.py）。

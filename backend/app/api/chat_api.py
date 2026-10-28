@@ -14,10 +14,10 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agents.workflow import get_chat_agent_tools, get_chat_mcp_agent
+from app.agents.workflow import chat_agent_config, get_chat_agent_tools, get_chat_mcp_agent
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal, engine, get_db
-from app.core.limits import BudgetExceeded, ModelBudgetCallback, bound_history, message_cost
+from app.core.limits import BudgetExceeded, bound_history, message_cost
 from app.core.prompts import CHAT_SYSTEM_PROMPT as SYSTEM_PROMPT
 from app.core.prompts import SUMMARY_SYSTEM_PROMPT, current_assessment_date, prompt_data, temporal_context
 from app.security.auth import CurrentUser
@@ -310,9 +310,7 @@ async def _prepare_chat_response(request: ChatRequest, user, session):
                                      headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'})
         if tools:
             agent = get_chat_mcp_agent(temperature=request.temperature, owner_id=str(user.id))
-            result = await agent.ainvoke({'messages': messages},
-                                         config={'callbacks': [ModelBudgetCallback()],
-                                                 'recursion_limit': 24})
+            result = await agent.ainvoke({'messages': messages}, config=chat_agent_config())
             content = ''
             for msg in reversed(result.get('messages', [])):
                 if getattr(msg, 'type', '') == 'ai' and getattr(msg, 'content', ''):
@@ -374,7 +372,7 @@ async def stream_chat_with_persistence(*, owner_id, conversation_id, messages, t
             yield intent_event(conversation_id, intent_analysis, user_message_id)
         if tools:
             agent = get_chat_mcp_agent(temperature=temperature, owner_id=str(owner_id))
-            config = {'callbacks': [ModelBudgetCallback()], 'recursion_limit': 24}
+            config = chat_agent_config()
             async for chunk in agent.astream({'messages': messages}, config=config, stream_mode='updates'):
                 for update in chunk.values():
                     if not isinstance(update, dict):

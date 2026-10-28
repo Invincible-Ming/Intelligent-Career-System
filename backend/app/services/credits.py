@@ -204,6 +204,9 @@ class ModelCharge:
         if self.entry_id is None:
             return
         async with AsyncSessionLocal() as session:
+            # 结算要给钱包行加锁：锁等待必须有上限，否则请求已被取消仍会挂在这里。
+            # 超时会回滚，pending 记录由 release_expired 的过期回收处理。
+            await session.execute(text("SET LOCAL lock_timeout = '5s'"))
             wallet = (await session.execute(select(CreditWallet).where(
                 CreditWallet.user_id == self.owner_id).with_for_update())).scalar_one()
             entry = await session.get(CreditEntry, self.entry_id)
@@ -233,14 +236,32 @@ class ModelCharge:
             entry.balance_after_units = wallet.balance_units
             await session.commit()
 
+    async def _settle_with_budget(self) -> None:
+        """结算带独立预算：超时只留下 pending 记录，不把失败当成功扣费。"""
+        task = asyncio.create_task(self.settle())
+        try:
+            await asyncio.wait_for(asyncio.shield(task), settings.CREDIT_SETTLE_TIMEOUT)
+        except TimeoutError:
+            task.cancel()
+            with anyio.CancelScope(shield=True):
+                await asyncio.gather(task, return_exceptions=True)
+            logger.warning("积分结算超过 %.0f 秒，保留待结算记录等待过期回收：entry_id=%s",
+                           settings.CREDIT_SETTLE_TIMEOUT, self.entry_id)
+        except asyncio.CancelledError:
+            task.cancel()
+            with anyio.CancelScope(shield=True):
+                await asyncio.gather(task, return_exceptions=True)
+            raise
+
     async def finish(self):
-        # Settle partial streams even when the surrounding AnyIO/asyncio task was cancelled.
+        # Settle partial streams even when the surrounding AnyIO/asyncio task was cancelled,
+        # but never without a deadline: cancellation must not turn into an unbounded wait.
         with anyio.CancelScope(shield=True):
-            task = asyncio.create_task(self.settle())
+            task = asyncio.create_task(self._settle_with_budget())
             try:
                 await asyncio.shield(task)
             except asyncio.CancelledError:
-                await task
+                await asyncio.shield(task)
                 raise
 
 
