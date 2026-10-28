@@ -192,19 +192,38 @@ async def upload_file(client: ImaClient, path: Path, knowledge_base_id: str, fol
     return str(added.get("media_id") or media_id)
 
 
-def collect_files(targets: list[str]) -> list[Path]:
+def collect_files(targets: list[str]) -> tuple[list[Path], list[str], int]:
+    """返回（可上传文件、不存在的路径、不支持的后缀数量）。"""
     files: list[Path] = []
+    missing: list[str] = []
+    unsupported = 0
     for raw in targets:
         path = Path(raw).expanduser()
-        if path.is_dir():
-            files.extend(x for x in sorted(path.rglob("*")) if x.is_file() and x.suffix.lower() in MEDIA_TYPES)
-        elif path.is_file() and path.suffix.lower() in MEDIA_TYPES:
-            files.append(path)
-    return files
+        if not path.exists():
+            missing.append(raw)
+            continue
+        candidates = sorted(path.rglob("*")) if path.is_dir() else [path]
+        for item in candidates:
+            if not item.is_file():
+                continue
+            if item.suffix.lower() in MEDIA_TYPES:
+                files.append(item)
+            else:
+                unsupported += 1
+    return files, missing, unsupported
 
 
 async def run_upload(args) -> None:
-    files = collect_files(args.paths)
+    files, missing, unsupported = collect_files(args.paths)
+    for raw in missing:
+        print(f"路径不存在：{Path(raw).expanduser()}")
+    if missing and not files:
+        print("请先把 ima 客户端导出的文件放到上述目录，再执行本命令。"
+              "（ima 不允许跨库复制，订阅库正文只能先导出成本地文件）")
+        return
+    if unsupported:
+        print(f"已忽略 {unsupported} 个不支持的文件类型"
+              "（支持 PDF/Word/PPT/Excel/Markdown/TXT/图片/HTML/EPUB）")
     if args.limit:
         files = files[:args.limit]
     if not files:
@@ -219,7 +238,7 @@ async def run_upload(args) -> None:
     ok = skipped = failed = 0
     try:
         for index, path in enumerate(files, 1):
-            if args.skip_existing and path.name in existing:
+            if not args.allow_duplicate and path.name in existing:
                 skipped += 1
                 print(f"[{index}/{len(files)}] 跳过（同名已存在）：{path.name}")
                 continue
@@ -267,9 +286,13 @@ def parse_args():
     upload.add_argument("--target", default=settings.IMA_KNOWLEDGE_BASE_ID, help="目标知识库 ID")
     upload.add_argument("--folder-id", default="", help="目标文件夹 ID，留空为根目录")
     upload.add_argument("--limit", type=int, default=0, help="最多处理多少个文件")
-    upload.add_argument("--skip-existing", action="store_true", default=True, help="跳过同名资料（默认开启）")
+    upload.add_argument("--allow-duplicate", action="store_true",
+                        help="不跳过同名资料（默认会跳过目标库中已存在的同名文件）")
+    upload.add_argument("--dry-run", action="store_true", help="只预演，不写入（默认行为，显式写出便于脚本调用）")
     upload.add_argument("--execute", action="store_true", help="真正写入；不加则只预演")
     parsed = parser.parse_args()
+    if getattr(parsed, "command", "") == "upload" and parsed.dry_run:
+        parsed.execute = False
     if parsed.command == "export" and not parsed.kb:
         parsed.kb = settings.IMA_KNOWLEDGE_BASE_ID
     return parsed
