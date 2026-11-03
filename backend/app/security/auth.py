@@ -46,6 +46,22 @@ def token_hash(token):
     return hashlib.sha256(token.encode()).hexdigest()
 
 
+def rate_limit_message(key, ceiling, remaining):
+    """Distinguish UI traffic from generation quotas without exposing internal bucket keys."""
+    category = key.split(":", 1)[0]
+    if category == "api":
+        return f"接口请求过于频繁（每分钟最多 {ceiling} 次），请在 {remaining} 秒后重试"
+    if category == "generation-minute":
+        return f"本分钟的生成、上传或检索次数已达到上限（{ceiling} 次），请在 {remaining} 秒后重试"
+    if category == "generation-day":
+        return f"今日的生成、上传或检索次数已达到上限（{ceiling} 次），请在配额重置后重试"
+    if category == "generation-global-day":
+        return "系统今日的生成、上传或检索次数已达到上限，请在配额重置后重试"
+    if category in ("auth-ip", "login-name"):
+        return f"登录或注册尝试过于频繁，请在 {remaining} 秒后重试"
+    return f"请求过于频繁，请在 {remaining} 秒后重试"
+
+
 async def consume_limits(entries):
     """Atomic across users/workers, all counters roll back on a rejected request."""
     now = datetime.now(UTC)
@@ -61,7 +77,8 @@ async def consume_limits(entries):
             if (await session.execute(statement)).scalar_one_or_none() is None:
                 await session.rollback()
                 remaining = seconds - timestamp % seconds
-                raise HTTPException(429, "调用次数已达到限制，请稍后重试", headers={"Retry-After": str(remaining)})
+                raise HTTPException(429, rate_limit_message(key, ceiling, remaining),
+                                    headers={"Retry-After": str(remaining)})
         await session.commit()
 
 
@@ -83,6 +100,10 @@ async def get_current_user(request: Request,
     if user is None:
         raise HTTPException(401, "登录已过期，请重新登录", headers={"WWW-Authenticate": "Bearer"})
     request.state.user_id = user.id
+    # Admission/credit checks use short independent transactions. Release the
+    # authentication read first so concurrent requests cannot hoard the pool
+    # while waiting to borrow their second connection.
+    await session.commit()
     return user
 
 

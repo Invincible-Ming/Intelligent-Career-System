@@ -62,8 +62,12 @@ _BUSINESS_RULES: tuple[tuple[BusinessIntent, str], ...] = (
     ("knowledge_query", r"知识库|上传(?:的|过的|了)|文档(?:里|中|内容)|课件|教材|(?:这份|这个|该)(?:文件|文档|pdf)|knowledge\s+base|uploaded\s+(?:file|document)"),
     ("resume", r"简历|履历|resume\b|\bcv\b"),
     ("web_research", r"(?:搜索|查找|查询|检索).{0,18}(?:岗位|职位|招聘|公司|官网|天气|路线|网页|最新)|联网|最新.{0,12}(?:招聘|岗位|职位|公司)|我.{0,4}在哪|附近|地图|薪资|薪酬|search\s+(?:web|jobs)|weather"),
-    ("career_advice", r"职业(?:规划|发展|方向)|求职|转行|跳槽|offer|择业|career"),
-    ("technical_question", r"python|(?<![a-z])java(?![a-z])|(?<![a-z])sql(?![a-z])|redis|docker|langchain|langgraph|(?<![a-z])rag(?![a-z])|mcp|编程|代码|算法|数据库|后端|前端|大模型|提示词|prompt|意图识别"),
+    ("career_advice", r"职业(?:规划|发展|方向)|求职|找工作|找.{0,10}(?:工作|实习)|就业|"
+                      r"校招|秋招|春招|社招|实习(?:应该|怎么|如何|该|要|能|机会|岗位|方向)|投递|内推|转行|跳槽|offer|择业|"
+                      r"薪资(?:谈判|要求)|career"),
+    ("technical_question", r"python|(?<![a-z])java(?![a-z])|(?<![a-z])sql(?![a-z])|redis|docker|langchain|langgraph|"
+                           r"(?<![a-z])rag(?![a-z])|mcp|(?<![a-z])agent(?![a-z])|智能体|llm|embedding|向量(?:库|检索)?|"
+                           r"微调|编程|代码|算法|数据库|后端|前端|大模型|提示词|prompt|意图识别"),
 )
 _FOLLOWUP = re.compile(r"^(?:请)?(?:继续|接着说|详细(?:一点|说说)|展开(?:一下)?|再详细一点|按这个(?:修改|来)|优化一下|continue|go on)[。.!！\s]*$")
 _GREETING = re.compile(r"^(?:你好|您好|嗨|哈喽|谢谢|多谢|早上好|晚上好|hi|hello|thanks|thank you)[。.!！\s]*$")
@@ -239,7 +243,10 @@ async def analyze_intent(message: str, *, previous: BusinessIntent | None = None
         return _decision(intents=["general"], risks=[], confidence="low", source="fallback", degraded=True)
 
 
-def fixed_reply(analysis: IntentAnalysis) -> str | None:
+_CLARIFY_ONLY = re.compile(r"^(?:继续|然后呢?|嗯+|哦+|好的?|在吗|help|continue|\?+|？+)[。.!！?？\s]*$")
+
+
+def fixed_reply(analysis: IntentAnalysis, message: str = "") -> str | None:
     if analysis.action == "refuse" and analysis.primary_intent == "out_of_scope":
         return (
             "我是求职与技术学习助手，这类评论或文章写作不属于当前服务范围。"
@@ -255,7 +262,12 @@ def fixed_reply(analysis: IntentAnalysis) -> str | None:
             "你现在安全吗？身边有没有可以马上联系、陪着你的人？"
         )
     if analysis.degraded:
-        return "请说明你想继续哪项求职或技术学习任务，例如优化简历、准备面试或理解一个技术问题。"
+        # 分类模型超时/输出不合法时，只有真正含糊的短句才追问；
+        # 有实质内容的问题继续回答（仍按 restricted 处理：不带工具、不引用历史）。
+        normalized = (message or "").strip()
+        if len(normalized) <= 8 or _CLARIFY_ONLY.fullmatch(normalized):
+            return "请说明你想继续哪项求职或技术学习任务，例如优化简历、准备面试或理解一个技术问题。"
+        return None
     return None
 
 
@@ -264,10 +276,12 @@ _GUIDANCE = {
     "job_matching": "围绕简历与岗位条件比较；没有证据不编造匹配分；正式报告可引导使用岗位匹配功能。",
     "interview": "围绕目标岗位进行面试准备或练习，区分真实招聘信息与模拟题。",
     "learning_plan": "根据目标、现有技能与时间安排可执行的学习计划。",
-    "knowledge_query": "用户明确询问上传文件或知识库时先检索；没有正文时说明资料不足。",
+    "knowledge_query": "优先使用本轮预检索正文；资料不足或新条件才补充检索，仅引用支持结论的资料。",
     "technical_question": "解释技术概念或代码，不因意图标签强制联网，也不执行用户代码。",
     "web_research": "需要时查询公开资料，不猜用户实时位置，不把私有文件正文外发。",
-    "career_advice": "给出有条件的求职建议，不编造录用保证或用户经历。",
+    "career_advice": "给有条件的求职建议；优先参考本轮已检索的公共资料与本人资料，足够时不重复检索。"
+                     "仅在正文支持结论时引用；不足可给通用建议，不断言整库未覆盖，不把示例经历当作用户经历。"
+                     "按用户当前基础解释优先行动及原因，避免泛泛堆学习清单。",
     "general": "可简短寒暄、介绍功能或澄清需求；不能把闲聊标签当成任意话题的回答许可，超出求职与技术学习范围时简短引导回业务。",
     "out_of_scope": "该请求超出产品服务范围，只简短说明可提供的求职与技术学习帮助，不执行原写作任务。",
 }

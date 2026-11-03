@@ -7,7 +7,16 @@ deploy/mcp/secrets/*
 !deploy/mcp/secrets/.gitignore
 __pycache__/
 *.pyc
+*.pyo
 .pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+node_modules/
+.venv/
+venv/
 
 .idea/
 .DS_Store
@@ -15,4 +24,13 @@ backend/models/
 
 # 本地运行时产物
 .local/
-backend/evaluation_reports/*.html
+.langgraph_api/
+*.log
+*.log.*
+*.pid
+*.sock
+backend/evaluation_reports/
+
+# 本地知识库素材（体积大，不入库）
+knowledge_packs/
+knowledge_packs_drafts/

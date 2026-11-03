@@ -9,6 +9,7 @@ import json
 import logging
 import mimetypes
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import quote
@@ -41,23 +42,36 @@ from app.core.config import settings
 from app.core.database import AsyncSessionLocal, get_db
 from app.core.logging_setup import log_event
 from app.core.matching_policy import can_continue_unverified
-from app.core.models import AgentRun, AnalysisResult, Document, DocumentParse, UserKnowledgePreference
+from app.core.models import (
+    AgentRun,
+    AnalysisResult,
+    Document,
+    DocumentParse,
+    DocumentSearchIndex,
+    ToolAttempt,
+    ToolSession,
+    UserKnowledgePreference,
+)
 from app.core.schemas import (
     DocumentDetailResponse,
     DocumentResponse,
+    DocumentStatusResponse,
     DocumentTextResponse,
     InterviewRequest,
+    JobDescriptionCreate,
     LearningRequest,
     MatchRequest,
+    PublishDocumentRequest,
     RenameDocumentRequest,
     RunResponse,
     SearchRequest,
     SearchResult,
     UploadDocumentResponse,
 )
-from app.security.auth import CurrentUser, owned_record
-from app.services.bailian import OcrServiceError, bailian_service
+from app.security.auth import CurrentUser, owned_record, require_admin
+from app.services.bailian import ModelServiceError, OcrServiceError, bailian_service
 from app.services.bm25_service import bm25_service
+from app.services.document_access import public_document_clause, readable_document
 from app.services.document_service import DocumentConflict, DocumentNotFound, document_service
 from app.services.hybrid_search import hybrid_search_service
 from app.services.ima_service import ImaUnavailable, ima_service
@@ -67,6 +81,7 @@ from app.services.knowledge_service import knowledge_service
 from app.services.milvus_service import milvus_service
 from app.services.minio_service import minio_service
 from app.services.sandbox_client import SandboxUnavailable
+from app.services.web_fetch import FetchBlocked
 
 router = APIRouter()
 DatabaseSession = Annotated[
@@ -156,6 +171,7 @@ async def persist_match_outcome(session: AsyncSession, run: AgentRun, outcome: d
     if status == "completed" and not (outcome.get("is_valid") or outcome.get("manual_accepted") or unverified):
         raise RuntimeError("报告既未通过自动校验，也未经人工确认")
     run.status = status
+    run.error_message = None
     run.result_data = outcome if status == "paused" else report
     run.input_data = {
         **(run.input_data or {}),
@@ -189,6 +205,91 @@ def match_sse_outcome(chunk: str) -> dict | None:
 # ----------------------------------------------------------------------
 
 
+@router.post("/documents/job-description", response_model=UploadDocumentResponse, tags=["文档"])
+async def create_job_description(request: JobDescriptionCreate, user: CurrentUser,
+                                 session: DatabaseSession, response: Response):
+    """Save pasted job requirements as a private document, using the same durable queue as file uploads."""
+    try:
+        document, deduplicated = await document_service.create_job_description(
+            session=session, owner_id=user.id, company_name=request.company_name,
+            job_title=request.job_title, content=request.content)
+        if document.status == "processing" and settings.DOCUMENT_QUEUE_ENABLED:
+            response.status_code = 202
+        return UploadDocumentResponse(document=DocumentResponse.model_validate(document), deduplicated=deduplicated)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    except (SandboxUnavailable, OcrServiceError) as exc:
+        raise HTTPException(503, str(exc)) from None
+    except Exception as exc:
+        logger.error("岗位文本保存失败（%s）", type(exc).__name__)
+        raise HTTPException(503, "岗位描述暂时无法保存，请保留正文后重试") from None
+
+
+@router.put("/documents/{document_id}/content", response_model=UploadDocumentResponse, tags=["文档"])
+async def revise_job_description(document_id: uuid.UUID, request: JobDescriptionCreate,
+                                 user: CurrentUser, session: DatabaseSession, response: Response):
+    """编辑已上传的岗位描述：另存为新版本，原文档与其历史匹配记录保持不变。"""
+    try:
+        document, deduplicated = await document_service.revise_job_description(
+            session=session, owner_id=user.id, document_id=document_id,
+            company_name=request.company_name, job_title=request.job_title, content=request.content)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    except (SandboxUnavailable, OcrServiceError) as exc:
+        raise HTTPException(503, str(exc)) from None
+    except Exception as exc:
+        logger.error("岗位描述编辑失败（%s）", type(exc).__name__)
+        raise HTTPException(503, "岗位描述暂时无法保存，请保留正文后重试") from None
+    if document.status == "processing" and settings.DOCUMENT_QUEUE_ENABLED:
+        response.status_code = 202
+    return UploadDocumentResponse(document=DocumentResponse.model_validate(document), deduplicated=deduplicated)
+
+
+@router.post('/documents/batch-upload', status_code=202, tags=['文档'])
+async def batch_upload_documents(session: DatabaseSession,
+        files: Annotated[list[UploadFile], File(...)],
+        publish_when_ready: Annotated[bool, Form()] = True,
+        user=Depends(require_admin)):
+    from app.services.document_batch import validate_batch
+    from app.services.document_publication import publish_if_requested
+    if not settings.DOCUMENT_QUEUE_ENABLED or settings.KNOWLEDGE_PROVIDER != 'milvus':
+        raise HTTPException(409, '批量上传需要启用文档队列和 Milvus')
+    try:
+        total_bytes = await validate_batch(files)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    items = []
+    owner_id = user.id
+    for file in files:
+        document = None
+        try:
+            document, reused = await document_service.upload_document(
+                session=session, owner_id=owner_id, file=file, document_type='knowledge')
+            # Upload commits before workers run. Reload under lock to handle a
+            # worker finishing before the publication intent is persisted.
+            document = await session.scalar(select(Document).where(
+                Document.id == document.id, Document.owner_id == owner_id,
+            ).with_for_update().execution_options(populate_existing=True))
+            if publish_when_ready and document.visibility != 'public':
+                document.publication_requested, document.published_by = True, owner_id
+            await knowledge_index_service.enqueue_owner(session, owner_id,
+                document_id=document.id, retry_failed=True)
+            await publish_if_requested(session, document, knowledge_index_service.signature())
+            await session.commit()
+            items.append({'filename': file.filename, 'document': DocumentResponse.model_validate(document),
+                          'deduplicated': reused, 'error': None})
+        except Exception as exc:
+            await session.rollback()
+            logger.warning('批量上传单项失败：%s', type(exc).__name__)
+            items.append({'filename': file.filename, 'document': None, 'deduplicated': False,
+                          'error': str(exc) if isinstance(exc, ValueError) else '文件接收失败，请重新提交本批以重试'})
+    accepted = sum(item['document'] is not None for item in items)
+    return {'total': len(files), 'total_bytes': total_bytes, 'accepted': accepted,
+            'failed': len(files) - accepted, 'items': items}
+
+
 @router.post(
     "/documents/upload",
     response_model=UploadDocumentResponse,
@@ -202,6 +303,8 @@ async def upload_document(
             str,
             Form(max_length=50),
         ] = "knowledge",
+        original_filename: Annotated[str | None, Form(max_length=200)] = None,
+        response: Response = None,
 ) -> UploadDocumentResponse:
     """上传并解析简历、JD 或知识文档；仅 Milvus 模式生成向量。
 
@@ -215,6 +318,7 @@ async def upload_document(
             session=session,
             file=file,
             document_type=document_type,
+            original_filename=original_filename,
         )
 
         if deduplicated:
@@ -226,6 +330,8 @@ async def upload_document(
                 document_type=document_type,
             )
 
+        if response is not None and settings.DOCUMENT_QUEUE_ENABLED and document.status == "processing":
+            response.status_code = 202
         return UploadDocumentResponse(
             document=DocumentResponse.model_validate(document),
             deduplicated=deduplicated,
@@ -268,6 +374,39 @@ async def upload_document(
         ) from exc
 
 
+async def document_page(session, scope, *, page, page_size, query, document_type, public=False):
+    conditions = [scope]
+    if query:
+        conditions.append(Document.filename.ilike('%' + query.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_') + '%', escape='\\'))
+    if document_type != 'all':
+        conditions.append(Document.document_type == document_type)
+    total = await session.scalar(select(func.count()).select_from(Document).where(*conditions))
+    pages = max(1, (total + page_size - 1) // page_size)
+    page = min(page, pages)
+    ordering = Document.published_at if public else Document.created_at
+    documents = (await session.scalars(select(Document).where(*conditions)
+        .order_by(ordering.desc(), Document.id.desc()).offset((page - 1) * page_size).limit(page_size))).all()
+    return {'items': [DocumentResponse.model_validate(d) for d in documents],
+            'total': total, 'page': page, 'page_size': page_size, 'pages': pages}
+
+
+@router.get('/documents/page', tags=['文档'])
+async def own_documents_page(user: CurrentUser, session: DatabaseSession,
+        page: int = Query(1, ge=1), page_size: int = Query(12, ge=1, le=48),
+        query: str = Query('', max_length=200),
+        document_type: Literal['all', 'resume', 'job_description', 'knowledge'] = 'all'):
+    return await document_page(session, Document.owner_id == user.id, page=page,
+        page_size=page_size, query=query.strip(), document_type=document_type)
+
+
+@router.get('/knowledge/public-documents/page', tags=['知识库'])
+async def public_documents_page(user: CurrentUser, session: DatabaseSession,
+        page: int = Query(1, ge=1), page_size: int = Query(12, ge=1, le=48),
+        query: str = Query('', max_length=200)):
+    return await document_page(session, public_document_clause(), page=page,
+        page_size=page_size, query=query.strip(), document_type='knowledge', public=True)
+
+
 @router.get(
     "/documents",
     response_model=list[DocumentResponse],
@@ -287,6 +426,17 @@ async def list_documents(
     ]
 
 
+@router.get("/documents/status", response_model=list[DocumentStatusResponse], tags=["文档"])
+async def document_statuses(user: CurrentUser, session: DatabaseSession,
+                            document_ids: Annotated[list[uuid.UUID], Query(min_length=1, max_length=100)]):
+    """批量查询当前账号文件的处理状态，省去轮询时重复传输文件元数据。"""
+    rows = (await session.execute(select(
+        Document.id, Document.status, Document.processing_stage, Document.processing_attempts,
+        Document.chunk_count, Document.error_message, Document.visibility, Document.publication_requested,
+    ).where(Document.owner_id == user.id, Document.id.in_(document_ids)))).mappings().all()
+    return [DocumentStatusResponse.model_validate(row) for row in rows]
+
+
 @router.get(
     "/documents/{document_id}/text",
     response_model=DocumentTextResponse,
@@ -298,7 +448,7 @@ async def preview_document_text(
         session: DatabaseSession,
 ) -> DocumentTextResponse:
     """Read saved parse text only; never trigger parsing, OCR or model calls."""
-    document = await owned_record(session, Document, document_id, user.id)
+    document = await readable_document(session, document_id, user.id)
     if document.status != "ready":
         raise HTTPException(409, "该文档尚未就绪，暂不能预览解析文本")
     parsed = await session.get(DocumentParse, document_id)
@@ -314,7 +464,7 @@ async def preview_document_text(
 @router.get("/documents/{document_id}/download", tags=["文档"])
 async def download_original_document(user: CurrentUser, document_id: uuid.UUID, session: DatabaseSession):
     """Proxy the owned original file; never expose object keys or storage credentials."""
-    document = await owned_record(session, Document, document_id, user.id)
+    document = await readable_document(session, document_id, user.id)
     try:
         data = await minio_service.download(document.minio_object_key)
     except Exception as exc:
@@ -328,7 +478,7 @@ async def download_original_document(user: CurrentUser, document_id: uuid.UUID, 
 
 @router.get("/documents/{document_id}", response_model=DocumentDetailResponse, tags=["文档"])
 async def document_details(user: CurrentUser, document_id: uuid.UUID, session: DatabaseSession):
-    document = await owned_record(session, Document, document_id, user.id)
+    document = await readable_document(session, document_id, user.id)
     try:
         metadata = await minio_service.metadata(document.minio_object_key)
     except Exception as exc:
@@ -380,17 +530,20 @@ async def delete_document(
         user: CurrentUser,
         document_id: uuid.UUID,
         session: DatabaseSession,
+        response: Response,
 ) -> dict[str, str]:
-    """删除本地文档和原文件，按知识库配置清理向量。"""
+    """立即从资料库移除，持久化原文件和索引的后台清理请求。"""
 
     try:
-        await document_service.delete_document(
+        cleanup = await document_service.delete_document(
             owner_id=user.id,
             session=session,
             document_id=document_id,
         )
 
-        return {"message": "文档删除成功"}
+        response.status_code = 200 if cleanup == "completed" else 202
+        return {"message": "文档删除成功" if cleanup == "completed" else "文件已移除，后台正在清理原文件和索引",
+                "cleanup_status": cleanup}
 
     except DocumentConflict as exc:
         raise HTTPException(409, str(exc)) from None
@@ -426,11 +579,64 @@ async def choose_knowledge_provider(request: KnowledgeProviderChoice, user: Curr
     return {"knowledge_provider": request.provider, "queued": queued}
 
 
+@router.get('/tools/sessions/{identifier}', tags=['工具审计'])
+async def tool_session_details(identifier: uuid.UUID, session: DatabaseSession, user: CurrentUser):
+    from app.services.tool_gateway import ToolGateway
+    row = await session.scalar(select(ToolSession).where(ToolSession.id==identifier, ToolSession.owner_id==user.id))
+    if row is None:
+        raise HTTPException(404, '工具执行记录不存在或不可访问')
+    gateway = ToolGateway(user.id, scope_id=row.scope_id, scope_type=row.scope_type, web_allowed=row.web_authorized)
+    gateway.plan = row.plan or {}
+    gateway.capacity = {'attempts':row.attempts, 'web_attempts':row.web_attempts,
+                        'max_attempts':row.max_attempts, 'max_web_attempts':row.max_web_attempts}
+    gateway.halted = bool(row.blocked_code)
+    calls = (await session.scalars(select(ToolAttempt).where(ToolAttempt.session_id==row.id)
+        .order_by(ToolAttempt.created_at.desc(),ToolAttempt.id.desc()).limit(100))).all()
+    return {'id':str(row.id), 'scope_type':row.scope_type, 'scope_id':str(row.scope_id),
+        'budget':gateway.capacity, 'blocked_code':row.blocked_code, 'plan':gateway.public_plan(),
+        'calls':[{'id':str(c.id), 'tool':c.tool, 'provider':c.provider, 'status':c.status,
+            'error_code':c.error_code, 'args_sha256':c.args_hash, 'duration_ms':c.duration_ms,
+            'result_count':c.result_count, 'created_at':c.created_at} for c in reversed(calls)]}
+
+
+@router.get('/knowledge/public-documents', response_model=list[DocumentResponse], tags=['知识库'])
+async def public_knowledge_documents(user: CurrentUser, session: DatabaseSession):
+    """Read-only catalog. No private admin files or private resume/JD can enter it."""
+    rows = (await session.scalars(select(Document).where(public_document_clause())
+                                 .order_by(Document.published_at.desc(), Document.id))).all()
+    return [DocumentResponse.model_validate(row) for row in rows]
+
+
+@router.post('/documents/{document_id}/publication', response_model=DocumentResponse, tags=['知识库'])
+async def publish_knowledge_document(document_id: uuid.UUID, request: PublishDocumentRequest,
+                                     session: DatabaseSession, user=Depends(require_admin)):
+    document = await session.scalar(select(Document).where(
+        Document.id == document_id, Document.owner_id == user.id,
+    ).with_for_update())
+    if document is None:
+        raise HTTPException(404, '文件不存在或不可管理')
+    if document.document_type != 'knowledge':
+        raise HTTPException(400, '只有知识资料可以发布，简历和岗位描述始终保持私有')
+    if request.published:
+        index = await session.get(DocumentSearchIndex, document_id)
+        if document.status != 'ready' or index is None or index.status != 'ready' or index.signature != knowledge_index_service.signature():
+            raise HTTPException(409, '请等待混合检索索引准备完成后再发布')
+        if document.visibility != 'public':
+            document.visibility, document.published_at, document.published_by = 'public', datetime.now(UTC), user.id
+    else:
+        document.visibility, document.published_at = 'private', None
+    document.publication_requested = False
+    await session.commit()
+    log_event(logger, logging.INFO, '知识资料发布状态已更新', document_id=str(document.id),
+              actor_id=str(user.id), visibility=document.visibility)
+    return DocumentResponse.model_validate(document)
+
+
 @router.get("/knowledge/status", tags=["知识库"])
 async def knowledge_status(user: CurrentUser, session: DatabaseSession):
     if knowledge_provider_for(user) != "ima":
         result = {"provider": "milvus", "name": "本地知识库"}
-        if settings.KNOWLEDGE_PROVIDER in ("subscription", "credits"):
+        if settings.KNOWLEDGE_PROVIDER in ("subscription", "credits") or settings.DOCUMENT_QUEUE_ENABLED:
             result["index"] = await knowledge_index_service.status(session, user.id)
         return result
     try:
@@ -449,9 +655,29 @@ async def knowledge_items(user: CurrentUser, cursor: str = Query(default="", max
         raise HTTPException(503, str(exc)) from None
 
 
+class KnowledgeSourceRequest(BaseModel):
+    document_id: str = Field(min_length=5, max_length=500, pattern=r"^ima:")
+    query: str = Field(min_length=1, max_length=2000)
+
+
+@router.post("/knowledge/source", tags=["知识库"])
+async def knowledge_source(user: CurrentUser, request: KnowledgeSourceRequest):
+    if knowledge_provider_for(user) != "ima":
+        raise HTTPException(409, "当前使用本地知识库")
+    try:
+        return await ima_service.source_preview(
+            document_id=request.document_id, query=request.query, owner_id=str(user.id),
+        )
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from None
+    except (TimeoutError, ImaUnavailable, FetchBlocked, SandboxUnavailable):
+        raise HTTPException(503, "来源原文暂时不可读取，请稍后重试或在 ima 客户端按标题查看") from None
+
+
 @router.post("/knowledge/index/retry", tags=["知识库"])
 async def retry_knowledge_index(user: CurrentUser, session: DatabaseSession):
-    if settings.KNOWLEDGE_PROVIDER not in ("subscription", "credits") or knowledge_provider_for(user) != "milvus":
+    if ((settings.KNOWLEDGE_PROVIDER not in ("subscription", "credits") and not settings.DOCUMENT_QUEUE_ENABLED)
+            or knowledge_provider_for(user) != "milvus"):
         raise HTTPException(403, "请先在知识库页面选择混合检索")
     count = await knowledge_index_service.enqueue_owner(session, user.id, retry_failed=True)
     await session.commit()
@@ -484,6 +710,8 @@ async def search_knowledge(
 ) -> list[SearchResult]:
     """使用配置的 Embedding 模型和 Milvus 检索知识库。"""
 
+    if settings.KNOWLEDGE_PROVIDER == "milvus":
+        return await search_with_provider(session, user, request, strategy="dense")
     if settings.KNOWLEDGE_PROVIDER in ("subscription", "credits"):
         if knowledge_provider_for(user) != "milvus":
             raise HTTPException(403, "请先切换为混合检索")
@@ -530,6 +758,8 @@ async def search_knowledge_with_bm25(
 ) -> list[SearchResult]:
     """使用 BM25 进行关键词检索。"""
 
+    if settings.KNOWLEDGE_PROVIDER == "milvus":
+        return await search_with_provider(session, user, request, strategy="bm25")
     if settings.KNOWLEDGE_PROVIDER in ("subscription", "credits"):
         if knowledge_provider_for(user) != "milvus":
             raise HTTPException(403, "请先切换为混合检索")
@@ -574,7 +804,7 @@ async def search_knowledge_hybrid(
 ) -> list[SearchResult]:
     """按提供方执行本地混合检索，或 ima 与本地文件检索。"""
 
-    if settings.KNOWLEDGE_PROVIDER in ("ima", "subscription", "credits"):
+    if settings.KNOWLEDGE_PROVIDER in ("milvus", "ima", "subscription", "credits"):
         return await search_with_provider(session, user, request)
     owner_id = str(user.id)
 
@@ -948,6 +1178,9 @@ async def create_interview_plan(
             )
         )
         await session.commit()
+        # updated_at 由数据库 onupdate 更新；即使 expire_on_commit=False，
+        # 该字段仍会过期。显式刷新，避免响应构造触发异步隐式查询。
+        await session.refresh(run)
 
         return to_run_response(run)
 
@@ -960,6 +1193,8 @@ async def create_interview_plan(
 
         if not isinstance(exc, Exception):
             raise
+        if isinstance(exc, ModelServiceError) and exc.code == "request_timeout":
+            raise HTTPException(504, "模型响应超时，本次生成未完成，请稍后重试") from exc
         raise HTTPException(
             status_code=500,
             detail="操作失败，请稍后重试",
@@ -1016,6 +1251,7 @@ async def create_learning_plan(
             )
         )
         await session.commit()
+        await session.refresh(run)
 
         return to_run_response(run)
 
@@ -1028,6 +1264,8 @@ async def create_learning_plan(
 
         if not isinstance(exc, Exception):
             raise
+        if isinstance(exc, ModelServiceError) and exc.code == "request_timeout":
+            raise HTTPException(504, "模型响应超时，本次生成未完成，请稍后重试") from exc
         raise HTTPException(
             status_code=500,
             detail="操作失败，请稍后重试",
@@ -1243,17 +1481,23 @@ async def mark_run_failed(
         *,
         session: AsyncSession,
         run_id: uuid.UUID,
-        error: Exception,
+        error: BaseException,
 ) -> None:
     """记录 Agent 任务失败状态。"""
+
+    log_event(logger, logging.ERROR, f"Agent 任务执行失败（{type(error).__name__}）",
+              run_id=str(run_id), error=type(error).__name__)
 
     await session.rollback()
 
     run = await session.get(AgentRun, run_id)
 
-    if run is not None:
+    # 保存已成功提交时，后续响应构造失败不能再把成功结果改成失败。
+    if run is not None and run.status != "completed":
         run.status = "failed"
-        run.error_message = "操作中断或执行失败，请稍后重试"
+        run.error_message = ("模型响应超时，未取得完整结果，请稍后重试"
+                             if isinstance(error, ModelServiceError) and error.code == "request_timeout"
+                             else "操作中断或执行失败，请稍后重试")
         await session.commit()
 
 

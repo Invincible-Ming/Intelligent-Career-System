@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
 import logging
 import mimetypes
 import re
@@ -13,17 +14,21 @@ import traceback
 import uuid
 from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from fastapi import UploadFile
 from sqlalchemy import delete, func, select
+from sqlalchemy import text as sql_text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.datastructures import Headers
 
 from app.core.config import settings
-from app.core.models import Document, DocumentParse, DocumentSearchIndex
+from app.core.models import Document, DocumentDeletion, DocumentJob, DocumentParse, DocumentSearchIndex, User
 from app.services.bailian import OcrServiceError, bailian_service
 from app.services.bm25_service import bm25_service
+from app.services.document_chunking import build_chunk_layout, chunking_config
 from app.services.document_pipeline import PIPELINE_VERSION, Block, build_chunks, serialize_blocks
 from app.services.milvus_service import (
     DOCUMENT_TYPES,
@@ -60,8 +65,64 @@ class DocumentNotFound(ValueError):
     pass
 
 
+class DocumentLeaseLost(RuntimeError):
+    """An expired worker must never publish a newer execution's results."""
+
+
+def document_chunk_options(document_type: str, extension: str) -> dict:
+    size, overlap = settings.CHUNK_SIZE, settings.CHUNK_OVERLAP
+    if document_type == "resume":
+        size, overlap = settings.RESUME_CHUNK_SIZE, settings.RESUME_CHUNK_OVERLAP
+    elif document_type == "job_description":
+        size, overlap = settings.JD_CHUNK_SIZE, settings.JD_CHUNK_OVERLAP
+    return {"size": size, "overlap": overlap, "document_type": document_type, "extension": extension}
+
+
 class DocumentService:
     """文档上传和知识库入库服务。"""
+
+    async def create_job_description(self, *, session, owner_id, company_name, job_title, content,
+                                     filename: str | None = None):
+        """Generate a downloadable Markdown original and reuse the authenticated upload pipeline."""
+        label = " - ".join(value for value in (company_name, job_title) if value) or "岗位描述"
+        label = re.sub(r'[/\\<>:"|?*]', "-", label).strip(" .")[:180].strip(" .") or "岗位描述"
+        if filename is None:
+            filename = label + ".md"
+        else:
+            stem = re.sub(r'[/\\<>:"|?*]', "-", Path(filename).stem).strip(" .")[:160].strip(" .")
+            filename = (stem or label) + ".md"
+        fields = []
+        if company_name:
+            fields.append(f"公司名称：{company_name}")
+        if job_title:
+            fields.append(f"岗位名称：{job_title}")
+        text = "# 岗位描述\n\n" + ("\n\n".join(fields) + "\n\n" if fields else "") + content + "\n"
+        file = UploadFile(filename=filename, file=io.BytesIO(text.encode("utf-8")),
+                          headers=Headers({"content-type": "text/markdown; charset=utf-8"}))
+        try:
+            return await self.upload_document(session=session, owner_id=owner_id, file=file,
+                                              document_type="job_description")
+        finally:
+            await file.close()
+
+    async def revise_job_description(self, *, session, owner_id, document_id, company_name, job_title, content):
+        """另存一份编辑后的岗位描述；原文档保持不变。
+
+        历史匹配记录只保存 jd_document_id，不存 JD 原文，覆盖原文档会让旧报告指向新正文；
+        因此这里生成新文档，旧版本仍可下载、可回看。
+        内容与既有文档完全相同时，上传管线会按 sha256 去重并复用那条记录。
+        """
+        document = await session.get(Document, document_id)
+        if document is None or document.owner_id != owner_id:
+            raise LookupError("文档不存在或不可访问")
+        if document.document_type != "job_description":
+            raise ValueError("只有岗位描述文档可以编辑")
+        stem = Path(document.filename).stem.strip(" .")[:100] or "岗位描述"
+        stamp = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%m-%d %H:%M")
+        return await self.create_job_description(
+            session=session, owner_id=owner_id, company_name=company_name,
+            job_title=job_title, content=content, filename=f"{stem}（编辑版 {stamp}）",
+        )
 
     async def upload_document(
             self,
@@ -70,6 +131,7 @@ class DocumentService:
             owner_id: uuid.UUID,
             file: UploadFile,
             document_type: str,
+            original_filename: str | None = None,
     ) -> tuple[Document, bool]:
         """上传并解析文件，按知识库配置决定是否生成向量。
 
@@ -84,7 +146,11 @@ class DocumentService:
                 "resume、job_description 或 knowledge"
             )
 
-        filename = Path(file.filename or "document.txt").name
+        filename = original_filename.strip() if original_filename is not None else Path(file.filename or "document.txt").name
+        if (not filename or filename in {".", ".."}
+                or any(char in filename for char in '/\\<>:"|?*')
+                or any(ord(char) == 127 for char in filename)):
+            raise ValueError("文件名不能为空或包含路径及特殊字符")
         if len(filename) > 200 or any(ord(char) < 32 for char in filename):
             raise ValueError("文件名过长或包含非法字符")
         extension = Path(filename).suffix.lower()
@@ -108,6 +174,21 @@ class DocumentService:
         # 整文件去重；变更文件完整重解析，相同分块通过 Embedding 缓存复用。
         # ==========================================
         file_hash = hashlib.sha256(data).hexdigest()
+        expected_chunking = chunking_config(**document_chunk_options(document_type, extension))
+
+        if settings.DOCUMENT_QUEUE_ENABLED:
+            # Serialize per-owner quota/dedup decisions, including concurrent uploads.
+            await session.execute(sql_text("SELECT pg_advisory_xact_lock(hashtextextended(:owner, 0))"),
+                                  {"owner": str(owner_id)})
+            pending = (await session.execute(select(Document).join(DocumentJob).where(
+                Document.owner_id == owner_id, Document.file_hash == file_hash,
+                Document.document_type == document_type, func.lower(Document.filename).endswith(extension),
+                DocumentJob.kind == "parse", DocumentJob.fingerprint == expected_chunking["fingerprint"],
+                DocumentJob.status.in_(("pending", "published", "running")),
+            ))).scalars().first()
+            if pending:
+                await session.commit()
+                return pending, True
 
         # 查询数据库中是否已有该 Hash 且状态为已就绪的文档
         existing_doc_result = await session.execute(
@@ -119,13 +200,19 @@ class DocumentService:
                 Document.document_type == document_type,
                 Document.status == "ready",
                 DocumentParse.pipeline_version == PIPELINE_VERSION,
+                DocumentParse.chunking_config["fingerprint"].astext == expected_chunking["fingerprint"],
             )
         )
         existing_doc = existing_doc_result.scalars().first()
 
         if existing_doc:
+            # 修复旧版小程序遗留的临时名称，同时保留用户手动命名的文件。
+            renamed = original_filename is not None and bool(re.fullmatch(r"tmp_[0-9a-fA-F]+\.[^.]+", existing_doc.filename))
+            if renamed:
+                existing_doc.filename = filename
             if settings.KNOWLEDGE_PROVIDER in ("subscription", "credits"):
-                await self._queue_index(session, owner_id)
+                await self._queue_index(session, owner_id, existing_doc.id)
+            if renamed or settings.KNOWLEDGE_PROVIDER in ("subscription", "credits"):
                 await session.commit()
             # 内容哈希相同：直接复用既有记录，0 Token 消耗、0 重复入库。
             return existing_doc, True
@@ -133,7 +220,9 @@ class DocumentService:
 
         count = (await session.execute(
             select(func.count()).select_from(Document).where(Document.owner_id == owner_id))).scalar_one()
-        if count >= settings.MAX_DOCUMENTS_PER_USER:
+        is_admin = await session.scalar(select(User.is_admin).where(User.id == owner_id, User.is_active.is_(True)))
+        document_limit = max(settings.MAX_DOCUMENTS_PER_USER, settings.ADMIN_MAX_DOCUMENTS) if is_admin else settings.MAX_DOCUMENTS_PER_USER
+        if count >= document_limit:
             raise ValueError("文档数量已达到限制，请删除不再使用的文档")
 
         document_id = uuid.uuid4()
@@ -158,12 +247,23 @@ class DocumentService:
             minio_object_key=object_key,
             file_hash=file_hash,  # ✨ 存入计算好的 Hash 值
             status="processing",
+            processing_stage="queued" if settings.DOCUMENT_QUEUE_ENABLED else "parsing",
         )
 
         session.add(document)
-        await session.commit()
+        try:
+            if settings.DOCUMENT_QUEUE_ENABLED:
+                from app.services.document_jobs import enqueue_job
+                await session.flush()
+                await enqueue_job(session, document_id, "parse", fingerprint=expected_chunking["fingerprint"])
+            await session.commit()
+        except BaseException:
+            await session.rollback()
+            await minio_service.delete(object_key)
+            raise
 
-        await self._process_document(session=session, document=document, data=data)
+        if not settings.DOCUMENT_QUEUE_ENABLED:
+            await self._process_document(session=session, document=document, data=data)
         return document, False
 
     async def _locked_document(self, session, owner_id, document_id):
@@ -201,6 +301,14 @@ class DocumentService:
         document = await self._locked_document(session, owner_id, document_id)
         if document.status != "failed":
             raise DocumentConflict("仅支持重试处理失败的文件")
+        if settings.DOCUMENT_QUEUE_ENABLED:
+            from app.services.document_jobs import enqueue_job
+            options = chunking_config(**document_chunk_options(document.document_type, Path(document.filename).suffix.lower()))
+            await enqueue_job(session, document_id, "parse", reset=True, fingerprint=options["fingerprint"])
+            document.status, document.processing_stage = "processing", "queued"
+            document.error_message, document.processing_attempts = None, 0
+            await session.commit()
+            return document
         data = await minio_service.download(document.minio_object_key)
         if not data or len(data) > settings.max_upload_size_bytes:
             raise ValueError("原文件为空或超过大小限制，请重新上传")
@@ -212,14 +320,22 @@ class DocumentService:
         document.error_message = None
         return await self._process_document(session=session, document=document, data=data)
 
-    async def _process_document(self, *, session, document, data):
+    async def _process_document(self, *, session, document, data, progress=None, before_commit=None):
         owner_id, document_id = document.owner_id, document.id
         document_type = document.document_type
         extension = Path(document.filename).suffix.lower()
         try:
+            async def ocr(*args, **kwargs):
+                if progress:
+                    await progress("ocr")
+                result = await bailian_service.ocr_image(*args, **kwargs)
+                if progress:
+                    await progress("parsing")
+                return result
+
             blocks = await parse_document(
                 owner_id=owner_id, run_id=document_id, data=data, extension=extension,
-                ocr=bailian_service.ocr_image, max_chars=settings.MAX_PARSED_DOCUMENT_CHARS)
+                ocr=ocr, max_chars=settings.MAX_PARSED_DOCUMENT_CHARS)
             text = "\n\n".join(block.text for block in blocks)
 
             if not text.strip():
@@ -231,7 +347,10 @@ class DocumentService:
                 raise ValueError("文档解析文本超限，请拆分文件")
 
             # 4. 智能路由分块
-            structured_chunks = build_chunks(blocks, settings.CHUNK_SIZE, settings.CHUNK_OVERLAP)
+            if progress:
+                await progress("chunking")
+            layout = build_chunk_layout(blocks, **document_chunk_options(document_type, extension))
+            structured_chunks = layout.chunks
             if len(structured_chunks) > settings.MAX_CHUNKS_PER_DOCUMENT:
                 raise ValueError("文档分块数量超限，请拆分文件")
             chunks = [chunk["content"] for chunk in structured_chunks]
@@ -240,7 +359,7 @@ class DocumentService:
                 raise ValueError("文档切块结果为空")
 
             inserted_count = len(chunks)
-            if settings.KNOWLEDGE_PROVIDER == "milvus":
+            if settings.KNOWLEDGE_PROVIDER == "milvus" and not settings.DOCUMENT_QUEUE_ENABLED:
                 vectors = await embed_chunks(chunks)
                 inserted_count = await milvus_service.insert(
                     document_id=str(document_id), owner_id=str(owner_id),
@@ -251,18 +370,26 @@ class DocumentService:
                     document_type=document_type, chunks=chunks,
                 )
 
+            # Fence before any dirty ORM state can flush; a stale worker cannot overwrite a retry.
+            if before_commit:
+                await before_commit(session)
             document.status = "ready"
+            document.processing_stage = "completed"
             parse_values = dict(pipeline_version=PIPELINE_VERSION, text=text,
-                                blocks=serialize_blocks(blocks), chunks=structured_chunks)
+                                blocks=serialize_blocks(blocks), chunks=structured_chunks,
+                                parents=layout.parents, chunking_config=layout.config)
             await session.execute(pg_insert(DocumentParse).values(
                 document_id=document_id, **parse_values,
             ).on_conflict_do_update(index_elements=["document_id"], set_=parse_values))
             document.chunk_count = inserted_count
             document.error_message = None
 
-            if settings.KNOWLEDGE_PROVIDER in ("subscription", "credits"):
+            if settings.KNOWLEDGE_PROVIDER in ("subscription", "credits") or settings.DOCUMENT_QUEUE_ENABLED:
                 await session.flush()
-                await self._queue_index(session, owner_id)
+                await self._queue_index(session, owner_id, document_id)
+                state = await session.get(DocumentSearchIndex, document_id) if settings.DOCUMENT_QUEUE_ENABLED else None
+                if state is not None and state.status == "pending":
+                    document.processing_stage = "indexing"
 
             await session.commit()
             await session.refresh(document)
@@ -271,6 +398,10 @@ class DocumentService:
 
         except BaseException as exc:
             await session.rollback()
+
+            if before_commit:
+                # The durable worker owns retries/error state. Never let an old worker mark a newer run failed.
+                raise
 
             failed_document = await session.get(
                 Document,
@@ -354,19 +485,23 @@ class DocumentService:
         if not text.strip():
             raise ValueError("文档中没有有效文本")
 
+        layout = build_chunk_layout(blocks, **document_chunk_options(document.document_type, extension))
+        if len(layout.chunks) > settings.MAX_CHUNKS_PER_DOCUMENT:
+            raise ValueError("文档分块数量超限，请拆分文件")
         await session.execute(pg_insert(DocumentParse).values(
             document_id=document_id, pipeline_version=PIPELINE_VERSION,
-            text=text, blocks=serialize_blocks(blocks), chunks=[],
+            text=text, blocks=serialize_blocks(blocks), chunks=layout.chunks,
+            parents=layout.parents, chunking_config=layout.config,
         ).on_conflict_do_nothing(index_elements=["document_id"]))
         await session.commit()
         return text
 
-    async def _queue_index(self, session, owner_id):
+    async def _queue_index(self, session, owner_id, document_id):
         from app.services.knowledge_index import knowledge_index_service
         from app.services.knowledge_service import knowledge_service
 
         if await knowledge_service.provider(session, owner_id) == "milvus":
-            await knowledge_index_service.enqueue_owner(session, owner_id)
+            await knowledge_index_service.enqueue_owner(session, owner_id, document_id=document_id)
 
     async def list_documents(
             self,
@@ -390,33 +525,29 @@ class DocumentService:
             session: AsyncSession,
             owner_id: uuid.UUID,
             document_id: uuid.UUID,
-    ) -> None:
-        """删除本地文档及原文件；Milvus 模式同时删除向量。"""
+    ) -> str:
+        """Atomically revoke visibility and retain a retryable physical-cleanup receipt."""
+        try:
+            document = await self._locked_document(session, owner_id, document_id)
+        except DocumentNotFound:
+            receipt = await session.scalar(select(DocumentDeletion).where(
+                DocumentDeletion.document_id == document_id, DocumentDeletion.owner_id == owner_id,
+            ))
+            if receipt is None:
+                raise
+            return receipt.status
 
-        document = await self._locked_document(session, owner_id, document_id)
-
-        if settings.KNOWLEDGE_PROVIDER == "milvus":
-            await milvus_service.delete_document(str(document_id))
-            await bm25_service.delete_document(str(document_id))
-
-        if settings.KNOWLEDGE_PROVIDER in ("subscription", "credits"):
-            # Serialize with an in-flight index worker before removing its vectors.
-            await session.execute(select(Document).where(Document.id == document_id).with_for_update())
-            state = await session.get(DocumentSearchIndex, document_id)
-            if state is not None:
-                try:
-                    await milvus_service.delete_document(str(document_id))
-                except Exception as exc:
-                    # Retrieval rechecks both document ownership and live index state, excluding orphan vectors.
-                    logger.warning("已删除文件的向量暂未清理（%s）", type(exc).__name__)
-            await bm25_service.delete_document(str(document_id))
-
-        await minio_service.delete(
-            document.minio_object_key
-        )
-
+        # No storage or model call may happen before this transaction commits.
+        # The outbox intentionally has no FK to documents: deleting a document
+        # cascades its parse/index/work rows but must not discard cleanup work.
+        indexed = await session.get(DocumentSearchIndex, document_id)
+        collection = milvus_service.collection if indexed is not None or settings.KNOWLEDGE_PROVIDER == "milvus" else None
+        session.add(DocumentDeletion(document_id=document_id, owner_id=owner_id,
+            object_key=document.minio_object_key, bucket=minio_service.bucket,
+            vector_collection=collection, status="pending"))
         await session.delete(document)
         await session.commit()
+        return "pending"
 
 
 async def embed_chunks(
@@ -444,7 +575,7 @@ def split_text(text: str, document_type: str = "knowledge") -> list[str]:
     text = text.replace("\r\n", "\n").strip()
     blocks = [Block(p.strip()) for p in re.split(r"\n\s*\n", text) if p.strip()]
     return [c["content"] for c in build_chunks(
-        blocks, settings.CHUNK_SIZE, settings.CHUNK_OVERLAP
+        blocks, **document_chunk_options(document_type, "")
     )]
 
 

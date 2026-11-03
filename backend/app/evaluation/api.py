@@ -67,7 +67,7 @@ async def start_experiment(
 
         async with AsyncSessionLocal() as session:
             try:
-                await knowledge_index_service.prepare_search(session, user.id)
+                await knowledge_index_service.prepare_search(session, user.id, require_complete=True)
             except KnowledgeIndexUnavailable as exc:
                 raise HTTPException(503, str(exc)) from None
 

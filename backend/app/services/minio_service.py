@@ -117,12 +117,14 @@ class MinioService:
     async def delete(
             self,
             object_key: str,
+            *,
+            bucket: str | None = None,
     ) -> None:
         """删除指定文件。"""
 
         await asyncio.to_thread(
             self.client.remove_object,
-            self.bucket,
+            bucket or self.bucket,
             object_key,
         )
 

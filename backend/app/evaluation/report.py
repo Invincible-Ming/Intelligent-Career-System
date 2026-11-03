@@ -448,7 +448,8 @@ class ReportGenerator:
             ("context_recall", "Context Recall", "检索召回"),
             ("faithfulness", "Faithfulness", "忠实度"),
             ("answer_relevancy", "Answer Relevancy", "答案相关性"),
-            ("overall_score", "Overall Score", "综合得分"),
+            ("answer_similarity", "Answer Similarity", "答案相似度"),
+            ("reference_context_coverage", "Reference Context Coverage", "参考片段覆盖率（自研）"),
         ]
 
         for metric_key, metric_name_en, metric_name_cn in metric_names:
@@ -456,6 +457,9 @@ class ReportGenerator:
 
             for config in configs:
                 score = config["metrics"].get(metric_key, 0)
+                stats = (config.get("metric_stats") or {}).get(metric_key) or {}
+                sample_note = (f"n={stats.get('n')}/{stats.get('total')}"
+                               if stats.get("n") is not None else "")
                 width_percent = score * 100
 
                 chart_bars += f"""
@@ -463,7 +467,8 @@ class ReportGenerator:
                     <div class="chart-bar-fill" style="width: {width_percent}%;">
                         {score:.3f}
                     </div>
-                    <div class="chart-config-name">{config['name']}</div>
+                    <div class="chart-config-name">{config['name']}
+                        <span class="muted">{sample_note}</span></div>
                 </div>
                 """
 

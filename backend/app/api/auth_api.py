@@ -62,8 +62,12 @@ async def options():
             "upload_total_timeout": settings.UPLOAD_TOTAL_TIMEOUT, "api_total_timeout": settings.API_TOTAL_TIMEOUT,
             "chat_total_timeout": settings.CHAT_TOTAL_TIMEOUT,
             "analysis_total_timeout": settings.ANALYSIS_TOTAL_TIMEOUT,
+            "plan_total_timeout": settings.PLAN_TOTAL_TIMEOUT,
             "match_total_timeout": settings.MATCH_TOTAL_TIMEOUT,
             "max_upload_size_mb": settings.MAX_UPLOAD_SIZE_MB, "jd_max_input_chars": settings.MAX_DOCUMENT_TEXT_CHARS,
+            "document_batch_max_files": settings.DOCUMENT_BATCH_MAX_FILES,
+            "document_batch_file_max_mb": min(settings.MAX_UPLOAD_SIZE_MB, settings.DOCUMENT_BATCH_FILE_MAX_MB),
+            "document_batch_total_max_mb": settings.DOCUMENT_BATCH_TOTAL_MAX_MB,
             "feedback_max_input_chars": 2000, "search_max_input_chars": 2000}
 
 

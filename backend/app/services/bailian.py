@@ -12,21 +12,28 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re  # 🌟 新增：用于强大的正则提取
+import time
 from collections.abc import AsyncGenerator  # 🌟 新增：导入 AsyncGenerator
 from http import HTTPStatus
 from typing import Any, TypeVar
 
 import dashscope
 import httpx
-from openai import AsyncOpenAI
+from openai import APITimeoutError, AsyncOpenAI
 from pydantic import BaseModel, ValidationError
 
 from app.core.config import settings
 from app.core.limits import BudgetExceeded, charge_model_call, model_request_timeout, validate_model_input
+from app.core.logging_setup import log_event
 from app.core.prompts import JSON_REPAIR_INSTRUCTIONS, JSON_SCHEMA_INSTRUCTIONS, OCR_PROMPT, prompt_data
 from app.services.credits import ModelCharge
 from app.services.embed_cache import embed_cache
+from app.services.model_cache import DYNAMIC_CONTEXT_MARKER, cache_parameter_error, cached_messages, has_cache_markers
+from app.services.model_metrics import ModelObservation
+
+logger = logging.getLogger(__name__)
 
 SchemaType = TypeVar(
     "SchemaType",
@@ -133,6 +140,7 @@ class BailianService:
             reasoning_effort: str | None = None,
             enable_thinking: bool | None = None,
             max_retries: int | None = None,
+            cache_reuse: bool = False,
     ) -> str:
         """调用百炼聊天模型。"""
 
@@ -156,7 +164,7 @@ class BailianService:
             request_params["extra_body"] = {"enable_thinking": enable_thinking}
 
         response = await self._chat_retry(
-            retry_limit=max_retries,
+            retry_limit=max_retries, cache_reuse=cache_reuse,
             **request_params
         )
 
@@ -202,39 +210,56 @@ class BailianService:
         async for token in self.stream_messages(messages=messages, temperature=temperature, model=model):
             yield token
 
-    async def stream_messages(self, *, messages, temperature=.2, max_output_tokens=None, model: str | None = None):
+    async def stream_messages(self, *, messages, temperature=.2, max_output_tokens=None, model: str | None = None,
+                              cache_reuse=False, on_finish=None):
         validate_model_input(messages)
-        charge_model_call()
         cap = min(max_output_tokens or settings.MODEL_MAX_OUTPUT_TOKENS, settings.MODEL_MAX_OUTPUT_TOKENS)
-        charge = await ModelCharge.begin(model or settings.BAILIAN_CHAT_MODEL, messages, cap)
-        stream = None
-        consumed = 0
-        output = ''
-        usage = None
-        completed = False
-        try:
-            stream = await self.chat_client.chat.completions.create(
-                model=model or settings.BAILIAN_CHAT_MODEL, messages=messages, temperature=temperature,
-                stream=True, stream_options={"include_usage": True}, max_tokens=cap,
-                timeout=model_request_timeout(),
-            )
-            async for chunk in stream:
-                usage = getattr(chunk, "usage", None) or usage
-                if chunk.choices and chunk.choices[0].delta.content:
-                    token = chunk.choices[0].delta.content
-                    output += token
-                    consumed += len(token.encode('utf-8'))
-                    if consumed > cap * 16:
-                        raise BudgetExceeded('模型输出超过预算')
-                    yield token
-            completed = True
-        finally:
-            charge.record(usage=usage, output=output, completed=completed)
+        model = model or settings.BAILIAN_CHAT_MODEL
+        wire = cached_messages(messages, model=model, reuse=cache_reuse)
+        for cache_attempt in range(2):
+            charge_model_call()
+            charge = await ModelCharge.begin(model, messages, cap)
+            observation = ModelObservation(model, transport='sdk_stream',
+                                           cache_mode='explicit' if has_cache_markers(wire) else 'default')
+            stream, usage, output, completed = None, None, '', False
+            finish_reason = None
+            retry_plain = False
             try:
-                if stream is not None:
-                    await stream.close()
+                stream = await self.chat_client.chat.completions.create(
+                    model=model, messages=wire, temperature=temperature,
+                    stream=True, stream_options={"include_usage": True}, max_tokens=cap,
+                    timeout=model_request_timeout(),
+                )
+                async for chunk in stream:
+                    usage = getattr(chunk, 'usage', None) or usage
+                    if chunk.choices and getattr(chunk.choices[0], 'finish_reason', None):
+                        finish_reason = chunk.choices[0].finish_reason
+                    if chunk.choices and chunk.choices[0].delta.content:
+                        token = chunk.choices[0].delta.content
+                        observation.token(token)
+                        output += token
+                        if len(output.encode('utf-8')) > cap * 16:
+                            raise BudgetExceeded('模型输出超过预算')
+                        yield token
+                if on_finish:
+                    on_finish(finish_reason or 'stop')
+                completed = True
+            except Exception as exc:
+                if cache_attempt == 0 and not output and has_cache_markers(wire) and cache_parameter_error(exc):
+                    wire, retry_plain = messages, True
+                else:
+                    raise
             finally:
-                await charge.finish()
+                observation.finish(usage=usage, finish_reason=finish_reason,
+                                   status='completed' if completed else 'cache_fallback' if retry_plain else 'interrupted')
+                charge.record(usage=usage, output=output, completed=completed)
+                try:
+                    if stream is not None:
+                        await stream.close()
+                finally:
+                    await charge.finish()
+            if not retry_plain:
+                return
 
     async def ocr_image(
             self,
@@ -307,6 +332,7 @@ class BailianService:
             max_output_tokens: int | None = None,
             schema_attempts: int = 2,
             max_retries: int | None = None,
+            cache_reuse: bool = False,
     ) -> SchemaType:
         """
         调用聊天模型并将返回的 JSON 转换为 Pydantic 模型。
@@ -321,14 +347,13 @@ class BailianService:
             ensure_ascii=False,
         )
 
+        stable, marker, dynamic = system_prompt.partition(DYNAMIC_CONTEXT_MARKER)
         messages = [
             {
                 "role": "system",
-                "content": (
-                    f"{system_prompt}\n\n"
-                    f"{JSON_SCHEMA_INSTRUCTIONS}\n"
-                    f"返回内容必须符合以下 JSON Schema：{schema}"
-                ),
+                "content": (f"{stable}\n\n{JSON_SCHEMA_INSTRUCTIONS}\n"
+                            f"返回内容必须符合以下 JSON Schema：{schema}"
+                            + (marker + dynamic if marker else "")),
             },
             {
                 "role": "user",
@@ -341,7 +366,7 @@ class BailianService:
                 messages,
                 json_mode=True,
                 max_output_tokens=max_output_tokens,
-                max_retries=max_retries,
+                max_retries=max_retries, cache_reuse=cache_reuse,
                 **({"reasoning_effort": reasoning_effort} if reasoning_effort is not None else {}),
                 **({"enable_thinking": enable_thinking} if enable_thinking is not None else {}),
             )
@@ -498,56 +523,57 @@ class BailianService:
         vectors = await self.embed([query])
         return vectors[0]
 
-    async def _chat_retry(
-            self,
-            retry_limit: int | None = None,
-            client: AsyncOpenAI | None = None,
-            **request_params: Any,
-    ) -> Any:
-        """聊天模型失败后进行简单重试。"""
-
-        if "max_completion_tokens" not in request_params:
-            request_params.setdefault("max_tokens", settings.MODEL_MAX_OUTPUT_TOKENS)
-        output_cap = request_params.get("max_completion_tokens", request_params.get("max_tokens"))
-        validate_model_input(request_params["messages"])
-        last_error: Exception | None = None
+    async def _chat_retry(self, retry_limit=None, client=None, cache_reuse=False, **request_params):
+        if 'max_completion_tokens' not in request_params:
+            request_params.setdefault('max_tokens', settings.MODEL_MAX_OUTPUT_TOKENS)
+        output_cap = request_params.get('max_completion_tokens', request_params.get('max_tokens'))
+        original = request_params['messages']
+        validate_model_input(original)
+        request_params['messages'] = cached_messages(original, model=request_params['model'], reuse=cache_reuse and client is None)
         retry_limit = settings.MODEL_MAX_RETRIES if retry_limit is None else retry_limit
         if retry_limit < 0:
-            raise ValueError("max_retries 不能为负数")
-
-        for attempt in range(
-                retry_limit + 1
-        ):
+            raise ValueError('max_retries 不能为负数')
+        last_error, failures, cache_fallback = None, 0, False
+        while failures <= retry_limit:
             charge_model_call()
-            charge = await ModelCharge.begin(request_params["model"], request_params["messages"], output_cap)
+            charge = await ModelCharge.begin(request_params['model'], original, output_cap)
+            observation = ModelObservation(request_params['model'], transport='sdk',
+                cache_mode='explicit' if has_cache_markers(request_params['messages']) else 'default')
+            usage, completed, retry_plain, finish_reason = None, False, False, None
+            timeout = model_request_timeout()
             try:
-                response = await (
-                    (client if client is not None else self.chat_client)
-                    .chat
-                    .completions
-                    .create(**request_params, timeout=model_request_timeout())
-                )
-                charge.record(usage=getattr(response, "usage", None), output=''.join(
-                    choice.message.content or '' for choice in response.choices))
+                response = await (client if client is not None else self.chat_client).chat.completions.create(
+                    **request_params, timeout=timeout)
+                usage = getattr(response, 'usage', None)
+                finish_reason = getattr(response.choices[0], 'finish_reason', None) if response.choices else None
+                charge.record(usage=usage, output=''.join(choice.message.content or '' for choice in response.choices))
                 for choice in response.choices:
-                    content = choice.message.content or ''
-                    if len(content.encode('utf-8')) > output_cap * 16:
+                    if len((choice.message.content or '').encode('utf-8')) > output_cap * 16:
                         raise BudgetExceeded('模型输出超过预算')
+                completed = True
                 return response
             except Exception as exc:
                 last_error = exc
-
-                status = getattr(exc, "status_code", None)
-                if (
-                        status is not None and 400 <= status < 500 and status != 429) or attempt >= retry_limit:
+                if not cache_fallback and has_cache_markers(request_params['messages']) and cache_parameter_error(exc):
+                    request_params['messages'] = original
+                    cache_fallback, retry_plain = True, True
+                    continue
+                status = getattr(exc, 'status_code', None)
+                log_event(logger, logging.WARNING, '模型请求未完成', model=request_params['model'],
+                    attempt=failures + 1, max_attempts=retry_limit + 1, error=type(exc).__name__,
+                    elapsed_seconds=round(time.monotonic() - observation.started, 2),
+                    timeout_seconds=timeout, http_status=status)
+                if (status is not None and 400 <= status < 500 and status != 429) or failures >= retry_limit:
                     break
-
             finally:
+                observation.finish(usage=usage, finish_reason=finish_reason,
+                                   status='completed' if completed else 'cache_fallback' if retry_plain else 'interrupted')
                 await charge.finish()
-            await asyncio.sleep(2 ** attempt)
-
-        raise ModelServiceError(getattr(last_error, "code", None),
-                                getattr(last_error, "status_code", None)) from last_error
+            await asyncio.sleep(2 ** failures)
+            failures += 1
+        if isinstance(last_error, (APITimeoutError, httpx.TimeoutException)):
+            raise ModelServiceError('request_timeout', 504) from last_error
+        raise ModelServiceError(getattr(last_error, 'code', None), getattr(last_error, 'status_code', None)) from last_error
 
     async def _embedding_retry(
             self,

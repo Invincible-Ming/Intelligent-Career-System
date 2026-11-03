@@ -8,7 +8,7 @@ import uuid
 from datetime import date, datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
 from app.core.config import settings
 
@@ -32,10 +32,26 @@ class DocumentResponse(Schema):
     id: uuid.UUID
     filename: str
     document_type: str
+    visibility: Literal['private', 'public'] = 'private'
+    published_at: datetime | None = None
+    publication_requested: bool = False
     status: str
+    processing_stage: str = "completed"
+    processing_attempts: int = 0
     chunk_count: int
     error_message: str | None = None
     created_at: datetime | None = None
+
+
+class DocumentStatusResponse(Schema):
+    id: uuid.UUID
+    visibility: str = 'private'
+    publication_requested: bool = False
+    status: str
+    processing_stage: str
+    processing_attempts: int
+    chunk_count: int
+    error_message: str | None = None
 
 
 class DocumentDetailResponse(DocumentResponse):
@@ -48,6 +64,10 @@ class RenameDocumentRequest(Schema):
     filename: str = Field(min_length=1, max_length=200)
 
 
+class PublishDocumentRequest(Schema):
+    published: bool = Field(strict=True)
+
+
 class UploadDocumentResponse(Schema):
     """上传结果。
 
@@ -57,6 +77,32 @@ class UploadDocumentResponse(Schema):
 
     document: DocumentResponse
     deduplicated: bool = False
+
+
+class JobDescriptionCreate(Schema):
+    """Plain editor input; ownership and document type are always server-owned."""
+    company_name: str = Field(default="", max_length=100)
+    job_title: str = Field(default="", max_length=100)
+    content: str = Field(min_length=1)
+
+    @field_validator("company_name", "job_title")
+    @classmethod
+    def single_line(cls, value):
+        if any(ord(char) < 32 or ord(char) == 127 for char in value):
+            raise ValueError("公司名称和岗位名称只支持单行文本")
+        return value
+
+    @field_validator("content", mode="before")
+    @classmethod
+    def normalize_content(cls, value):
+        if not isinstance(value, str):
+            return value
+        value = value.replace("\r\n", "\n").replace("\r", "\n").strip()
+        if len(value) > settings.MAX_DOCUMENT_TEXT_CHARS:
+            raise ValueError(f"岗位正文不能超过 {settings.MAX_DOCUMENT_TEXT_CHARS} 字符")
+        if any((ord(char) < 32 and char not in "\n\t") or ord(char) == 127 for char in value):
+            raise ValueError("岗位正文包含不支持的控制字符")
+        return value
 
 
 class DocumentTextResponse(Schema):
@@ -107,10 +153,19 @@ class SkillRequirementGroup(Schema):
     source_quote: str = Field(min_length=1, max_length=600)
 
 
+def normalize_role_title(value):
+    """A missing title is a display fallback, never an invented role or a requirement."""
+    if value is None or (isinstance(value, str) and value.strip().casefold() in
+                         {"", "未提供岗位名称", "未提供", "未指定岗位", "未知", "none", "null", "n/a"}):
+        return "目标岗位"
+    return value
+
+
 class JobAnalysis(Schema):
     """JD Agent 输出。"""
 
-    job_title: str
+    job_title: str = "目标岗位"
+    _normalize_title = field_validator("job_title", mode="before")(normalize_role_title)
     required_skills: list[str] = Field(default_factory=list, description="逐项必须满足的技能，不展开任选技能组")
     skill_requirements: list[SkillRequirementGroup] = Field(
         default_factory=list,
@@ -220,7 +275,7 @@ class VerificationSummary(Schema):
     correction_applied: bool = False
     failure_code: Literal[
         "invalid_json", "invalid_schema", "invalid_evidence", "output_truncated", "empty_output",
-        "timeout", "model_service_error", "budget_exceeded",
+        "timeout", "model_service_error", "budget_exceeded", "insufficient_credits",
     ] | None = None
     failure_details: list[VerificationFailureDetail] = Field(default_factory=list, max_length=8)
     attempt_failures: list[VerificationAttemptFailure] = Field(default_factory=list, max_length=4)
@@ -275,11 +330,27 @@ class InterviewQuestion(Schema):
     question: str
     question_type: str
     purpose: str
-    answer_points: list[str] = Field(default_factory=list)
+    answer_points: list[str] = Field(
+        min_length=3, max_length=5,
+        description="3—5 条具体、非空的参考回答要点，不得使用冒号等标点或占位文字代替内容",
+    )
+
+    @field_validator("answer_points")
+    @classmethod
+    def require_answer_content(cls, points: list[str]) -> list[str]:
+        cleaned = [point.strip() for point in points]
+        placeholders = {"待补充", "待完善", "暂无", "略", "无", "na", "none", "null"}
+        content = ["".join(char for char in point.casefold() if char.isalnum()) for point in cleaned]
+        if any(not value or value in placeholders for value in content):
+            raise ValueError("回答要点必须包含实际内容，不能只填标点或占位文字")
+        if len({point.casefold() for point in cleaned}) != len(cleaned):
+            raise ValueError("同一题的回答要点不能重复")
+        return cleaned
 
 
 class InterviewPlan(Schema):
-    job_title: str
+    job_title: str = "目标岗位"
+    _normalize_title = field_validator("job_title", mode="before")(normalize_role_title)
     focus_areas: list[str] = Field(default_factory=list)
     questions: list[InterviewQuestion] = Field(default_factory=list)
 
@@ -310,7 +381,8 @@ class LearningItem(Schema):
 
 
 class LearningPlan(Schema):
-    target_role: str
+    target_role: str = "目标岗位"
+    _normalize_title = field_validator("target_role", mode="before")(normalize_role_title)
     summary: str
     items: list[LearningItem] = Field(default_factory=list)
     weekly_plan: list[str] = Field(default_factory=list)

@@ -5,6 +5,9 @@ import json
 import os
 import socket
 import ssl
+import re
+import time
+import unicodedata
 from html.parser import HTMLParser
 from urllib.parse import urlencode
 
@@ -14,7 +17,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from policy import SEARCH_HOST, result_url, validate_query
+from policy import result_url, validate_query
+from search_config import provider_host, provider_name
 
 
 class SearchResults(HTMLParser):
@@ -65,40 +69,137 @@ class SearchResults(HTMLParser):
                 self.item["snippet"] += data
 
 
-def fetch_search(query, count):
-    # The firewall and this socket share the same startup-resolved public IPs.
-    # HTTPSConnection retains Bing's hostname for TLS verification and Host.
-    addresses = os.environ["MCP_SEARCH_ADDRESSES"].split(",")
-    html = None
-    for address in addresses:
-        connection = http.client.HTTPSConnection(SEARCH_HOST, timeout=15, context=ssl.create_default_context())
-        # 绑定当前重试的 IP：TLS 仍用 SEARCH_HOST 校验，底层连接走指定地址。
+class SearchError(ValueError):
+    def __init__(self, code, message):
+        self.code = code
+        super().__init__(message)
+
+
+def request_search(method, path, *, headers=None, body=None):
+    """Pinned-IP HTTPS, fixed Host/SNI, bounded body/time, no redirect or proxy env."""
+    addresses = os.environ.get("MCP_SEARCH_ADDRESSES", "").split(",")
+    addresses = [a for a in addresses if a]
+    if not addresses:
+        raise SearchError("configuration_error", "搜索网络尚未就绪")
+    deadline = time.monotonic() + 18
+    # A billable API POST is never automatically replayed after an ambiguous failure.
+    for address in addresses[:2 if method == 'GET' else 1]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        connection = http.client.HTTPSConnection(provider_host(), timeout=min(8, remaining), context=ssl.create_default_context())
         connection._create_connection = (
             lambda destination, timeout, source_address=None, ip=address: socket.create_connection((ip, 443), timeout)
         )
         try:
-            connection.request("GET", "/search?" + urlencode({"q": query, "count": count}),
-                               headers={"User-Agent": "Mozilla/5.0", "Accept": "text/html",
-                                        "Accept-Encoding": "identity"})
+            connection.request(method, path, body=body, headers={
+                "User-Agent": "Mozilla/5.0", "Accept-Encoding": "identity", **(headers or {})})
             response = connection.getresponse()
             if response.status != 200:
-                raise ValueError("搜索服务拒绝请求；不跟随重定向")
-            body = response.read(1024 * 1024 + 1)
-            if len(body) > 1024 * 1024 or "text/html" not in response.getheader("Content-Type", ""):
-                raise ValueError("搜索响应超限或格式不支持")
-            html = body.decode("utf-8", errors="replace")
-            break
-        except (OSError, ValueError, http.client.HTTPException):
+                if response.status in (401, 403):
+                    raise SearchError("upstream_auth_or_access", "搜索来源拒绝访问，请检查搜索账号或网络")
+                if response.status == 429:
+                    raise SearchError("upstream_rate_limited", "搜索来源暂时限流，请稍后重试")
+                if 300 <= response.status < 400:
+                    raise SearchError("upstream_redirect", "搜索来源要求跳转，已按网络策略停止")
+                raise SearchError("upstream_unavailable", "搜索来源暂时不可用")
+            parts, size = [], 0
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise SearchError("upstream_timeout", "搜索来源响应超时")
+                if connection.sock is not None:
+                    connection.sock.settimeout(min(8, remaining))
+                part = response.read1(min(65536, 1024 * 1024 + 1 - size))
+                if not part:
+                    break
+                parts.append(part); size += len(part)
+                if size > 1024 * 1024:
+                    raise SearchError("response_invalid", "搜索响应超过大小限制")
+            return b"".join(parts), response.getheader("Content-Type", "")
+        except SearchError:
+            raise
+        except (OSError, http.client.HTTPException):
             continue
         finally:
             connection.close()
-    if html is None:
-        raise ValueError("公开搜索暂不可用，请稍后重试")
-    parser = SearchResults()
-    parser.feed(html)
-    if not parser.results:
-        raise ValueError("搜索未返回可解析的结果，可能遇到验证码；不扩大网络权限")
-    return {"results": parser.results[:count], "untrusted_content": True}
+    raise SearchError("upstream_network", "搜索来源网络连接失败或超时")
+
+
+def query_terms(query):
+    text = unicodedata.normalize('NFKC', query).casefold()
+    stop = {'and', 'or', 'the', 'for', 'with', 'vs', 'compare', 'comparison', 'latest',
+            'open', 'source', 'tool', 'tools', 'benchmark', 'production', 'site', 'com', 'www',
+            'how', 'what', 'which', 'to', 'is', 'in', 'of', 'an', 'on', 'at', 'as'}
+    latin = {t for t in re.findall(r'[a-z][a-z0-9+#_.-]+', text) if t not in stop}
+    chinese = set()
+    for segment in re.findall(r'[\u4e00-\u9fff]+', text):
+        chinese.update(segment[i:i+2] for i in range(len(segment)-1))
+    chinese -= {'什么', '怎么', '如何', '最新', '介绍', '搜索', '相关', '哪些', '对比'}
+    return latin, chinese
+
+
+def relevant_results(query, rows):
+    """A lexical floor, not a semantic correctness score; years alone never qualify."""
+    latin, chinese = query_terms(query)
+    accepted = []
+    for row in rows:
+        text = unicodedata.normalize('NFKC', row['title'] + ' ' + row['snippet']).casefold()
+        hits = sum(bool(re.search(r'(?<![a-z0-9])' + re.escape(t) + r'(?![a-z0-9])', text)) for t in latin)
+        chinese_hits = sum(t in text for t in chinese)
+        if not latin and not chinese:
+            accepted.append(row)
+        elif hits >= (2 if len(latin) >= 4 else 1) or chinese_hits >= min(2, len(chinese) or 2):
+            accepted.append(row)
+    return accepted
+
+
+def fetch_search(query, count):
+    provider = provider_name()
+    if provider == 'bocha':
+        key = os.environ.get('MCP_SEARCH_API_KEY', '').strip()
+        if not key:
+            raise SearchError('search_key_missing', '尚未配置独立的搜索服务 API Key')
+        if len(key) > 4096 or any(ord(c) < 33 or ord(c) > 126 for c in key):
+            raise SearchError('configuration_error', '搜索 API Key 格式不正确，请检查复制内容')
+        body, content_type = request_search('POST', '/v1/web-search', headers={
+            'Accept': 'application/json', 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key},
+            body=json.dumps({'query': query, 'freshness': 'noLimit', 'summary': True, 'count': count}, ensure_ascii=False).encode())
+        try:
+            data = json.loads(body)
+            if data.get('code', 200) != 200:
+                raise SearchError('upstream_unavailable', '搜索 API 返回业务错误，请检查搜索账号额度及状态')
+            items = (data.get('data') or {}).get('webPages', {}).get('value', [])
+            if not isinstance(items, list):
+                raise ValueError()
+            rows = []
+            for item in items[:20]:
+                if not isinstance(item, dict):
+                    continue
+                url = result_url(str(item.get('url', '')))
+                if url and item.get('name'):
+                    rows.append({'title': str(item['name'])[:1500], 'url': url,
+                                 'snippet': str(item.get('summary') or item.get('snippet') or '')[:600]})
+        except (ValueError, TypeError, AttributeError) as exc:
+            if isinstance(exc, SearchError):
+                raise
+            raise SearchError('response_invalid', '搜索 API 返回格式不支持') from None
+    else:
+        path = '/search?' + urlencode({'q': query, 'count': count, 'mkt': 'zh-CN', 'setlang': 'zh-Hans'})
+        body, content_type = request_search('GET', path, headers={'Accept': 'text/html'})
+        if 'text/html' not in content_type:
+            raise SearchError('response_invalid', '搜索响应格式不支持')
+        parser = SearchResults()
+        parser.feed(body.decode('utf-8', errors='replace'))
+        rows = parser.results
+        if not rows:
+            raise SearchError('challenge_or_layout', '未解析到搜索结果，可能是验证页面或页面结构变化')
+    relevant = relevant_results(query, rows)
+    accepted = relevant[:count]
+    return {'results': accepted, 'provider': provider, 'language': 'zh-CN', 'market': 'zh-CN',
+            'candidate_count': len(rows), 'filtered_count': len(rows) - len(relevant),
+            'result_note': '候选经过基础关键词筛选，仍需核对原文' if accepted else '未获得与查询相关的搜索候选',
+            'untrusted_content': True}
 
 
 slots = asyncio.Semaphore(4)
@@ -116,11 +217,18 @@ async def search(request: Request):
         query = validate_query(payload.get("query", ""), count)
     except (ValueError, TypeError, AttributeError):
         return JSONResponse({"error": "非法搜索参数"}, status_code=400)
+    started = time.monotonic()
     try:
         async with slots:
-            return JSONResponse(await asyncio.to_thread(fetch_search, query, count))
-    except ValueError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=502)
+            result = await asyncio.to_thread(fetch_search, query, count)
+        print(json.dumps({'event': 'search_result', 'provider': result['provider'],
+                          'result_count': len(result['results']), 'filtered_count': result['filtered_count'],
+                          'duration_ms': round((time.monotonic()-started)*1000)}), flush=True)
+        return JSONResponse(result)
+    except SearchError as exc:
+        print(json.dumps({'event': 'search_error', 'code': exc.code,
+                          'duration_ms': round((time.monotonic()-started)*1000)}), flush=True)
+        return JSONResponse({'error': {'code': exc.code, 'message': str(exc)}, 'error_code': exc.code, 'results': []}, status_code=502)
 
 
 app = Starlette(routes=[Route("/search", search, methods=["POST"])])

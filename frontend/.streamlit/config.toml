@@ -7,17 +7,17 @@ showWidgetBorder = true
 # Define both native themes so inputs, menus, charts and tables follow the OS
 # along with the custom CSS. Do not pin theme.base to light.
 [theme.light]
-primaryColor = "#31594c"
-backgroundColor = "#f7f7f8"
-secondaryBackgroundColor = "#f0f1f2"
-textColor = "#202124"
-borderColor = "#e1e3e6"
-dataframeHeaderBackgroundColor = "#f0f1f2"
+primaryColor = "#315e4e"
+backgroundColor = "#f6f7f8"
+secondaryBackgroundColor = "#eef0f2"
+textColor = "#202326"
+borderColor = "#e5e7ea"
+dataframeHeaderBackgroundColor = "#eff0f2"
 
 [theme.dark]
-primaryColor = "#a3c8b3"
-backgroundColor = "#18191b"
-secondaryBackgroundColor = "#242629"
-textColor = "#f0f1f2"
-borderColor = "#393b3f"
-dataframeHeaderBackgroundColor = "#242629"
+primaryColor = "#abd0ba"
+backgroundColor = "#191a1c"
+secondaryBackgroundColor = "#2d3033"
+textColor = "#eff0f2"
+borderColor = "#363a3e"
+dataframeHeaderBackgroundColor = "#242628"

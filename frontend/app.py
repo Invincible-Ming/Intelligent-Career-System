@@ -13,19 +13,21 @@ UI 架构特点：
 from __future__ import annotations
 
 import os
-from datetime import datetime
+from contextlib import nullcontext
 from html import escape
 from typing import Any
 from urllib.parse import urlsplit
 
 import streamlit as st
 from career_ui.brand import APP_ICON, DESCRIPTOR, INTRO, NAME, TAGLINE, brand_html
-from career_ui.credits import render_credit_account, render_credits_page
+from career_ui.credits import render_credit_account, render_credit_admin_page, render_credits_page
 from career_ui.theme import apply_theme, preserve_drafts
-from career_ui.matching import render_match_setup
-from career_ui.chat import begin_chat, render_chat_history
+from career_ui.matching import render_match_history, render_match_setup
+from career_ui.preparation import render_interview_panel, render_learning_panel
+from career_ui.evaluation import render_evaluation_page
+from career_ui.chat import begin_chat, render_chat_history, render_chat_composer
+from career_ui.sidebar import render_chat_sidebar
 from career_ui.links import apply_page_link, pricing_page_url
-from streamlit.components.v1 import html as render_html_component
 
 # ----------------------------------------------------------------------
 # 基础配置
@@ -47,7 +49,7 @@ st.set_page_config(
     page_title=f"{NAME} · AI 求职搭子",
     page_icon=str(APP_ICON),
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="auto",
 )
 
 # Keep presentation separate from authentication and business logic.
@@ -71,40 +73,21 @@ from career_ui.api import (  # noqa: E402
     stream_match_api,
     stream_match_resume_api,
 )
-from career_ui.config import (  # noqa: E402
-    DIFFICULTY_NAMES,
-    SEARCH_MODE_NAMES,
-)
 from career_ui.endpoints import (  # noqa: E402
-    MATCH_STATUS_NAMES,
-    create_interview_plan,
-    create_learning_plan,
-    delete_chat_conversation,
     delete_match_run,
     fetch_match_context,
     get_conversation_messages,
-    get_conversations,
-    get_evaluation_datasets,
-    get_evaluation_report_html,
-    list_evaluation_experiments,
     match_report_of,
-    match_run_label,
-    start_evaluation_experiment,
-    update_chat_conversation,
 )
 from career_ui.knowledge import render_knowledge_page  # noqa: E402
 from career_ui.retrieval import render_match_strategy  # noqa: E402
 from career_ui.render import (  # noqa: E402
     account_identity,
     account_usage,
-    document_label,
     empty_state,
     match_progress_updates,
     match_stepper,
     page_header,
-    show_document_preview,
-    show_interview_plan,
-    show_learning_plan,
     show_match_report,
 )
 from career_ui.session import (  # noqa: E402
@@ -126,7 +109,6 @@ def _switch_to_direct_jd_input() -> None:
     """
 
     st.session_state["jd_source_choice"] = "直接输入"
-    st.rerun()
 
 
 def _continue_nonblocking_review() -> None:
@@ -443,6 +425,7 @@ login_area.empty()
 
 try:
     st.session_state.auth_user = request_api('GET', '/api/auth/me')
+    st.session_state.ui_page_revision = st.session_state.get("ui_page_revision", 0) + 1
 except APIError as exc:
     st.error(str(exc))
     st.stop()
@@ -450,6 +433,19 @@ except APIError as exc:
 
 def select_page(page: str):
     st.session_state.active_page = page
+
+
+def open_match_page():
+    select_page("match")
+    st.rerun(scope="app")
+
+
+def career_navigation(page: str):
+    with st.container(key="career_navigation"):
+        for column, (destination, label) in zip(st.columns(3, gap="small"),
+                (("match", "岗位匹配"), ("interview", "面试准备"), ("learning", "学习计划")), strict=True):
+            column.button(label, key=f"career_{destination}", type="primary" if destination == page else "tertiary",
+                          use_container_width=True, on_click=select_page, args=(destination,))
 
 
 def report_next_actions():
@@ -480,28 +476,13 @@ def start_new_chat():
     st.session_state.rename_target = None
 
 
-def close_conversation_dialog():
-    st.session_state.pop("conversation_delete_target", None)
-
-
-@st.dialog("删除对话", width="small", on_dismiss=close_conversation_dialog)
-def confirm_delete_conversation(identifier: str, title: str):
-    st.write(f"确定删除「{title}」？")
-    st.caption("这段对话及其历史消息将被删除，此操作无法撤销。")
-    confirm, cancel = st.columns(2)
-    if confirm.button("确认删除", key="confirm_conversation_delete", type="primary", use_container_width=True):
-        try:
-            delete_chat_conversation(identifier)
-            if st.session_state.conversation_id == identifier:
-                start_new_chat()
-            close_conversation_dialog()
-            st.toast("对话已删除")
-            st.rerun()
-        except APIError as exc:
-            st.error(str(exc))
-    if cancel.button("取消", key="cancel_conversation_delete", use_container_width=True):
-        close_conversation_dialog()
-        st.rerun()
+def open_conversation(identifier):
+    from career_ui.chat import cancel_active_chat
+    cancel_active_chat()
+    st.session_state.conversation_id = identifier
+    st.session_state.chat_messages = get_conversation_messages(identifier)
+    st.session_state.active_page = "chat"
+    st.rerun(scope="app")
 
 
 @st.dialog("关于简面职说")
@@ -544,6 +525,8 @@ page_options = {
 }
 if is_admin and not ima_mode:
     page_options["evaluation"] = "评测"
+if is_admin:
+    page_options["credit_admin"] = "积分管理"
 apply_page_link(page_options)
 active_page = st.session_state.active_page
 if active_page not in page_options:
@@ -563,84 +546,24 @@ with navigation_area.container():
         brand.html(brand_html())
         with navigation:
             with st.container(key="top_navigation"):
-                navigation_pages = {page: label for page, label in page_options.items() if page != "credits"}
+                navigation_pages = {"chat": "对话", "knowledge": "资料", "match": "求职", "credits": "我的"}
+                if "evaluation" in page_options:
+                    navigation_pages["evaluation"] = "评测"
+                navigation_active = "match" if active_page in ("interview", "learning") else (
+                    "credits" if active_page == "credit_admin" else active_page)
                 for column, (page, label) in zip(st.columns(len(navigation_pages), gap="small"), navigation_pages.items(), strict=False):
                     with column:
                         st.button(
                             label, key=f"nav_{page}", use_container_width=True,
-                            type="primary" if active_page == page else "tertiary",
+                            type="primary" if navigation_active == page else "tertiary",
                             on_click=select_page, args=(page,),
                         )
         with account_column:
             account_area = st.empty()
 
-with chat_sidebar_area.container():
-    st.markdown('<div class="sidebar-brand">对话</div>', unsafe_allow_html=True)
-    st.button("新对话", icon=":material/edit_square:", key="new_chat",
-              use_container_width=True, on_click=start_new_chat)
-    st.markdown('<div class="sidebar-label">最近对话</div>', unsafe_allow_html=True)
-    with st.container(key="conversation_list"):
-        history_convs = get_conversations()
-        if not history_convs:
-            st.caption("你的对话会显示在这里")
-        for conv in history_convs:
-            conv_id = str(conv["id"])
-            title = conv.get("title") or "新对话"
-            is_pinned = bool(conv.get("pinned"))
-            is_active = active_page == "chat" and st.session_state.conversation_id == conv_id
-            with st.container():
-                title_col, menu_col = st.columns([1, 0.18], gap="small", vertical_alignment="center")
-                with title_col:
-                    if st.button(title, key=f"conv_{conv_id}", help=title,
-                                 type="primary" if is_active else "tertiary", use_container_width=True):
-                        try:
-                            from career_ui.chat import cancel_active_chat
-                            cancel_active_chat()
-                            history_msgs = get_conversation_messages(conv_id)
-                            st.session_state.conversation_id = conv_id
-                            st.session_state.chat_messages = history_msgs
-                            st.session_state.active_page = "chat"
-                            st.rerun()
-                        except APIError as exc:
-                            st.error(str(exc))
-                with menu_col:
-                    # ChatGPT 风格：每行一个"…"菜单，包含重命名 / 置顶 / 删除。
-                    with st.popover("", icon=":material/more_horiz:", key=f"conv_menu_{conv_id}"):
-                        if st.session_state.rename_target == conv_id:
-                            new_title = st.text_input("新的标题", value=title, max_chars=100,
-                                                      key=f"rename_input_{conv_id}")
-                            save_col, cancel_col = st.columns(2)
-                            if save_col.button("保存", key=f"rename_save_{conv_id}", type="primary",
-                                               use_container_width=True):
-                                try:
-                                    update_chat_conversation(conv_id, title=new_title.strip() or title)
-                                    st.session_state.rename_target = None
-                                    st.toast("已重命名")
-                                    st.rerun()
-                                except APIError as exc:
-                                    st.error(str(exc))
-                            if cancel_col.button("取消", key=f"rename_cancel_{conv_id}", use_container_width=True):
-                                st.session_state.rename_target = None
-                                st.rerun()
-                        elif st.button("重命名", icon=":material/edit:", key=f"rename_open_{conv_id}",
-                                       use_container_width=True):
-                            st.session_state.rename_target = conv_id
-                            st.rerun()
-                        if st.button("取消置顶" if is_pinned else "置顶",
-                                     icon=":material/keep_off:" if is_pinned else ":material/keep:",
-                                     key=f"pin_{conv_id}", use_container_width=True):
-                            try:
-                                update_chat_conversation(conv_id, pinned=not is_pinned)
-                                st.toast("已置顶" if not is_pinned else "已取消置顶")
-                                st.rerun()
-                            except APIError as exc:
-                                st.error(f"操作失败：{exc}")
-                        if st.button("删除", icon=":material/delete:", key=f"delete_{conv_id}",
-                                     use_container_width=True):
-                            st.session_state["conversation_delete_target"] = (conv_id, title)
-
-if st.session_state.get("conversation_delete_target"):
-    confirm_delete_conversation(*st.session_state.conversation_delete_target)
+if active_page == "chat":
+    with chat_sidebar_area.container():
+        render_chat_sidebar(on_new=start_new_chat, on_open=open_conversation)
 
 with account_area.container():
     with st.container(key="header_account"):
@@ -651,17 +574,23 @@ with account_area.container():
         with st.popover(
                 f"{username} 的账户",
                 key=f"account_popover_{active_page}_{st.session_state.account_menu_generation}",
-                use_container_width=True):
+                use_container_width=True, on_change="rerun") as account_popover:
             with st.container(key="account_menu"):
                 account_identity(st.session_state.auth_user)
-                render_credit_account()
-                with st.container(key="quota_section"):
-                    try:
-                        usage = request_api('GET', '/api/auth/usage')
-                    except APIError:
-                        usage = None
-                    account_usage(usage)
+                # Hidden menus should not mount periodic balance refreshes.
+                if account_popover.open:
+                    render_credit_account()
+                    with st.container(key="quota_section"):
+                        try:
+                            usage = request_api('GET', '/api/auth/usage')
+                        except APIError:
+                            usage = None
+                        account_usage(usage)
                 with st.container(key="account_actions"):
+                    if is_admin and st.button('积分管理', icon=":material/manage_accounts:",
+                                              key="open_credit_admin", type="tertiary", use_container_width=True):
+                        select_page("credit_admin")
+                        st.rerun()
                     if st.button('积分明细', icon=":material/receipt_long:", key="open_credit_page",
                                  type="tertiary", use_container_width=True):
                         select_page("credits")
@@ -689,9 +618,7 @@ if st.session_state.pop("about_pending", False):
 # At root level Streamlit pins this input to the bottom and handles sidebar resizing.
 prompt_input = None
 if active_page == "chat":
-    prompt_input = st.chat_input("和简面职说聊聊…", key="chat_prompt",
-                                 max_chars=security_options()["chat_max_input_chars"],
-                                 disabled=bool(st.session_state.get("chat_task")))
+    prompt_input = render_chat_composer(max_chars=security_options()["chat_max_input_chars"])
 
 with private_area.container():
     # ----------------------------------------------------------------------
@@ -707,8 +634,8 @@ with private_area.container():
             username = escape(st.session_state.auth_user['username'])
             st.html(f'<div class="chat-welcome"><div class="welcome-kicker">{NAME} · 你的求职搭子</div>'
                     f'<h1>你好，{username}</h1><p>{TAGLINE}</p></div>')
-        with st.container(key="chat_history"):
-            render_chat_history()
+        # The history renderer owns its keyed container and viewport guard.
+        render_chat_history()
 
     # ----------------------------------------------------------------------
     # 2. 知识库管理页面
@@ -722,7 +649,8 @@ with private_area.container():
     # ----------------------------------------------------------------------
 
     if active_page == "match":
-        page_header("求职准备", "看清匹配程度，再准备面试与学习计划。", eyebrow="让每一次投递更有方向")
+        career_navigation("match")
+        page_header("求职准备", "读懂岗位，也看见自己的优势。", eyebrow="你的求职准备")
         step_area = st.empty()
         step_area.html(match_stepper(3 if st.session_state.get("match_report") or st.session_state.get("match_paused") else 1))
         delete_notice = st.session_state.pop("match_delete_notice", None)
@@ -747,7 +675,7 @@ with private_area.container():
             st.button("前往知识库", key="match_open_knowledge", on_click=select_page, args=("knowledge",))
         else:
             has_report = bool(st.session_state.get("match_report") or st.session_state.get("match_paused"))
-            with st.expander("重新匹配" if has_report else "选择简历与岗位", expanded=not has_report):
+            with st.expander("重新匹配") if has_report else nullcontext():
                 render_match_setup(resume_documents=resume_documents, job_documents=job_documents,
                                    ready_documents=ready_documents,
                                    on_run=lambda **values: _run_match_flow(**values, step_area=step_area),
@@ -878,73 +806,8 @@ with private_area.container():
         if match_report and not st.session_state.get("match_paused"):
             st.divider()
             show_match_report(match_report, actions=report_next_actions, menu=report_menu)
+        render_match_history(history_runs, all_documents, on_delete=_confirm_delete_match_run)
         render_match_strategy(st.session_state.auth_user)
-        if history_runs:
-            paused_count = sum(1 for r in history_runs if r.get("status") == "paused")
-            with st.expander(
-                    "岗位匹配历史记录",
-                    expanded=bool(paused_count) or bool(st.session_state.get("match_paused")),
-            ):
-                if paused_count:
-                    st.info(f"检测到 **{paused_count}** 个已挂起、等待人工审核的任务，可直接载入继续。")
-                for run in history_runs:
-                    run_id = str(run["run_id"])
-                    status = run.get("status")
-                    with st.container():
-                        col_info, col_state, col_action, col_delete = st.columns(
-                            [5, 1.3, 1.3, .9], vertical_alignment="center",
-                        )
-                        with col_info:
-                            st.markdown(f"**{match_run_label(run, all_documents)}**")
-                            st.caption(f"任务 ID：{run_id[:8]}…")
-                        with col_state:
-                            if status == "completed":
-                                st.success(MATCH_STATUS_NAMES[status])
-                            elif status == "paused":
-                                st.warning(MATCH_STATUS_NAMES[status])
-                            elif status == "failed":
-                                st.error(MATCH_STATUS_NAMES[status])
-                            else:
-                                st.info(MATCH_STATUS_NAMES.get(status, str(status)))
-                        with col_action:
-                            if status == "paused":
-                                if st.button("载入审核", key=f"load-run-{run_id}", use_container_width=True):
-                                    res_data = run.get("result") or {}
-                                    st.session_state["match_run_id"] = run_id
-                                    st.session_state["match_thread_id"] = run_id
-                                    st.session_state["match_paused"] = True
-                                    st.session_state["preliminary_report"] = res_data.get("current_report") or res_data
-                                    st.session_state.pop("match_report", None)
-                                    st.success("已成功加载任务存档！")
-                                    st.rerun()
-                            elif status == "completed":
-                                if st.button("查看报告", key=f"view-run-{run_id}", use_container_width=True):
-                                    report = match_report_of(run)
-                                    if not report:
-                                        st.warning("该任务没有可展示的报告")
-                                    else:
-                                        st.session_state["match_report"] = report
-                                        st.session_state["reveal_match_report"] = True
-                                        st.session_state["match_paused"] = False
-                                        st.session_state.pop("preliminary_report", None)
-                                        st.session_state["match_run_id"] = run_id
-                                        st.session_state["match_thread_id"] = run_id
-                                        st.rerun()
-                            else:
-                                st.caption("—")
-                        with col_delete:
-                            can_delete = status in ("completed", "failed", "paused")
-                            if st.button(
-                                "删除", key=f"delete-match-run-{run_id}", use_container_width=True,
-                                disabled=not can_delete,
-                                help=None if can_delete else "任务正在运行，请等待完成后再删除",
-                            ):
-                                _confirm_delete_match_run(run_id, match_run_label(run, all_documents))
-                        if status == "failed" and run.get("error_message"):
-                            st.caption(f"失败原因：{run['error_message']}")
-        else:
-            st.caption("暂无历史匹配任务，完成第一次匹配后会显示在这里。")
-
 
         if st.session_state.pop("reveal_match_report", False):
             # Trusted presentation code only; never interpolate report/user text here.
@@ -958,146 +821,20 @@ with private_area.container():
     # ----------------------------------------------------------------------
 
     if active_page == "interview":
-        page_header("准备你的下一场面试", "基于刚才的岗位匹配报告，生成个人准备方案。", eyebrow="把方向变成行动")
+        career_navigation("interview")
+        page_header("面试准备", "练好关键问题，带着底气去面试。", eyebrow="基于你的岗位匹配报告")
 
-        with st.container(key="interview_setup", border=True):
-            history_runs, all_documents = fetch_match_context()
-            completed_runs = [r for r in history_runs if r.get("status") == "completed"]
-
-            if completed_runs:
-                labels = [match_run_label(r, all_documents) for r in completed_runs]
-                current_run_id = st.session_state.get("match_run_id")
-                default_index = 0
-                for i, run in enumerate(completed_runs):
-                    if str(run["run_id"]) == current_run_id:
-                        default_index = i
-                        break
-                selected_index = st.selectbox(
-                    "选择岗位匹配任务",
-                    options=range(len(completed_runs)),
-                    index=default_index,
-                    format_func=lambda i: labels[i],
-                    help="面试题将基于该任务中匹配出的岗位要求与能力缺口生成",
-                )
-                interview_run_id = str(completed_runs[selected_index]["run_id"])
-            else:
-                empty_state("从一次岗位匹配开始", "完成匹配后，在这里获得围绕岗位要求与能力差距的面试问题。")
-                st.button("前往岗位匹配", key="interview_open_match", on_click=select_page, args=("match",))
-                interview_run_id = None
-
-            interview_left, interview_right = st.columns(2)
-            with interview_left:
-                interview_difficulty = st.selectbox(
-                    "面试难度",
-                    options=["junior", "intermediate", "senior"],
-                    format_func=lambda value: DIFFICULTY_NAMES[value],
-                    key="interview_difficulty",
-                )
-            with interview_right:
-                interview_question_count = st.slider(
-                    "预测题目数量", min_value=3, max_value=15,
-                    value=None if "interview_count" in st.session_state else 8, key="interview_count",
-                )
-
-            if st.button(
-                    "生成面试题与回答要点",
-                    type="primary",
-                    disabled=not interview_run_id,
-                    use_container_width=False,
-            ):
-                try:
-                    with st.spinner("正在根据岗位要求和你的经历准备面试题…"):
-                        interview_response = create_interview_plan(
-                            match_run_id=interview_run_id,
-                            difficulty=interview_difficulty,
-                            question_count=interview_question_count,
-                        )
-
-                    interview_result = interview_response.get("result")
-                    if not interview_result:
-                        raise APIError("面试接口未返回有效结果")
-
-                    st.session_state["interview_plan"] = interview_result
-                    st.session_state["interview_plan_source_run_id"] = interview_run_id
-                    st.session_state["interview_plan_run_id"] = str(interview_response.get("run_id") or "")
-                    st.success("面试题目生成完成！")
-                except APIError as exc:
-                    st.error(str(exc))
-
-        interview_plan = st.session_state.get("interview_plan")
-        if interview_plan:
-            st.divider()
-            show_interview_plan(interview_plan)
+        render_interview_panel(open_match=open_match_page)
 
     # ----------------------------------------------------------------------
     # 5. 学习计划页面
     # ----------------------------------------------------------------------
 
     if active_page == "learning":
-        page_header("为目标留一点时间", "基于刚才的岗位匹配报告，生成个人准备方案。", eyebrow="把方向变成行动")
+        career_navigation("learning")
+        page_header("学习计划", "把能力差距，拆成每周能完成的小目标。", eyebrow="基于你的岗位匹配报告")
 
-        with st.container(key="learning_setup", border=True):
-            history_runs, all_documents = fetch_match_context()
-            completed_runs = [r for r in history_runs if r.get("status") == "completed"]
-
-            if completed_runs:
-                labels = [match_run_label(r, all_documents) for r in completed_runs]
-                current_run_id = st.session_state.get("match_run_id")
-                default_index = 0
-                for i, run in enumerate(completed_runs):
-                    if str(run["run_id"]) == current_run_id:
-                        default_index = i
-                        break
-                selected_index = st.selectbox(
-                    "选择岗位匹配任务",
-                    options=range(len(completed_runs)),
-                    index=default_index,
-                    format_func=lambda i: labels[i],
-                    help="系统将基于该匹配任务中找出的缺失技能制定学习路径",
-                )
-                learning_run_id = str(completed_runs[selected_index]["run_id"])
-            else:
-                empty_state("先确定你的目标岗位", "完成一次岗位匹配后，结合可投入的时间，制定适合自己的学习安排。")
-                st.button("前往岗位匹配", key="learning_open_match", on_click=select_page, args=("match",))
-                learning_run_id = None
-
-            learning_left, learning_right = st.columns(2)
-            with learning_left:
-                available_weeks = st.slider("学习周期（周）", min_value=1, max_value=24,
-                                           value=None if "learning_weeks" in st.session_state else 4, key="learning_weeks")
-            with learning_right:
-                hours_per_week = st.slider("每周投入时间（小时）", min_value=1, max_value=40,
-                                          value=None if "learning_hours" in st.session_state else 10, key="learning_hours")
-
-            if st.button(
-                    "生成学习计划",
-                    type="primary",
-                    disabled=not learning_run_id,
-                    use_container_width=False,
-            ):
-                try:
-                    with st.spinner("正在安排学习重点与每周计划…"):
-                        learning_response = create_learning_plan(
-                            match_run_id=learning_run_id,
-                            available_weeks=available_weeks,
-                            hours_per_week=hours_per_week,
-                        )
-
-                    learning_result = learning_response.get("result")
-                    if not learning_result:
-                        raise APIError("学习计划接口未返回有效结果")
-
-                    st.session_state["learning_plan"] = learning_result
-                    st.session_state["learning_plan_source_run_id"] = learning_run_id
-                    st.session_state["learning_plan_run_id"] = str(learning_response.get("run_id") or "")
-                    st.success("学习路线规划完成！")
-                except APIError as exc:
-                    st.error(str(exc))
-
-        learning_plan = st.session_state.get("learning_plan")
-        if learning_plan:
-            st.divider()
-            show_learning_plan(learning_plan)
+        render_learning_panel(open_match=open_match_page)
 
     # ----------------------------------------------------------------------
     # 6. 评测页面（仅管理员）
@@ -1106,161 +843,8 @@ with private_area.container():
     if active_page == "credits":
         render_credits_page()
 
+    if active_page == "credit_admin":
+        render_credit_admin_page()
+
     if active_page == "evaluation":
-        page_header("检索评测", "比较不同检索方案，衡量回答质量与证据支持程度。", eyebrow="管理员工作台")
-        with st.expander("评测范围与运行说明"):
-            st.caption("仅检索当前账号的就绪文档；各配置复用同一批文档和现有切块，切块参数变化需先建立对应索引。")
-
-        st.session_state.setdefault("experiment_names", {})
-        st.session_state.setdefault("variant_count", 0)
-        st.session_state.setdefault("show_report_html", None)
-
-        try:
-            datasets = get_evaluation_datasets()
-            experiments = list_evaluation_experiments()
-        except APIError as exc:
-            datasets = []
-            experiments = []
-            st.error(str(exc))
-
-        experiment_title, refresh_col = st.columns([5, 1], vertical_alignment="center")
-        experiment_title.subheader("实验列表")
-        if refresh_col.button("刷新状态", use_container_width=True):
-            st.rerun()
-        running_any = False
-        if not experiments:
-            empty_state("还没有评测实验", "选择数据集并创建实验后，在这里查看运行状态和结果报告。")
-        for experiment in experiments:
-            experiment_id = experiment["experiment_id"]
-            status = experiment.get("status")
-            name = st.session_state["experiment_names"].get(experiment_id, experiment_id[:8])
-            with st.container():
-                info_col, state_col = st.columns([3, 2], vertical_alignment="center")
-                with info_col:
-                    st.markdown(f"**{name}**")
-                    st.caption(f"实验 ID：{experiment_id[:8]}…")
-                with state_col:
-                    if status == "running":
-                        running_any = True
-                        st.info(f"进行中 · {int(experiment.get('progress', 0) * 100)}%")
-                    elif status == "completed":
-                        st.success("已完成")
-                    elif status == "failed":
-                        st.error("失败")
-                    else:
-                        st.warning(str(status))
-                if status == "running":
-                    st.progress(experiment.get("progress", 0.0))
-                if experiment.get("error"):
-                    st.caption(f"失败原因：{experiment['error']}")
-                if status == "completed" and experiment.get("report_path"):
-                    if st.button("查看报告", key=f"view-report-{experiment_id}", use_container_width=True):
-                        try:
-                            st.session_state["show_report_html"] = get_evaluation_report_html(experiment["report_path"])
-                            st.rerun()
-                        except APIError as exc:
-                            st.error(str(exc))
-        if running_any:
-            st.caption("有实验正在运行，点击「刷新状态」更新进度。")
-
-        if st.session_state.get("show_report_html"):
-            st.divider()
-            report_col, close_col = st.columns([5, 1])
-            with report_col:
-                st.subheader("报告预览")
-            with close_col:
-                st.write("")
-                if st.button("关闭报告", use_container_width=True):
-                    st.session_state["show_report_html"] = None
-                    st.rerun()
-            render_html_component(st.session_state["show_report_html"], height=900, scrolling=True)
-            st.download_button(
-                "下载报告 HTML",
-                data=st.session_state["show_report_html"],
-                file_name="evaluation_report.html",
-                mime="text/html",
-            )
-
-
-        def evaluation_config_form(prefix: str, default_name: str) -> dict[str, Any]:
-            """渲染一个评测配置（基线或变体），返回与后端 ExperimentConfig 对齐的字典。"""
-            name_col, mode_col = st.columns(2)
-            config_name = name_col.text_input("配置名称", value=default_name, key=f"{prefix}-name")
-            search_mode = mode_col.selectbox(
-                "检索策略",
-                options=["hybrid", "dense", "bm25"],
-                key=f"{prefix}-mode",
-                format_func=lambda value: SEARCH_MODE_NAMES[value],
-            )
-            top_col, rerank_col = st.columns(2)
-            top_k = top_col.slider("检索返回数 Top-K", 1, 20, 5, key=f"{prefix}-topk")
-            enable_reranker = rerank_col.toggle("启用重排序", value=True, key=f"{prefix}-rerank")
-            rerank_top_k = st.slider(
-                "重排序返回数", 1, 10, 5, key=f"{prefix}-rtopk", disabled=not enable_reranker,
-            )
-            if enable_reranker:
-                st.caption(f"重排后最多返回 {min(top_k, rerank_top_k)} 条上下文。")
-            enable_reflection = st.toggle("启用反思修正", value=False, key=f"{prefix}-reflect")
-            max_iterations = st.slider(
-                "反思轮数", 1, 5, 2, key=f"{prefix}-iters", disabled=not enable_reflection,
-            )
-            return {
-                "name": config_name.strip() or default_name,
-                "search": {
-                    "top_k": top_k,
-                    "search_mode": search_mode,
-                    "enable_reranker": enable_reranker,
-                    "reranker_top_k": rerank_top_k,
-                },
-                "reflection": {
-                    "enable_reflection": enable_reflection,
-                    "max_iterations": max_iterations,
-                },
-            }
-
-
-        st.subheader("新建实验")
-        if not datasets:
-            st.warning("评测目录（backend/app/evaluation/）下暂无可用数据集，请先放置 JSON 数据集")
-        else:
-            dataset = st.selectbox(
-                "测试数据集",
-                options=datasets,
-                format_func=lambda d: f"{d['name']}（{d['case_count']} 条）",
-                help=datasets[0]["description"] if len(datasets) == 1 else None,
-            )
-            name_col, concurrency_col, timeout_col = st.columns([2, 1, 1])
-            experiment_name = name_col.text_input(
-                "实验名称",
-                value=f"exp_{datetime.now().strftime('%m%d_%H%M')}",
-                key="exp-name",
-            )
-            max_concurrency = concurrency_col.slider("并发数", 1, 20, 5, key="exp-concurrency")
-            timeout_seconds = timeout_col.slider("单查询超时（秒）", 10, 600, 120, step=10, key="exp-timeout")
-
-            with st.expander("基线配置", expanded=True):
-                baseline_config = evaluation_config_form("baseline", "baseline")
-
-            variant_count = st.slider("对比变体数量（不含基线）", 0, 3, key="variant_count")
-            variant_configs = []
-            for i in range(variant_count):
-                with st.expander(f"对比变体 {i + 1}"):
-                    variant_configs.append(evaluation_config_form(f"variant-{i + 1}", f"variant_{i + 1}"))
-
-            if st.button("启动评测实验", type="primary", use_container_width=True):
-                safe_name = experiment_name.strip() or f"exp_{datetime.now().strftime('%m%d_%H%M')}"
-                config = {
-                    "experiment_name": safe_name,
-                    "baseline": baseline_config,
-                    "variants": variant_configs,
-                    "test_dataset_path": dataset["filename"],
-                    "max_concurrency": max_concurrency,
-                    "timeout_seconds": timeout_seconds,
-                }
-                try:
-                    created = start_evaluation_experiment(config)
-                    st.session_state["experiment_names"][created["experiment_id"]] = safe_name
-                    st.success(f"实验已启动：{safe_name}")
-                    st.rerun()
-                except APIError as exc:
-                    st.error(str(exc))
+        render_evaluation_page()

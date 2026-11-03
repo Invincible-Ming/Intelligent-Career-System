@@ -3,6 +3,7 @@ import { requireSession, session } from '../../services/session'
 import { markdown } from '../../services/markdown'
 import { streamChat } from '../../services/stream'
 import { Conversation, Message, Options } from '../../services/types'
+import { replyStatsLabel } from '../../services/presentation'
 
 const PAGE_SIZE = 50
 let active: ReturnType<typeof streamChat> | null = null
@@ -10,12 +11,27 @@ let alive = false
 let visible = false
 let generation = 0
 function renderMessages(messages: Message[]): Message[] {
-  return messages.map(message => ({ ...message, html: message.role === 'assistant' ? markdown(message.content) : '' }))
+  return messages.map(message => ({ ...message, html: message.role === 'assistant' ? markdown(message.content,(message.sources||[]).map(s=>s.citation_id)) : '',
+    statsText:replyStatsLabel(message.reply_stats),
+    knowledgeNotice:message.knowledge_search?.paused?'本轮资料库检索超时，相关信息未能通过这次检索核实。':'',
+    research_plan:message.research_plan?{...message.research_plan,
+      statusText:({running:'执行中',completed:'检索步骤已完成',partial:'证据不足',blocked:'已停止',interrupted:'已中断'} as Record<string,string>)[message.research_plan.status]||'准备中',
+      steps:message.research_plan.steps.map(step=>({...step,statusText:({pending:'待执行',running:'执行中',completed:'完成',failed:'未完成',skipped:'已跳过'} as Record<string,string>)[step.status]||'待执行'}))}:null,
+    tool_execution:(message.tool_execution||[]).map(item=>({...item,statusText:item.status==='failed'?'失败':'完成'})),
+    tool_calls:(message.tool_calls || []).map(call => {
+      const status = message.incomplete && call.status === 'running' ? 'interrupted' : call.status
+      const labels:Record<string,string>={running:'进行中',completed:'已返回',empty:'未找到相关结果',failed:'调用失败',interrupted:'已中断'}
+      const text = status === 'completed' && typeof call.result_count === 'number' ? (call.name==='search_web'?'返回 '+call.result_count+' 条候选':'找到 '+call.result_count+' 条结果') : labels[status] || '已返回'
+      return {...call,statusText:text+(call.reused?' · 复用已有返回':'')+(typeof call.duration_ms === 'number'?' · '+(call.duration_ms/1000).toFixed(1)+' 秒':'')}
+    }),
+    sources:(message.sources || []).map(source => ({...source,display_id:source.citation_id.replace(/^S/,''),location:(source.source==='web'?'公开网页':source.source==='ima'?'ima 知识库':source.visibility==='public'?'公共资料':'我的文件')
+      +(source.page_start?' · 第 '+source.page_start+(source.page_end&&source.page_end!==source.page_start?'–'+source.page_end:'')+' 页':'')
+      +(source.section?' · '+source.section:'')})) }))
 }
 Page({
   _historyRequest: 0,
   _pendingPrompt: '',
-  data: { username:'', draft:'', messages:[] as Message[], conversations:[] as Conversation[], conversationId:'', sending:false, historyOpen:false, error:'', scrollTo:'', maxChars:4000, historyOffset:0, canLoadMore:false, loadingHistory:false },
+  data: { username:'', draft:'', messages:[] as Message[], conversations:[] as Conversation[], conversationId:'', sending:false, webSearch:false, historyOpen:false, error:'', scrollTo:'', maxChars:4000, chatTimeoutSeconds:90, historyOffset:0, canLoadMore:false, loadingHistory:false },
   onLoad() { alive = true },
   async onShow() {
     alive = visible = true
@@ -24,7 +40,7 @@ Page({
     try {
       const options = await request<Options>('/auth/options')
       if (!alive || !visible) return
-      this.setData({ maxChars:options.chat_max_input_chars })
+      this.setData({ maxChars:options.chat_max_input_chars, chatTimeoutSeconds:options.chat_total_timeout||90 })
       await this.loadConversations()
       if (this.data.conversationId && !this.data.sending) await this.loadLatest(this.data.conversationId)
     } catch (error) { if (visible) notifyError(error) }
@@ -32,6 +48,23 @@ Page({
   onHide() { visible = false; this.stop() },
   onUnload() { alive = visible = false; this.stop() },
   input(e: WechatMiniprogram.Input) { this.setData({ draft:e.detail.value }) },
+  toggleWebSearch() { if(!this.data.sending)this.setData({webSearch:!this.data.webSearch}) },
+  toggleTools(e:WechatMiniprogram.TouchEvent) {
+    const index=Number(e.currentTarget.dataset.index),message=this.data.messages[index]
+    if(message)this.setData({['messages['+index+'].toolsOpen']:!message.toolsOpen})
+  },
+  toggleSources(e:WechatMiniprogram.TouchEvent) {
+    const index=Number(e.currentTarget.dataset.index),message=this.data.messages[index]
+    if(message)this.setData({['messages['+index+'].sourcesOpen']:!message.sourcesOpen})
+  },
+  openSource(e:WechatMiniprogram.TouchEvent) {
+    const id=String(e.currentTarget.dataset.id||'')
+    if(/^[0-9a-f-]{36}$/.test(id))wx.navigateTo({url:'/pages/document/index?id='+encodeURIComponent(id)})
+  },
+  copyWebLink(e:WechatMiniprogram.TouchEvent) {
+    const url=String(e.currentTarget.dataset.url||'')
+    if(/^https?:\/\//.test(url))void wx.setClipboardData({data:url})
+  },
   async loadConversations() {
     const conversations = await request<Conversation[]>('/chat/conversations')
     if (alive && visible) this.setData({ conversations })
@@ -126,7 +159,7 @@ Page({
   async send() {
     const prompt = this.data.draft.trim()
     if (!prompt || this.data.sending || this.data.loadingHistory || !visible) return
-    const epoch = ++generation
+    const epoch = ++generation, webSearch = this.data.webSearch
     this._pendingPrompt = prompt
     this.setData({ sending:true, error:'', draft:'', historyOpen:false })
     try {
@@ -141,22 +174,44 @@ Page({
       }
       if (!alive || !visible || epoch !== generation) return
       this._pendingPrompt = ''
-      const messages = this.data.messages.concat([{ role:'user', content:prompt }, { role:'assistant', content:'' }])
+      const messages = this.data.messages.concat([{ role:'user', content:prompt }, { role:'assistant', content:'', progress:{stage:'preparing',label:'我在准备回复…'} }])
       this.setData({ messages }); this.toBottom()
       const index = messages.length - 1
-      const stream = streamChat({ conversation_id:id, message:prompt, stream:true }, event => {
+      const stream = streamChat({ conversation_id:id, message:prompt, stream:true, web_search:webSearch }, event => {
         if (!alive || !visible || epoch !== generation) return
         const delta = event.choices?.[0]?.delta?.content || event.content || ''
         const updates: Record<string,unknown> = {}
-        if (delta) {
-          messages[index].content += delta
+        if (delta || event.event === 'answer_replace') {
+          messages[index].content = event.event === 'answer_replace' ? event.content || '' : messages[index].content + delta
           updates['messages[' + index + '].content'] = messages[index].content
-          updates['messages[' + index + '].html'] = markdown(messages[index].content)
+          updates['messages[' + index + '].html'] = markdown(messages[index].content,(messages[index].sources||[]).map(s=>s.citation_id))
         }
+        if(event.progress){messages[index].progress=event.progress;updates['messages['+index+'].progress']=event.progress}
+        if(event.processing_steps)messages[index].processing_steps=event.processing_steps
         if (event.message_id) { messages[index].id = event.message_id; updates['messages[' + index + '].id'] = event.message_id }
+        if(event.sources)messages[index].sources=event.sources
+        if(event.tool_calls)messages[index].tool_calls=event.tool_calls
+        if(event.research_plan)messages[index].research_plan=event.research_plan
+        if(event.tool_execution)messages[index].tool_execution=event.tool_execution
+        if(event.reply_stats)messages[index].reply_stats=event.reply_stats
+        if(event.knowledge_search)messages[index].knowledge_search=event.knowledge_search
+        if(event.choices?.[0]?.finish_reason)messages[index].finish_reason=event.choices[0].finish_reason
+        if(event.sources||event.tool_calls||event.research_plan||event.tool_execution||event.reply_stats||event.knowledge_search||event.choices?.[0]?.finish_reason){
+          const rendered=renderMessages([messages[index]])[0]
+          updates['messages['+index+'].html']=rendered.html
+          updates['messages['+index+'].sources']=rendered.sources
+          updates['messages['+index+'].tool_calls']=rendered.tool_calls
+          updates['messages['+index+'].research_plan']=rendered.research_plan
+          updates['messages['+index+'].tool_execution']=rendered.tool_execution
+          updates['messages['+index+'].finish_reason']=rendered.finish_reason
+          updates['messages['+index+'].reply_stats']=rendered.reply_stats
+          updates['messages['+index+'].statsText']=rendered.statsText
+          updates['messages['+index+'].knowledge_search']=rendered.knowledge_search
+          updates['messages['+index+'].knowledgeNotice']=rendered.knowledgeNotice
+        }
         if (Object.keys(updates).length) this.setData(updates)
         this.toBottom()
-      })
+      }, this.data.chatTimeoutSeconds)
       active = stream
       await stream.done
       if (alive && visible && epoch === generation) {

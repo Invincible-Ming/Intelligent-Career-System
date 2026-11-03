@@ -439,7 +439,8 @@ def split_sentences(text: str, size: int, overlap: int) -> list[str]:
     return out
 
 
-def build_chunks(blocks: list[Block], size: int = 800, overlap: int = 100) -> list[dict]:
+def build_chunks_legacy(blocks: list[Block], size: int = 800, overlap: int = 100) -> list[dict]:
+    """Reproduce stored pre-typed layouts for evaluation, without rebuilding old indexes."""
     if size < 64 or not 0 <= overlap < size:
         raise ValueError("要求 size >= 64 且 0 <= overlap < size")
     normalized = []
@@ -524,6 +525,14 @@ def build_chunks(blocks: list[Block], size: int = 800, overlap: int = 100) -> li
                 }
             )
     return chunks
+
+
+def build_chunks(blocks: list[Block], size: int = 800, overlap: int = 100, *,
+                 document_type: str = "knowledge", extension: str = "") -> list[dict]:
+    """Compatibility entry point. Persistence callers store the full ChunkLayout."""
+    from app.services.document_chunking import build_chunk_layout
+
+    return build_chunk_layout(blocks, size, overlap, document_type=document_type, extension=extension).chunks
 
 
 def serialize_blocks(blocks: list[Block]) -> list[dict]:

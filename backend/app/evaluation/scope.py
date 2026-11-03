@@ -11,7 +11,8 @@ from sqlalchemy import select
 from app.core.database import AsyncSessionLocal
 from app.core.models import Document, DocumentParse
 from app.evaluation.config import ExperimentConfig
-from app.services.document_pipeline import PIPELINE_VERSION, Block, build_chunks
+from app.services.document_chunking import CHUNKING_VERSION
+from app.services.document_pipeline import PIPELINE_VERSION, Block, build_chunks, build_chunks_legacy
 
 
 def normalize_owner_id(owner_id: str) -> str:
@@ -32,7 +33,9 @@ def _validate_chunk_layout(rows: list[Any], config: ExperimentConfig) -> None:
         (item.search.chunk_size, item.search.chunk_overlap)
         for item in [config.baseline, *config.variants]
     }
-    for document_id, pipeline_version, raw_blocks, stored_chunks in rows:
+    for row in rows:
+        document_id, pipeline_version, raw_blocks, stored_chunks, *extra = row
+        stored_config = extra[0] if extra else {}
         if pipeline_version != PIPELINE_VERSION or not raw_blocks or not stored_chunks:
             raise ValueError(
                 f"文档 {document_id} 缺少当前版本的分块记录，请重新上传后评测"
@@ -41,7 +44,15 @@ def _validate_chunk_layout(rows: list[Any], config: ExperimentConfig) -> None:
             blocks = [Block(**block) for block in raw_blocks]
             existing = [chunk["content"] for chunk in stored_chunks]
             for size, overlap in layouts:
-                rebuilt = [chunk["content"] for chunk in build_chunks(blocks, size, overlap)]
+                if stored_config:
+                    if stored_config.get("version") != CHUNKING_VERSION:
+                        raise ValueError(f"文档 {document_id} 分块策略版本不兼容，请重新分块后评测")
+                    rebuilt = [chunk["content"] for chunk in build_chunks(
+                        blocks, size, overlap, document_type=stored_config["document_type"],
+                        extension=stored_config["extension"],
+                    )]
+                else:
+                    rebuilt = [chunk["content"] for chunk in build_chunks_legacy(blocks, size, overlap)]
                 if rebuilt != existing:
                     raise ValueError(
                         f"chunk_size={size}、chunk_overlap={overlap} 与文档 {document_id} "
@@ -60,7 +71,7 @@ async def prepare_evaluation_scope(
         rows = (await session.execute(
             select(
                 Document.id, DocumentParse.pipeline_version,
-                DocumentParse.blocks, DocumentParse.chunks,
+                DocumentParse.blocks, DocumentParse.chunks, DocumentParse.chunking_config,
             )
             .outerjoin(DocumentParse, DocumentParse.document_id == Document.id)
             .where(Document.owner_id == uuid.UUID(owner_id), Document.status == "ready")

@@ -1,7 +1,5 @@
-# 固定小版本：backend/tests/test_frontend_*.py 用 Streamlit AppTest 断言具体行为，
-# 1.61 起 query_params 返回 str 而非 list、button_group/selectbox 的 set_value
-# 语义也有变化，放开范围会让 CI 装到 1.66+ 后 4 个前端用例失败。
-# 升级前先跑 backend/tests/test_frontend_*.py，并同步修正断言。
+# 固定当前兼容版本；升级时需核对 query_params 与各组件的交互行为。
 streamlit==1.60.0
 requests>=2.32,<3.0
 httpx>=0.28,<1.0
+markdown-it-py>=3.0,<5.0

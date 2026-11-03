@@ -35,12 +35,36 @@ def get_documents() -> list[dict[str, Any]]:
     return prepare_document_list(request_api("GET", "/api/documents"))
 
 
+def get_document_page(*, page=1, query='', document_type='all', public=False):
+    path = '/api/knowledge/public-documents/page' if public else '/api/documents/page'
+    params = {'page': page, 'page_size': 12, 'query': query}
+    if not public:
+        params['document_type'] = document_type
+    result = request_api('GET', path, params=params)
+    result['items'] = prepare_document_list(result['items'])
+    return result
+
+
+def get_document_statuses(identifiers: list[str]) -> list[dict[str, Any]]:
+    rows = []
+    identifiers = list(dict.fromkeys(identifiers))
+    for start in range(0, len(identifiers), 100):
+        rows.extend(request_api("GET", "/api/documents/status",
+                                params=[("document_ids", value) for value in identifiers[start:start + 100]]))
+    return rows
+
+
 def get_knowledge_status() -> dict[str, Any]:
     return request_api("GET", "/api/knowledge/status")
 
 
 def get_knowledge_items(cursor: str = "") -> dict[str, Any]:
     return request_api("GET", "/api/knowledge/items", params={"cursor": cursor})
+
+
+def get_knowledge_source(document_id: str, query: str) -> dict[str, Any]:
+    return request_api("POST", "/api/knowledge/source", timeout=LONG_TIMEOUT,
+                       json={"document_id": document_id, "query": query})
 
 
 def get_document_preview(document_id: str) -> dict[str, Any]:
@@ -74,6 +98,18 @@ def upload_document(uploaded_file: Any, document_type: str) -> dict[str, Any]:
     )
 
 
+def create_job_description(content: str, *, company_name: str = "", job_title: str = "") -> dict[str, Any]:
+    return request_api("POST", "/api/documents/job-description", timeout=LONG_TIMEOUT,
+                       json={"company_name": company_name, "job_title": job_title, "content": content})
+
+
+def revise_job_description(document_id: str, content: str, *, company_name: str = "",
+                           job_title: str = "") -> dict[str, Any]:
+    """把编辑后的岗位正文另存为新版本；原文档保持不变。"""
+    return request_api("PUT", f"/api/documents/{document_id}/content", timeout=LONG_TIMEOUT,
+                       json={"company_name": company_name, "job_title": job_title, "content": content})
+
+
 def delete_document(document_id: str) -> None:
     request_api("DELETE", f"/api/documents/{document_id}", timeout=LONG_TIMEOUT)
 
@@ -92,6 +128,14 @@ def rename_document(document_id: str, filename: str) -> dict[str, Any]:
 
 def retry_document(document_id: str) -> dict[str, Any]:
     return request_api("POST", f"/api/documents/{document_id}/retry", timeout=LONG_TIMEOUT)
+
+
+def get_public_documents() -> list[dict[str, Any]]:
+    return request_api('GET', '/api/knowledge/public-documents')
+
+
+def publish_document(document_id: str, published: bool):
+    return request_api('POST', f'/api/documents/{document_id}/publication', json={'published': published})
 
 
 def search_documents(

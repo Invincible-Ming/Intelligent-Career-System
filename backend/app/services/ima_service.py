@@ -10,6 +10,7 @@ import logging
 import re
 import time
 import uuid
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -26,6 +27,16 @@ logger = logging.getLogger(__name__)
 
 class ImaUnavailable(Exception):
     """Safe, actionable error, without upstream credentials or signed URLs."""
+
+
+@dataclass
+class HydrationBudget:
+    """初选与补位共用的原文获取预算；失败尝试同样消耗次数。"""
+
+    remaining_sources: int = field(default_factory=lambda: settings.IMA_MAX_SOURCES)
+    deadline: float = field(default_factory=lambda: (
+        asyncio.get_running_loop().time() + settings.IMA_SEARCH_TIMEOUT
+    ))
 
 
 def plain_text(value: str) -> str:
@@ -221,6 +232,7 @@ class ImaService:
                     "chunk_metadata": {"title": title,
                                        "evidence": "search_excerpt" if content.strip() else "pending",
                                        "score_kind": "rank", "shared_knowledge": True,
+                                       "search_query": query,
                                        "media_id": media_id,
                                        "needs_hydration": not content.strip()},
                 })
@@ -232,28 +244,29 @@ class ImaService:
             cursor = next_cursor
         return results
 
-    async def hydrate(self, results: list[dict], *, query: str, owner_id: str) -> list[dict]:
+    async def hydrate(self, results: list[dict], *, query: str, owner_id: str,
+                      budget: HydrationBudget | None = None) -> list[dict]:
         """为最终入选的条目补正文：已有摘要的直接采用，缺摘要的按预算取原文。
 
         A title is not evidence. 取不到正文的条目直接丢弃，绝不把标题当事实喂给模型。
-        下载次数受 IMA_MAX_SOURCES 限制，且只对合并后的入选条目生效。
+        下载次数受 IMA_MAX_SOURCES 限制，初选与补位传入同一预算，不重置次数或截止时间。
         """
         if not results:
             return results
         owner_id = str(uuid.UUID(owner_id))
-        budget = settings.IMA_MAX_SOURCES
+        if budget is None:
+            budget = HydrationBudget()
         # 整批补正文共用一个时间预算，避免 N 条原文各自超时把一次问答拖到一分钟。
-        deadline = asyncio.get_running_loop().time() + settings.IMA_SEARCH_TIMEOUT
         hydrated: list[dict] = []
         for item in results:
             metadata = dict(item.get("chunk_metadata") or {})
             needs = metadata.pop("needs_hydration", False)
             media_id = metadata.pop("media_id", "")
             if needs:
-                remaining = deadline - asyncio.get_running_loop().time()
-                if not media_id or budget <= 0 or remaining <= 0:
+                remaining = budget.deadline - asyncio.get_running_loop().time()
+                if not media_id or budget.remaining_sources <= 0 or remaining <= 0:
                     continue
-                budget -= 1
+                budget.remaining_sources -= 1
                 try:
                     async with asyncio.timeout(remaining):
                         content = await self._media_content(media_id=media_id, owner_id=owner_id, query=query)
@@ -269,6 +282,23 @@ class ImaService:
                 item = {**item, "chunk_metadata": metadata}
             hydrated.append(item)
         return hydrated
+
+    async def source_preview(self, *, document_id: str, query: str, owner_id: str) -> dict:
+        """重新确认资料属于配置的共享库，再读取正文；不向浏览器传下载凭据。"""
+        async with asyncio.timeout(settings.IMA_SEARCH_TIMEOUT):
+            candidates = await self.search(query=query, owner_id=owner_id, top_k=20)
+            candidate = next((item for item in candidates if item["document_id"] == document_id), None)
+            if candidate is None:
+                raise LookupError("来源已不在当前知识库的检索结果中，请重新检索")
+            media_id = candidate["chunk_metadata"]["media_id"]
+            try:
+                content = await self._media_content(media_id=media_id, owner_id=owner_id, query=query)
+            except (httpx.HTTPError, FetchBlocked, ValueError) as exc:
+                raise ImaUnavailable("来源原文暂时不可读取，请稍后重试") from exc
+            if not content.strip():
+                raise LookupError("暂时无法读取该资料的原文，请在 ima 客户端按标题查看")
+            return {"document_id": document_id, "title": candidate["chunk_metadata"]["title"],
+                    "content": content, "excerpt": True}
 
     async def _media_content(self, *, media_id: str, owner_id: str, query: str) -> str:
         # Called only for media returned by search in the configured library.

@@ -12,7 +12,9 @@
 ```
 
 小程序通过显式允许的 `/mini-api/` 路由携带 Bearer 会话访问同一后端；
-管理员与评测 API 不在该允许列表。其他 `/api/` 路径返回 404。业务 API 继续由 Streamlit 服务端在本机携带 Bearer 凭证调用。
+其中包括积分管理所需的账号搜索、积分发放与发放记录三个路径，均由后端校验管理员身份；
+未登录返回 401，普通用户返回 403。其余管理员、评测与配置 API 不在该允许列表。
+其他 `/api/` 路径返回 404。Web 业务 API 继续由 Streamlit 服务端在本机携带 Bearer 凭证调用。
 网关不读取 `.env`，不持有模型/数据库密钥，不挂载 Docker socket。
 
 ## 本地启动
@@ -72,6 +74,13 @@ docker compose -f deploy/docker-compose.gateway.yml logs --tail 30 gateway
 ```
 
 健康检查应返回 `ok`；登录接口只接受 POST，GET 返回 405 是正常的。
+修改允许列表后，先检查配置再重新加载：
+
+```bash
+docker compose -f deploy/docker-compose.gateway.yml exec gateway nginx -t
+docker compose -f deploy/docker-compose.gateway.yml exec gateway nginx -s reload
+```
+
 页面打开后长时间空白时检查 WebSocket 是否建立；此配置转发 Upgrade/Connection，
 不需要关闭 Streamlit 的 XSRF 或 CORS 保护。
 

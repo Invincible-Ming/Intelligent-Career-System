@@ -8,8 +8,9 @@ import uuid
 from sqlalchemy import select
 
 from app.core.config import settings
-from app.core.models import Document, DocumentParse, User
-from app.services.ima_service import ImaUnavailable, ima_service
+from app.core.models import Document, DocumentParse, DocumentSearchIndex, User
+from app.services.document_access import public_document_ids, readable_document_clause
+from app.services.ima_service import HydrationBudget, ImaUnavailable, ima_service
 from app.services.knowledge_policy import knowledge_provider_for
 
 
@@ -27,10 +28,10 @@ def rank_local_chunks(rows, query: str, top_k: int) -> list[dict]:
         terms = {query.casefold()}
     matches = []
     for document_id, document_type, filename, chunks, blocks in rows:
-        contents = [c.get("content", "") for c in (chunks or [])]
+        contents = [(c.get("content", ""), c) for c in (chunks or [])]
         if not contents:
-            contents = [b.get("text", "") for b in (blocks or [])]
-        for content in contents[:settings.MAX_CHUNKS_PER_DOCUMENT]:
+            contents = [(b.get("text", ""), b) for b in (blocks or [])]
+        for content, meta in contents[:settings.MAX_CHUNKS_PER_DOCUMENT]:
             folded = content.casefold()
             score = sum(term in folded for term in terms) / len(terms)
             if not score:
@@ -38,7 +39,8 @@ def rank_local_chunks(rows, query: str, top_k: int) -> list[dict]:
             matches.append({"document_id": str(document_id), "document_type": document_type,
                             "content": content[:settings.IMA_MAX_CONTENT_CHARS],
                             "score": score, "source": "local_keyword",
-                            "chunk_metadata": {"title": filename, "score_kind": "keyword_coverage"}})
+                            "chunk_metadata": {"title": filename, "score_kind": "keyword_coverage",
+                                **{key: meta[key] for key in ('page', 'page_start', 'page_end', 'section', 'section_title') if key in meta}}})
     return sorted(matches, key=lambda x: x["score"], reverse=True)[:top_k]
 
 
@@ -97,16 +99,26 @@ class KnowledgeService:
             raise ValueError("当前账号使用 ima 检索，请先在知识库页面切换为混合检索")
         if provider == "milvus":
             from app.services.hybrid_search import hybrid_search_service
+            from app.services.retrieval_trace import retrieval_stage
 
             allowed_ids = None
-            if settings.KNOWLEDGE_PROVIDER in ("subscription", "credits"):
+            indexed_scope = settings.KNOWLEDGE_PROVIDER in ("subscription", "credits") or settings.DOCUMENT_QUEUE_ENABLED
+            if indexed_scope:
                 from app.services.knowledge_index import knowledge_index_service
 
                 allowed_ids = await knowledge_index_service.prepare_search(session, owner_id, document_type)
                 if not allowed_ids:
                     return []
+            else:
+                allowed_ids = [str(value) for value in (await session.scalars(select(Document.id).where(
+                    readable_document_clause(owner_id), Document.status == 'ready',
+                ))).all()]
+                if not allowed_ids:
+                    return []
+            async with retrieval_stage('scope'):
+                published_ids = await public_document_ids(session, document_type=document_type)
             params = {"query": query, "owner_id": str(owner_id), "document_type": document_type,
-                      "top_k": top_k, "allowed_document_ids": allowed_ids}
+                      "top_k": top_k, "allowed_document_ids": allowed_ids, "public_document_ids": published_ids}
             if strategy == "dense":
                 from app.services.bailian import bailian_service
                 from app.services.milvus_service import milvus_service
@@ -127,13 +139,24 @@ class KnowledgeService:
             ids = {uuid.UUID(x["document_id"]) for x in results}
             if not ids:
                 return []
-            ownership = select(Document.id).where(
-                Document.id.in_(ids), Document.owner_id == owner_id, Document.status == "ready",
+            ownership = select(Document.id, Document.filename, Document.visibility).where(
+                Document.id.in_(ids), readable_document_clause(owner_id), Document.status == "ready",
             )
+            if indexed_scope:
+                # Indexes may be invalidated while an external search is in
+                # flight. Never return stale hits from failed/pending versions.
+                ownership = ownership.join(DocumentSearchIndex, DocumentSearchIndex.document_id == Document.id).where(
+                    DocumentSearchIndex.status == "ready",
+                    DocumentSearchIndex.signature == knowledge_index_service.signature(),
+                )
             if document_type is not None:
                 ownership = ownership.where(Document.document_type == document_type)
-            allowed = {str(x) for x in (await session.execute(ownership)).scalars()}
-            return [x for x in results if x["document_id"] in allowed]
+            async with retrieval_stage('permissions'):
+                allowed = {str(identifier): (title, visibility) for identifier, title, visibility
+                           in (await session.execute(ownership)).all()}
+            return [{**x, 'chunk_metadata': {**(x.get('chunk_metadata') or {}),
+                     'title': allowed[x['document_id']][0], 'visibility': allowed[x['document_id']][1]}}
+                    for x in results if x['document_id'] in allowed]
 
         stmt = select(Document.id, Document.document_type, Document.filename,
                       DocumentParse.chunks, DocumentParse.blocks).join(
@@ -162,16 +185,28 @@ class KnowledgeService:
         selected, reserve = ordered[:top_k], ordered[top_k:]
         chosen_remote = [item for item in selected if item["source"] == "ima"]
         if chosen_remote:
-            hydrated = await ima_service.hydrate(chosen_remote, query=query, owner_id=str(owner_id))
+            budget = HydrationBudget()
+            hydrated = await ima_service.hydrate(
+                chosen_remote, query=query, owner_id=str(owner_id), budget=budget,
+            )
             kept = {item["document_id"]: item for item in hydrated}
             selected = [kept.get(item["document_id"]) if item["source"] == "ima" else item
                         for item in selected]
             selected = [item for item in selected if item is not None]
-            # 取不到正文的条目已被丢弃，用剩余名额补上本地命中（无需下载原文）。
+            # 优先使用已有正文的本地结果和远端摘要，再考虑需要获取原文的候选。
+            # 两组内部保留原排名；所有补位共用初选的次数和时间预算。
+            ready, pending = [], []
             for item in reserve:
+                needs = item["source"] == "ima" and (item.get("chunk_metadata") or {}).get("needs_hydration")
+                (pending if needs else ready).append(item)
+            for item in ready + pending:
                 if len(selected) >= top_k:
                     break
-                if item["source"] != "ima":
+                if item["source"] == "ima":
+                    selected.extend(await ima_service.hydrate(
+                        [item], query=query, owner_id=str(owner_id), budget=budget,
+                    ))
+                else:
                     selected.append(item)
         return selected[:top_k]
 

@@ -71,6 +71,8 @@ class Settings(BaseSettings):
     MAX_CONCURRENT_OPERATIONS: int = 2
     # Shared by all backend workers; independent from each user's operation limit.
     MOBILE_JOB_MAX_WORKERS: int = Field(default=16, ge=1, le=128)
+    CHAT_MAX_CONCURRENT_GENERATIONS: int = Field(default=16, ge=1, le=128)
+    CHAT_LEASE_SECONDS: float = Field(default=60.0, ge=6, le=300)
     CHAT_MAX_INPUT_CHARS: int = 4000
     CHAT_CONTEXT_BUDGET: int = 18000
     CHAT_HISTORY_MESSAGES: int = 40
@@ -81,12 +83,26 @@ class Settings(BaseSettings):
     CHAT_INTENT_LLM_ENABLED: bool = True
     CHAT_INTENT_MODEL: str = ""  # 空值复用对话模型；只对规则无法判断的请求调用。
     CHAT_INTENT_TIMEOUT: float = Field(default=3.0, gt=0, le=15)
-    CHAT_MAX_OUTPUT_TOKENS: int = 2048
-    MODEL_MAX_OUTPUT_TOKENS: int = 4096
+    CHAT_MAX_OUTPUT_TOKENS: int = 8192
+    CHAT_WEB_SEARCH_PROVIDER: Literal['bailian', 'mcp'] = 'bailian'
+    # 对话前确定性检索：只注入分数达标的片段，降低对模型自觉调用工具的依赖。
+    CHAT_PREFETCH_ENABLED: bool = True
+    CHAT_PREFETCH_TOP_K: int = Field(default=4, ge=1, le=8)
+    CHAT_PREFETCH_MIN_SCORE: float = Field(default=0.01, ge=0.0, le=1.0)
+    CHAT_PREFETCH_KEEP_RATIO: float = Field(default=0.15, ge=0.0, le=1.0)
+    CHAT_WEB_SEARCH_MAX_OUTPUT_TOKENS: int = Field(default=768, ge=128, le=2048)
+    # Native search adds provider-side context, beyond the user's short query.
+    CHAT_WEB_SEARCH_INPUT_RESERVE: int = Field(default=8192, ge=1024, le=64000)
+    MODEL_MAX_OUTPUT_TOKENS: int = 8192
     MODEL_INPUT_BUDGET: int = 200000
     MAX_MODEL_CALLS_PER_OPERATION: int = 24
     CHAT_TOTAL_TIMEOUT: float = 90.0
     ANALYSIS_TOTAL_TIMEOUT: float = 180.0
+    PLAN_TOTAL_TIMEOUT: float = Field(default=420.0, gt=0, le=1200)
+    PLAN_MODEL_TIMEOUT: float = Field(default=180.0, gt=0, le=600)
+    PLAN_MODEL_MAX_RETRIES: int = Field(default=1, ge=0, le=1)
+    PLAN_REASONING_EFFORT: Literal["none", "low", "medium", "xhigh"] = "none"
+    PLAN_ENABLE_THINKING: bool = False
     MATCH_TOTAL_TIMEOUT: float = 600.0
     MATCH_MODEL_TIMEOUT: float = 120.0
     MATCH_REPORT_TIMEOUT: float = 75.0
@@ -136,6 +152,10 @@ class Settings(BaseSettings):
     )
     BAILIAN_CHAT_MODEL: str = "qwen3.8-flash"
     BAILIAN_SUMMARY_MODEL: str = "deepseek-v4-flash-0731"
+    BAILIAN_EXPLICIT_CACHE_ENABLED: bool = True
+    BAILIAN_EXPLICIT_CACHE_MODELS: str = "qwen3.8-flash,qwen3.7-flash,qwen-flash,qwen-plus"
+    # Character heuristic; provider's >=1024-token requirement remains authoritative.
+    BAILIAN_CACHE_MIN_PREFIX_CHARS: int = Field(default=8192, ge=1024, le=200000)
 
     # 文档解析 OCR 使用的视觉模型；qwen-vl-ocr 系列为文档文字提取专精。
     BAILIAN_OCR_MODEL: str = "qwen-vl-ocr-2025-11-20"
@@ -177,8 +197,26 @@ class Settings(BaseSettings):
 
     # 文档处理
     MAX_UPLOAD_SIZE_MB: int = 20
+    DOCUMENT_BATCH_MAX_FILES: int = Field(default=200, ge=1, le=200)
+    DOCUMENT_BATCH_FILE_MAX_MB: int = Field(default=10, ge=1, le=10)
+    DOCUMENT_BATCH_TOTAL_MAX_MB: int = Field(default=100, ge=1, le=100)
+    ADMIN_MAX_DOCUMENTS: int = Field(default=1000, ge=200, le=10000)
     CHUNK_SIZE: int = 800
     CHUNK_OVERLAP: int = 100
+    DOCUMENT_QUEUE_ENABLED: bool = True
+    RABBITMQ_URL: str = ""
+    DOCUMENT_QUEUE_NAME: str = "career.documents.v1"
+    DOCUMENT_PARSE_CONCURRENCY: int = 2
+    DOCUMENT_INDEX_CONCURRENCY: int = 2
+    DOCUMENT_JOB_MAX_ATTEMPTS: int = 3
+    DOCUMENT_JOB_LEASE_SECONDS: float = 60.0
+    DOCUMENT_JOB_POLL_SECONDS: float = 2.0
+    DOCUMENT_JOB_REPUBLISH_SECONDS: float = 30.0
+    DOCUMENT_JOB_RETRY_SECONDS: float = 5.0
+    RESUME_CHUNK_SIZE: int = 600
+    RESUME_CHUNK_OVERLAP: int = 60
+    JD_CHUNK_SIZE: int = 600
+    JD_CHUNK_OVERLAP: int = 60
 
     # 检索
     RETRIEVAL_TOP_K: int = 5
@@ -187,7 +225,7 @@ class Settings(BaseSettings):
     KNOWLEDGE_TOTAL_CONTENT_CHARS: int = 12000
 
     # ima 模式不连接 Milvus、不生成向量；本地文件仍按用户归属保存与解析。
-    KNOWLEDGE_PROVIDER: Literal["milvus", "ima", "subscription", "credits"] = "credits"
+    KNOWLEDGE_PROVIDER: Literal["milvus", "ima", "subscription", "credits"] = "milvus"
     KNOWLEDGE_INDEX_TIMEOUT: float = 300.0
     KNOWLEDGE_INDEX_MAX_CALLS: int = 200
     IMA_BASE_URL: Literal["https://ima.qq.com/openapi/wiki/v1"] = "https://ima.qq.com/openapi/wiki/v1"
@@ -212,13 +250,25 @@ class Settings(BaseSettings):
     MCP_RESEARCH_TIMEOUT: float = 45.0
     MATCH_SEARCH_TIMEOUT: float = 20.0
     MCP_RESEARCH_MAX_STEPS: int = 6
+    TOOL_MAX_ATTEMPTS: int = Field(default=12, ge=1, le=64)
+    TOOL_WEB_MAX_ATTEMPTS: int = Field(default=4, ge=1, le=12)
+    TOOL_CALL_TIMEOUT: float = Field(default=15, gt=0, le=60)
+    TOOL_LOCAL_SEARCH_TIMEOUT: float = Field(default=45, gt=0, le=90)
+    TOOL_RETRY_LIMIT: int = Field(default=1, ge=0, le=2)
+    TOOL_RESULT_MAX_BYTES: int = Field(default=12000, ge=2048, le=32000)
+    RESEARCH_MAX_STEPS: int = Field(default=6, ge=3, le=10)
 
     # BGE CrossEncoder 重排
     RERANKER_ENABLED: bool = True
+    RERANKER_PRELOAD_ON_STARTUP: bool = False
+    RERANKER_STARTUP_TIMEOUT: float = Field(default=120.0, gt=0, le=900)
+    RERANKER_MAX_WAITERS: int = Field(default=8, ge=0, le=64)
+    RERANKER_QUEUE_TIMEOUT: float = Field(default=10.0, gt=0, le=60)
     RERANKER_MODEL: str = (
         "BAAI/bge-reranker-v2-m3"
     )
     RERANKER_DEVICE: str = "auto"
+    RERANKER_DTYPE: Literal['float32', 'float16'] = 'float32'
     RERANKER_CANDIDATE_K: int = 8
     RERANKER_TOP_K: int = 5
     RERANKER_BATCH_SIZE: int = 1
@@ -233,6 +283,10 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def validate_settings(self) -> "Settings":
         """校验配置之间的约束。"""
+        if (not 1 <= self.DOCUMENT_PARSE_CONCURRENCY <= 32 or not 1 <= self.DOCUMENT_INDEX_CONCURRENCY <= 32 or self.DOCUMENT_JOB_MAX_ATTEMPTS < 1
+                or self.DOCUMENT_JOB_LEASE_SECONDS < 3 or self.DOCUMENT_JOB_POLL_SECONDS <= 0
+                or self.DOCUMENT_JOB_REPUBLISH_SECONDS <= 0 or self.DOCUMENT_JOB_RETRY_SECONDS <= 0):
+            raise ValueError("文档队列并发、租约、重试和轮询配置无效")
 
         if self.IMA_TIMEOUT <= 0 or self.IMA_SEARCH_TIMEOUT <= 0:
             raise ValueError("ima 超时必须为正数")
@@ -276,6 +330,10 @@ class Settings(BaseSettings):
             raise ValueError(
                 "CHUNK_OVERLAP 必须小于 CHUNK_SIZE"
             )
+        for size, overlap in ((self.RESUME_CHUNK_SIZE, self.RESUME_CHUNK_OVERLAP),
+                              (self.JD_CHUNK_SIZE, self.JD_CHUNK_OVERLAP)):
+            if size < 64 or not 0 <= overlap < size:
+                raise ValueError("简历/JD 分块大小至少为 64，重叠必须小于分块大小")
 
         if not 1 <= self.MATCH_VERIFY_MAX_ROUNDS <= 4:
             raise ValueError("MATCH_VERIFY_MAX_ROUNDS 必须在 1 到 4 之间")
@@ -352,6 +410,14 @@ class Settings(BaseSettings):
             return {"reasoning_effort": self.MATCH_REASONING_EFFORT}
         if self.BAILIAN_CHAT_MODEL.startswith("qwen3.7-flash"):
             return {"enable_thinking": self.MATCH_ENABLE_THINKING}
+        return {}
+
+    @property
+    def plan_model_options(self) -> dict:
+        if self.BAILIAN_CHAT_MODEL.startswith("qwen3.8-flash"):
+            return {"reasoning_effort": self.PLAN_REASONING_EFFORT}
+        if self.BAILIAN_CHAT_MODEL.startswith("qwen3.7-flash"):
+            return {"enable_thinking": self.PLAN_ENABLE_THINKING}
         return {}
 
 

@@ -86,11 +86,45 @@ async def init_database() -> None:
         await checkpointer_pool.open()
 
     # 2. 导入模型并同步建表
+    from sqlalchemy import text
+
     from app.core import models  # noqa: F401
 
     async with engine.begin() as connection:
+        # HTTP processes and Workers can boot together. Serialize additive DDL across processes.
+        await connection.execute(text("SELECT pg_advisory_xact_lock(hashtextextended('career:schema:init', 0))"))
         await connection.run_sync(Base.metadata.create_all)
-        from sqlalchemy import text
+        await connection.execute(text("ALTER TABLE documents ADD COLUMN IF NOT EXISTS visibility VARCHAR(16) NOT NULL DEFAULT 'private'"))
+        await connection.execute(text("ALTER TABLE documents ADD COLUMN IF NOT EXISTS published_at TIMESTAMPTZ"))
+        await connection.execute(text("ALTER TABLE documents ADD COLUMN IF NOT EXISTS publication_requested BOOLEAN NOT NULL DEFAULT FALSE"))
+        await connection.execute(text("ALTER TABLE documents ADD COLUMN IF NOT EXISTS published_by UUID REFERENCES users(id) ON DELETE SET NULL"))
+        await connection.execute(text("CREATE INDEX IF NOT EXISTS ix_documents_visibility ON documents(visibility)"))
+        for statement in (
+            """DO $$ BEGIN
+                IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'ck_document_visibility' AND conrelid = 'documents'::regclass) THEN
+                    ALTER TABLE documents ADD CONSTRAINT ck_document_visibility CHECK (visibility IN ('private', 'public'));
+                END IF; END $$""",
+            """DO $$ BEGIN
+                IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'ck_public_knowledge_only' AND conrelid = 'documents'::regclass) THEN
+                    ALTER TABLE documents ADD CONSTRAINT ck_public_knowledge_only CHECK (visibility <> 'public' OR document_type = 'knowledge');
+                END IF; END $$""",
+        ):
+            await connection.execute(text(statement))
+        await connection.execute(text("ALTER TABLE documents ADD COLUMN IF NOT EXISTS processing_stage VARCHAR(32) NOT NULL DEFAULT 'completed'"))
+        await connection.execute(text("ALTER TABLE documents ADD COLUMN IF NOT EXISTS processing_attempts INTEGER NOT NULL DEFAULT 0"))
+        if settings.DOCUMENT_QUEUE_ENABLED:
+            # Upgrade interrupted legacy uploads too; their original files already exist in MinIO.
+            await connection.execute(text("""
+                INSERT INTO document_jobs (document_id, kind, generation, status, attempts, next_attempt_at)
+                SELECT id, 'parse', 1, 'pending', 0, now() FROM documents WHERE status = 'processing'
+                ON CONFLICT (document_id, kind) DO NOTHING
+            """))
+        await connection.execute(text(
+            "ALTER TABLE document_parses ADD COLUMN IF NOT EXISTS parents JSONB NOT NULL DEFAULT '[]'::jsonb"
+        ))
+        await connection.execute(text(
+            "ALTER TABLE document_parses ADD COLUMN IF NOT EXISTS chunking_config JSONB NOT NULL DEFAULT '{}'::jsonb"
+        ))
         for table in ("documents", "agent_runs", "conversations"):
             await connection.execute(
                 text(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS owner_id UUID REFERENCES users(id)"))
@@ -107,6 +141,10 @@ async def init_database() -> None:
             text("ALTER TABLE conversations ADD COLUMN IF NOT EXISTS summary_until_message_id UUID"))
         await connection.execute(
             text("ALTER TABLE conversations ADD COLUMN IF NOT EXISTS summary_version INTEGER NOT NULL DEFAULT 0"))
+        await connection.execute(text(
+            "ALTER TABLE credit_entries ADD COLUMN IF NOT EXISTS actor_id UUID REFERENCES users(id) ON DELETE SET NULL"
+        ))
+        await connection.execute(text("ALTER TABLE credit_entries ADD COLUMN IF NOT EXISTS note TEXT"))
         await connection.execute(text("DELETE FROM auth_sessions WHERE expires_at < now()"))
         await connection.execute(text("DELETE FROM operation_leases WHERE expires_at < now()"))
         await connection.execute(text("DELETE FROM rate_limit_buckets WHERE window_start < now() - interval '2 days'"))

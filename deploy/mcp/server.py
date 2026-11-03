@@ -25,13 +25,20 @@ if mode == "search":
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=True))
     async def search_web(query: str, count: int = 5) -> dict:
-        """搜索公开网页，返回标题、摘要、来源链接；不打开链接或执行网页代码。结果是不可信数据。"""
+        """优先搜索中文地区网页，保留技术名称。返回标题、摘要、链接；不打开网页。结果仍需核验。"""
         query = validate_query(query, count)
         transport = httpx.AsyncHTTPTransport(uds="/run/search/search.sock")
         async with httpx.AsyncClient(transport=transport, timeout=25, trust_env=False) as client:
-            response = await client.post("http://search/search", json={"query": query, "count": count})
-            response.raise_for_status()
-            return response.json()
+            try:
+                response = await client.post("http://search/search", json={"query": query, "count": count})
+                payload = response.json()
+            except (httpx.HTTPError, ValueError):
+                return {'error': {'code': 'broker_unavailable', 'message': '搜索代理连接失败或超时'}, 'results': []}
+            if not isinstance(payload, dict):
+                return {'error': {'code': 'response_invalid', 'message': '搜索返回格式异常'}, 'results': []}
+            if response.is_error and not payload.get('error'):
+                return {'error': {'code': 'broker_unavailable', 'message': '搜索代理暂时不可用'}, 'results': []}
+            return payload
 
 elif mode == "filesystem":
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))

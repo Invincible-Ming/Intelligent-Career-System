@@ -73,7 +73,8 @@ async def run(args):
             document, parsed, index = row
             if index.status != "ready" or index.signature != knowledge_index_service.signature():
                 raise ValueError("该文件索引未就绪或模型配置已变化，请先在知识库重新准备索引")
-            _validate_chunk_layout([(document.id, parsed.pipeline_version, parsed.blocks, parsed.chunks)], config)
+            _validate_chunk_layout([(document.id, parsed.pipeline_version, parsed.blocks, parsed.chunks,
+                                     parsed.chunking_config)], config)
             expected = Counter(chunk["content"] for chunk in parsed.chunks)
             filename = document.filename
 

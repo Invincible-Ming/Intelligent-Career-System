@@ -10,8 +10,8 @@ BM25 索引保存在应用内存中：
 写入操作串行构建并发布新索引，检索只短暂持有快照锁。
 锁与索引均在当前进程内；多进程部署需要额外的索引同步机制。
 
-每个 Chunk 携带 owner_id，检索隔离在内存中按 owner 过滤，
-不再依赖应用层传入 document_id 白名单。
+每个 Chunk 携带 owner_id；用户、文档与类型的位置映射在评分前限定范围。
+继续保留单个全局模型的词频统计，白名单只能额外收窄用户与公共资料范围。
 
 适合个人项目和中小型知识库。
 """
@@ -22,6 +22,7 @@ import asyncio
 import concurrent.futures
 import logging
 import re
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -58,6 +59,19 @@ class BM25Chunk:
     content: str
 
 
+@dataclass(frozen=True, slots=True)
+class BM25Snapshot:
+    """Publish model, text and positional maps as one read-only generation."""
+
+    chunks: list[BM25Chunk]
+    tokenized_corpus: list[list[str]]
+    token_sets: list[set[str]]
+    model: BM25Okapi | None
+    owner_positions: dict[str, frozenset[int]]
+    document_positions: dict[str, frozenset[int]]
+    type_positions: dict[str, frozenset[int]]
+
+
 # 分词结果缓存：同一文档重建索引时 jieba 结果可直接复用。
 _TOKEN_CACHE: dict[str, list[str]] = {}
 _TOKEN_CACHE_LIMIT = 20000
@@ -67,10 +81,7 @@ class BM25Service:
     """BM25 中文关键词检索服务。"""
 
     def __init__(self) -> None:
-        self.chunks: list[BM25Chunk] = []
-        self.tokenized_corpus: list[list[str]] = []
-        self.token_sets: list[set[str]] = []
-        self.model: BM25Okapi | None = None
+        self._snapshot = BM25Snapshot([], [], [], None, {}, {}, {})
         # 写入锁覆盖读取基线、构建和发布，防止并发写入丢失更新。
         self._write_lock = asyncio.Lock()
         # 快照锁只保护读者取引用和发布；构建期间读者继续使用旧索引。
@@ -139,8 +150,10 @@ class BM25Service:
     async def replace_owner(self, owner_id: str, documents: list[dict]) -> None:
         """Refresh one user's process-local snapshot without disturbing other users."""
         async with self._write_lock:
+            replacing = {document['document_id'] for document in documents}
             async with self.lock:
-                snapshot = [item for item in self.chunks if item.owner_id != owner_id]
+                snapshot = [item for item in self.chunks if item.owner_id != owner_id
+                            and item.document_id not in replacing]
             for document in documents:
                 for index, content in enumerate(document["chunks"]):
                     if content.strip():
@@ -181,32 +194,12 @@ class BM25Service:
         所有新对象构建完成后才发布；失败或取消不会发布半成品。
         """
 
-        tokenized = await _run_in_pool(
-            _tokenize_all,
-            [item.content for item in chunks],
-        )
-
-        model = await _run_in_pool(
-            _build_model,
-            tokenized,
-        )
-
-        token_sets = [
-            set(tokens)
-            for tokens in tokenized
-        ]
-
-        # 在同一快照锁内发布全部引用，防止 chunks 与模型版本错配。
+        snapshot = await _run_in_pool(_build_snapshot, chunks)
+        # Atomic generation publication: searches retain the old snapshot until
+        # all of its scoring/formatting finishes, even across an await/rebuild.
         async with self.lock:
-            self.chunks = chunks
-            self.tokenized_corpus = tokenized
-            self.token_sets = token_sets
-            self.model = model
-
-        logger.info(
-            "BM25 索引已更新，共%s 个 Chunk",
-            len(chunks),
-        )
+            self._snapshot = snapshot
+        logger.info("BM25 索引已更新，共%s 个 Chunk", len(chunks))
 
     async def search(
             self,
@@ -216,92 +209,117 @@ class BM25Service:
             document_type: str | None = None,
             top_k: int = 5,
             allowed_document_ids: list[str] | None = None,
+            public_document_ids: list[str] | None = None,
     ) -> list[dict[str, Any]]:
-        """执行 BM25 关键词检索。
+        """Filter before scoring, preserving the single model's global IDF.
 
-        owner_id 是主隔离维度；allowed_document_ids 仅作为额外收窄条件。
+        Owner/public visibility is the primary boundary. The ready-document
+        allowlist and requested type can only narrow it. A missing owner retains
+        the existing trusted offline evaluation behavior, not an API bypass.
         """
-
-        allowed = (
-            set(allowed_document_ids)
-            if allowed_document_ids is not None
-            else None
-        )
-        if allowed is not None and not allowed:
+        if top_k <= 0 or allowed_document_ids == []:
             return []
-
-        query_tokens = tokenize(query)
-
-        if not query_tokens:
-            return []
-
-        # 快照引用，避免与重建竞争；重建完成即整体换新，无需在此持锁。
         async with self.lock:
-            model = self.model
-            chunks = self.chunks
-            token_sets = self.token_sets
-
-        if model is None or not chunks:
+            snapshot = self._snapshot
+        if snapshot.model is None or not snapshot.chunks:
             return []
-
-        # get_scores 在 5000 chunk 下也只有零点几毫秒，同步执行比提交线程池
-        # 更划算；这里已经拿了快照引用，不持锁，不阻塞写入。
-        scores = model.get_scores(query_tokens)
-        query_token_set = set(query_tokens)
-
-        candidates: list[
-            tuple[float, BM25Chunk]
-        ] = []
-
-        for index, chunk in enumerate(chunks):
-            if owner_id and chunk.owner_id != owner_id:
-                continue
-            if allowed is not None and chunk.document_id not in allowed:
-                continue
-            if (
-                    document_type
-                    and chunk.document_type
-                    != document_type
-            ):
-                continue
-
-            # 至少存在一个关键词交集，避免返回完全无关内容。
-            if not (
-                    query_token_set
-                    & token_sets[index]
-            ):
-                continue
-
-            candidates.append(
-                (
-                    float(scores[index]),
-                    chunk,
-                )
-            )
-
-        candidates.sort(
-            key=lambda item: item[0],
-            reverse=True,
+        # Tokenization, positional selection, scoring and sorting all run outside
+        # the event loop and outside the snapshot lock.
+        return await _run_in_pool(
+            _search_snapshot, snapshot, query, owner_id, document_type, top_k,
+            tuple(allowed_document_ids) if allowed_document_ids is not None else None,
+            tuple(public_document_ids or ()),
         )
 
-        return [
-            {
-                "document_id": chunk.document_id,
-                "document_type": (
-                    chunk.document_type
-                ),
-                "content": chunk.content,
-                "score": round(score, 6),
-                "source": "bm25",
-            }
-            for score, chunk in candidates[:top_k]
-        ]
+    @property
+    def chunks(self) -> list[BM25Chunk]:
+        return self._snapshot.chunks
+
+    @property
+    def model(self) -> BM25Okapi | None:
+        return self._snapshot.model
+
+    @property
+    def tokenized_corpus(self) -> list[list[str]]:
+        return self._snapshot.tokenized_corpus
+
+    @property
+    def token_sets(self) -> list[set[str]]:
+        return self._snapshot.token_sets
 
     @property
     def chunk_count(self) -> int:
         """返回当前索引中的 Chunk 数量。"""
 
         return len(self.chunks)
+
+
+def _build_snapshot(chunks: list[BM25Chunk]) -> BM25Snapshot:
+    tokenized = _tokenize_all([chunk.content for chunk in chunks])
+    model = _build_model(tokenized)
+    owners: dict[str, set[int]] = {}
+    documents: dict[str, set[int]] = {}
+    types: dict[str, set[int]] = {}
+    for position, chunk in enumerate(chunks):
+        owners.setdefault(chunk.owner_id, set()).add(position)
+        documents.setdefault(chunk.document_id, set()).add(position)
+        types.setdefault(chunk.document_type, set()).add(position)
+    return BM25Snapshot(
+        chunks, tokenized, [set(tokens) for tokens in tokenized], model,
+        {key: frozenset(value) for key, value in owners.items()},
+        {key: frozenset(value) for key, value in documents.items()},
+        {key: frozenset(value) for key, value in types.items()},
+    )
+
+
+def _document_positions(snapshot: BM25Snapshot, identifiers) -> set[int]:
+    positions: set[int] = set()
+    for identifier in identifiers:
+        positions.update(snapshot.document_positions.get(identifier, ()))
+    return positions
+
+
+def _search_snapshot(snapshot, query, owner_id, document_type, top_k, allowed, published):
+    started = time.monotonic()
+    query_tokens = tokenize(query)
+    if not query_tokens:
+        return []
+    constraints = []
+    if owner_id:
+        visible = set(snapshot.owner_positions.get(owner_id, ()))
+        visible.update(_document_positions(snapshot, published))
+        constraints.append(visible)
+    if allowed is not None:
+        constraints.append(_document_positions(snapshot, allowed))
+    if document_type:
+        constraints.append(snapshot.type_positions.get(document_type, frozenset()))
+    if constraints:
+        constraints.sort(key=len)
+        positions = set(constraints[0])
+        for constraint in constraints[1:]:
+            positions.intersection_update(constraint)
+        # Preserve old stable tie order (original model position).
+        eligible = sorted(positions)
+    else:
+        eligible = range(len(snapshot.chunks))
+    query_set = set(query_tokens)
+    selected = [position for position in eligible if query_set.intersection(snapshot.token_sets[position])]
+    if not selected:
+        return []
+    # This uses the original corpus's IDF/avgdl, so scores are identical to
+    # get_scores(query)[selected]. rank_bm25 still constructs a full doc-length
+    # array internally; this optimization avoids whole-corpus term scoring.
+    scores = snapshot.model.get_batch_scores(query_tokens, selected)
+    ranked = sorted(zip(scores, selected, strict=True), key=lambda item: item[0], reverse=True)
+    logger.debug('BM25 提前过滤：total=%s eligible=%s scored=%s duration_ms=%.2f',
+                 len(snapshot.chunks), len(eligible), len(selected), (time.monotonic() - started) * 1000)
+    return [{
+        'document_id': snapshot.chunks[position].document_id,
+        'document_type': snapshot.chunks[position].document_type,
+        'content': snapshot.chunks[position].content,
+        'score': round(float(score), 6),
+        'source': 'bm25',
+    } for score, position in ranked[:top_k]]
 
 
 def _build_model(

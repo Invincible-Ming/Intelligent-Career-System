@@ -8,7 +8,7 @@ def preserve_drafts() -> None:
     """Detach non-sensitive drafts from widget cleanup when navigating pages."""
     for key in (
         "match_jd_text", "jd_source_choice", "match_resume_document_id", "match_job_document_id",
-        "knowledge_search_query", "knowledge_search_strategy", "knowledge_search_document_type",
+        "knowledge_view", "knowledge_search_query", "knowledge_search_strategy", "knowledge_search_document_type",
         "knowledge_search_top_k", "knowledge_file_filter", "knowledge_file_type",
         "credit_filter_kind", "credit_filter_status", "interview_difficulty", "interview_count",
         "learning_weeks", "learning_hours",

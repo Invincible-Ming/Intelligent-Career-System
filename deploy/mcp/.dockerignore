@@ -5,4 +5,5 @@
 !db_guard.py
 !server.py
 !broker.py
+!search_config.py
 !entrypoint.py

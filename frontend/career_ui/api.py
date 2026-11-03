@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 from typing import Any, Iterator
+from urllib.parse import urlsplit
 
 import requests
 import streamlit as st
@@ -28,6 +29,7 @@ DEFAULT_SECURITY_OPTIONS: dict[str, Any] = {
     "chat_max_output_tokens": 2048,
     "chat_total_timeout": 90,
     "analysis_total_timeout": 180,
+    "plan_total_timeout": 420,
     "match_total_timeout": 600,
     "upload_total_timeout": 120,
     "api_total_timeout": 30,
@@ -73,14 +75,17 @@ def operation_read_timeout(path: str) -> int:
     与后端 limits.operation_timeout 对齐，并留 10 秒余量给网络与序列化。
     """
 
+    path = urlsplit(path).path
     limits = _security_options
     if "/chat/completions" in path:
         return limits["chat_total_timeout"] + 10
-    if "/documents/upload" in path or (path.startswith("/api/documents/") and path.endswith("/retry")):
+    if path in ("/api/documents/upload", "/api/documents/job-description") or (path.startswith("/api/documents/") and path.endswith(("/retry", "/content"))):
         return limits["upload_total_timeout"] + 10
     if "/match" in path:
         return limits["match_total_timeout"] + 10
-    if any(part in path for part in ("/interview", "/learning-plan", "/evaluation")):
+    if any(part in path for part in ("/interview", "/learning-plan")):
+        return limits["plan_total_timeout"] + 10
+    if "/evaluation" in path:
         return limits["analysis_total_timeout"] + 10
     return limits["api_total_timeout"] + 10
 

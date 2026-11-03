@@ -105,7 +105,7 @@ class MilvusService:
             raise RuntimeError(
                 f"Milvus collection {self.collection} 缺少 owner_id 字段，"
                 "无法保证多用户数据隔离。请先执行 "
-                "python scripts/migrate_milvus_owner.py 完成迁移。"
+                "python scripts/reindex_local_documents.py 预检，并在新的 Collection 中重建隔离索引。"
             )
 
         indexes = await asyncio.to_thread(
@@ -245,6 +245,7 @@ class MilvusService:
             document_type: str | None,
             owner_id: str | None,
             allowed_document_ids: list[str] | None,
+            public_document_ids: list[str] | None = None,
     ) -> str:
         """拼装检索过滤表达式。
 
@@ -256,9 +257,14 @@ class MilvusService:
 
         if owner_id:
             validate_owner_id(owner_id)
-            clauses.append(
-                f'owner_id == "{owner_id}"'
-            )
+            owner_clause = f'owner_id == "{owner_id}"'
+            if public_document_ids:
+                for identifier in public_document_ids:
+                    validate_document_id(identifier)
+                owner_clause = '(' + owner_clause + ' or document_id in ' + json.dumps(public_document_ids) + ')'
+            clauses.append(owner_clause)
+        elif public_document_ids:
+            raise ValueError('公共资料检索也必须绑定当前用户')
 
         if document_type:
             validate_document_type(document_type)
@@ -288,6 +294,7 @@ class MilvusService:
             document_type: str | None = None,
             top_k: int | None = None,
             allowed_document_ids: list[str] | None = None,
+            public_document_ids: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """搜索与查询向量最相近的文本块。"""
 
@@ -297,6 +304,7 @@ class MilvusService:
             document_type=document_type,
             owner_id=owner_id,
             allowed_document_ids=allowed_document_ids,
+            public_document_ids=public_document_ids,
         )
 
         if filter_expression == "__impossible__":
@@ -307,6 +315,9 @@ class MilvusService:
             collection_name=self.collection,
             data=[query_vector],
             anns_field="vector",
+            # Index writes and queries run in different processes. Bounded staleness
+            # can otherwise return no hits just after the job is marked ready.
+            consistency_level="Strong",
             filter=filter_expression,
             limit=top_k or settings.RETRIEVAL_TOP_K,
             output_fields=[
@@ -356,17 +367,24 @@ class MilvusService:
     async def delete_document(
             self,
             document_id: str,
+            *,
+            collection_name: str | None = None,
+            missing_ok: bool = False,
     ) -> int:
         """删除指定文档的全部向量。"""
 
         validate_document_id(document_id)
 
-        result = await asyncio.to_thread(
-            self.client.delete,
-            collection_name=self.collection,
-            filter=f'document_id == "{document_id}"',
-        )
+        return await asyncio.to_thread(self._delete_document_sync, document_id,
+                                       collection_name or self.collection, missing_ok)
 
+    def _delete_document_sync(self, document_id, collection_name, missing_ok):
+        # Lazy client construction can connect synchronously; keep it off the event loop too.
+        client = self.client
+        if missing_ok and not client.has_collection(collection_name=collection_name, timeout=5):
+            return 0
+        result = client.delete(collection_name=collection_name,
+                               filter=f'document_id == "{document_id}"', timeout=10)
         return int(result.get("delete_count", 0))
 
     async def list_chunks(

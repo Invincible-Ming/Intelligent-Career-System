@@ -28,11 +28,11 @@ export function request<T>(path: string, method: WechatMiniprogram.RequestOption
     } catch (error) { reject(error) }
   })
 }
-export function upload(path: string, type: string): Promise<{ document: import('./types').DocumentItem; deduplicated: boolean }> {
+export function upload(path: string, type: string, originalFilename?: string): Promise<{ document: import('./types').DocumentItem; deduplicated: boolean }> {
   return new Promise((resolve, reject) => {
     try {
       wx.uploadFile({ url: apiBase() + '/documents/upload', filePath: path, name: 'file', timeout: 120000,
-        formData: { document_type: type }, header: authHeaders(),
+        formData: { document_type: type, ...(originalFilename ? { original_filename: originalFilename } : {}) }, header: authHeaders(),
         success: response => { try { const body = JSON.parse(response.data); checkResponse(response.statusCode, body); resolve(body) } catch (error) { reject(error) } },
         fail: () => reject(new ApiError('上传连接中断，请刷新文件列表确认结果后再试')),
       })

@@ -127,6 +127,10 @@ class CreditEntry(Base):
     input_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     output_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     usage_source: Mapped[str | None] = mapped_column(String(24))
+    actor_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"),
+    )
+    note: Mapped[str | None] = mapped_column(Text)
     units_per_token: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     balance_after_units: Mapped[int | None] = mapped_column(BigInteger)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
@@ -149,6 +153,39 @@ class OperationLease(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
 
 
+
+class ChatGenerationLease(Base):
+    __tablename__ = "chat_generation_leases"
+    conversation_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True),
+        ForeignKey("conversations.id", ondelete="CASCADE"), primary_key=True)
+    token: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+
+
+class MobileJob(Base):
+    """Durable request identity and fenced execution; never stores credentials or input payloads."""
+    __tablename__ = "mobile_jobs"
+    __table_args__ = (
+        CheckConstraint("status IN ('queued','running','completed','paused','failed','cancelled')",
+                        name="mobile_job_status_valid"),
+    )
+    owner_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True,
+    )
+    client_request_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    request_signature: Mapped[str] = mapped_column(String(64), nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="queued")
+    run_id: Mapped[str | None] = mapped_column(String(64))
+    message: Mapped[str] = mapped_column(String(600), nullable=False, default="任务已提交")
+    error: Mapped[str] = mapped_column(String(600), nullable=False, default="")
+    result: Mapped[dict | None] = mapped_column(JSONB)
+    cancel_requested: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    lease_token: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 # ----------------------------------------------------------------------
 # 文档和任务模型（原有 + Hash 校验更新）
 # ----------------------------------------------------------------------
@@ -159,6 +196,14 @@ class Document(Base):
 
     __tablename__ = "documents"
     owner_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False, index=True)
+    visibility: Mapped[str] = mapped_column(String(16), nullable=False, default="private", server_default="private", index=True)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    publication_requested: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    published_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"))
+    __table_args__ = (
+        CheckConstraint("visibility IN ('private', 'public')", name="ck_document_visibility"),
+        CheckConstraint("visibility <> 'public' OR document_type = 'knowledge'", name="ck_public_knowledge_only"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
@@ -198,6 +243,8 @@ class Document(Base):
         nullable=False,
         index=True,
     )
+    processing_stage: Mapped[str] = mapped_column(String(32), nullable=False, default="completed", server_default="completed")
+    processing_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
 
     chunk_count: Mapped[int] = mapped_column(
         Integer,
@@ -217,6 +264,81 @@ class Document(Base):
     )
 
 
+class DocumentDeletion(Base):
+    """Cleanup outbox survives removal of the document and its parse/index/job rows."""
+    __tablename__ = "document_deletions"
+    __table_args__ = (
+        CheckConstraint("status IN ('pending','running','completed')", name="document_deletion_status_valid"),
+    )
+    document_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    owner_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), index=True,
+    )
+    object_key: Mapped[str] = mapped_column(String(1024), nullable=False)
+    bucket: Mapped[str] = mapped_column(String(255), nullable=False)
+    vector_collection: Mapped[str | None] = mapped_column(String(255))
+    vectors_deleted: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    object_deleted: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending", index=True)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+    lease_token: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    error_code: Mapped[str | None] = mapped_column(String(80))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ToolSession(Base):
+    """Server-bound execution allowance and resumable research plan."""
+    __tablename__ = 'tool_sessions'
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    owner_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey('users.id', ondelete='CASCADE'), index=True)
+    scope_type: Mapped[str] = mapped_column(String(24))
+    scope_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), index=True)
+    web_authorized: Mapped[bool] = mapped_column(Boolean, default=False)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    web_attempts: Mapped[int] = mapped_column(Integer, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer)
+    max_web_attempts: Mapped[int] = mapped_column(Integer)
+    deadline: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    plan: Mapped[dict] = mapped_column(JSONB, default=dict)
+    blocked_code: Mapped[str | None] = mapped_column(String(64))
+    plan_token: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    plan_lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class ToolAttempt(Base):
+    """One receipt for every outbound attempt; no raw arguments or secrets."""
+    __tablename__ = 'tool_attempts'
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    session_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey('tool_sessions.id', ondelete='CASCADE'), index=True)
+    tool: Mapped[str] = mapped_column(String(80))
+    provider: Mapped[str] = mapped_column(String(40))
+    args_hash: Mapped[str] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(24), default='running')
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    duration_ms: Mapped[int | None] = mapped_column(Integer)
+    result_count: Mapped[int | None] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class DocumentJob(Base):
+    """Transactional outbox and execution lease; broker messages contain only identity/version."""
+    __tablename__ = "document_jobs"
+    document_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("documents.id", ondelete="CASCADE"), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(16), primary_key=True)
+    generation: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending", index=True)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    fingerprint: Mapped[str | None] = mapped_column(String(64))
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    lease_token: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+
+
 class DocumentParse(Base):
     """Versioned parsing sidecar, compatible with existing document/index schemas."""
     __tablename__ = "document_parses"
@@ -227,6 +349,8 @@ class DocumentParse(Base):
     text: Mapped[str] = mapped_column(Text, nullable=False)
     blocks: Mapped[list] = mapped_column(JSONB, nullable=False)
     chunks: Mapped[list] = mapped_column(JSONB, nullable=False)
+    parents: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default="[]")
+    chunking_config: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict, server_default="{}")
 
 
 class DocumentSearchIndex(Base):

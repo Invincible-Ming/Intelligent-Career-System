@@ -190,7 +190,16 @@ async def run_evaluation(
             print(f"  ✓ 成功：{config['summary']['success']} / {config['summary']['total']}")
             print(f"  ✗ 失败：{config['summary']['failure']}")
             print(f"  ⏱ 耗时：{config['summary']['duration']:.2f} 秒")
-            print(f"  📊 综合得分：{config['metrics'].get('overall_score', 0):.3f}")
+            for metric_key, label in (
+                    ("context_precision", "检索精度"), ("context_recall", "检索召回"),
+                    ("faithfulness", "忠实度"), ("answer_relevancy", "答案相关性"),
+                    ("answer_similarity", "答案相似度"),
+                    ("reference_context_coverage", "参考片段覆盖率")):
+                stats = (config.get("metric_stats") or {}).get(metric_key) or {}
+                if metric_key == "reference_context_coverage" and not stats.get("n"):
+                    continue   # 没有标注参考片段的样本时不显示，避免误读为 0 分
+                print(f"  📊 {label}：{config['metrics'].get(metric_key, 0):.3f}"
+                      f"（n={stats.get('n', 0)}/{stats.get('total', 0)}）")
             print()
 
     except Exception as exc:

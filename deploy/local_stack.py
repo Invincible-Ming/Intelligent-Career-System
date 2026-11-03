@@ -29,7 +29,7 @@ from deploy.gateway.configure_origin import allow_origin, normalize_origin
 LOCAL = ROOT / "deploy/.local/launcher"
 PUBLIC_URL = re.compile(r"https://(?:[a-z0-9-]+\.)+cpolar\.(?:top|cn|io|com)\b")
 CONTAINERS = ("career-web-gateway", "milvus-standalone", "career-milvus-minio", "career-milvus-etcd",
-              "career-mcp-search-broker-1", "career-redis", "career-minio", "career-postgres")
+              "career-mcp-search-broker-1", "career-rabbitmq", "career-redis", "career-minio", "career-postgres")
 HTTP = build_opener(ProxyHandler({}))  # Local checks must not go through shell proxy variables.
 
 
@@ -271,11 +271,26 @@ class Stack:
                 self.state["cpolar_url"] = previous
         self.save()
 
+    def service_startup_timeout(self, name, environment=None):
+        if name != 'backend':
+            return self.timeout
+        config = {**dotenv_values(ROOT / 'backend/.env'), **os.environ, **(environment or {})}
+        if (str(config.get('RERANKER_PRELOAD_ON_STARTUP', 'false')).lower() in ('false', '0', 'no')
+                or str(config.get('RERANKER_ENABLED', 'true')).lower() in ('false', '0', 'no')
+                or config.get('KNOWLEDGE_PROVIDER') == 'ima'):
+            return self.timeout
+        try:
+            warmup = float(config.get('RERANKER_STARTUP_TIMEOUT', 120))
+        except (ValueError, TypeError):
+            return self.timeout  # Backend settings validation will report invalid values.
+        return self.timeout + warmup if 0 < warmup <= 900 else self.timeout
+
     def ensure(self, name, command, cwd, ready, occupied, environment=None):
+        startup_timeout = self.service_startup_timeout(name, environment)
         record = self.state["services"].get(name)
         if owned_alive(record):
             say(f"复用 {name}")
-            self.wait(ready, name, service=name)
+            self.wait(ready, name, service=name, timeout=startup_timeout)
             return
         if occupied():
             if not ready():
@@ -286,7 +301,7 @@ class Stack:
             return
         say(f"启动 {name}…")
         self.spawn(name, command, cwd, environment)
-        self.wait(ready, name, service=name)
+        self.wait(ready, name, service=name, timeout=startup_timeout)
 
     def docker_ready(self):
         try:
@@ -313,12 +328,17 @@ class Stack:
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if result.returncode:
                 raise StartError(f"缺少镜像 {image}，请先构建 {dockerfile} 对应的镜像")
-        say("启动 PostgreSQL、MinIO、Redis、Milvus、MCP 和同域网关…")
+        say("启动 PostgreSQL、MinIO、Redis、RabbitMQ、Milvus、MCP 和同域网关…")
         self.run(["docker", "start", "career-postgres", "career-minio"], "启动业务存储")
         if not (ROOT / "deploy/.local/redis.conf").is_file():
             self.run([sys.executable, "backend/scripts/setup_redis.py"], "准备 Redis 配置")
+        self.run([sys.executable, "backend/scripts/setup_rabbitmq.py"], "准备 RabbitMQ 配置")
+        self.run(["docker", "compose", "--env-file", "deploy/.local/rabbitmq.env", "-f",
+                  "deploy/docker-compose.rabbitmq.yml", "up", "-d", "--wait", "--wait-timeout", str(self.timeout)],
+                 "启动 RabbitMQ")
         for file in ("redis", "milvus", "mcp", "gateway"):
-            self.run(["docker", "compose", "-f", f"deploy/docker-compose.{file}.yml", "up", "-d", "--wait",
+            env_file = ["--env-file", "backend/.env"] if file == "mcp" else []
+            self.run(["docker", "compose", *env_file, "-f", f"deploy/docker-compose.{file}.yml", "up", "-d", "--wait",
                       "--wait-timeout", str(self.timeout)], f"启动 {file}")
         self.run(["docker", "compose", "-f", "deploy/docker-compose.gateway.yml", "exec", "-T", "gateway",
                   "nginx", "-t"], "校验网关")
@@ -406,7 +426,7 @@ class Stack:
     def start(self, local_only=False):
         if not (ROOT / "backend/.env").is_file():
             raise StartError("backend/.env 不存在，请先完成后端配置")
-        for module in ("streamlit", "uvicorn", "httpx"):
+        for module in ("streamlit", "uvicorn", "httpx", "aio_pika"):
             import importlib.util
             if importlib.util.find_spec(module) is None:
                 raise StartError(f"当前 Python 缺少 {module}，请使用 career-agent 环境或设置 CAREER_PYTHON")
@@ -437,11 +457,14 @@ class Stack:
         old_origins = (dotenv_values(ROOT / "backend/.env").get("CORS_ORIGINS") or "").split(",")
         allow_origin(origin)
         backend = self.state["services"].get("backend")
-        if owned_alive(backend) and origin not in old_origins:
+        if owned_alive(backend) and (origin not in old_origins or
+                                     "document_worker" in self.state["services"]):
             self.stop_service("backend")
         self.ensure("backend", [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1",
                                  "--port", "8000"], ROOT / "backend",
                     lambda: ready_http("http://127.0.0.1:8000/health", json_status=True), lambda: port_open(8000))
+        if str(config.get("DOCUMENT_QUEUE_ENABLED", "true")).lower() not in ("false", "0", "no"):
+            self.start_document_workers()
         if not login_origin_ready(origin):
             if owned_alive(self.state["services"].get("backend")):
                 self.stop_service("backend")
@@ -464,8 +487,20 @@ class Stack:
             say(f"公网页面：{origin}")
         say(f"日志目录：{self.logs}\n查看状态：./start.sh status\n停止服务：./start.sh stop")
 
+    def start_document_workers(self):
+        # Retire the old shared consumer. Outstanding jobs recover through the DB outbox.
+        self.stop_service("document_worker")
+        for kind in ("parse", "index"):
+            name = f"document_{kind}_worker"
+            ready_file = LOCAL / f"{name}.ready"
+            self.ensure(name, [sys.executable, "scripts/document_worker.py", "--kind", kind,
+                               "--ready-file", str(ready_file)], ROOT / "backend",
+                        lambda path=ready_file, service=name: path.is_file() and
+                        path.read_text().strip() == str(self.state["services"].get(service, {}).get("pid")),
+                        lambda: False)
+
     def stop(self, containers=False):
-        for name in ("tunnel", "frontend", "backend", "sandbox"):
+        for name in ("tunnel", "frontend", "document_parse_worker", "document_index_worker", "document_worker", "backend", "sandbox"):
             self.stop_service(name)
         self.state.pop("ready_at", None)
         self.save()
@@ -480,7 +515,7 @@ class Stack:
             say("脚本管理的进程已停止，Docker 容器保留运行")
 
     def status(self):
-        for name in ("sandbox", "backend", "frontend", "tunnel"):
+        for name in ("sandbox", "backend", "document_parse_worker", "document_index_worker", "frontend", "tunnel"):
             record = self.state["services"].get(name)
             value = "运行中" if owned_alive(record) else "未运行"
             if record and not record.get("managed"):

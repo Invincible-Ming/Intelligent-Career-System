@@ -8,7 +8,10 @@ button.upload-button { flex:none; width:174rpx; min-width:174rpx; max-width:174r
   min-height:44px; border-radius:0; background:transparent; color:var(--muted); margin:0; padding:20rpx 4rpx;
   font-size:25rpx; border-bottom:3rpx solid transparent; }
 .file-filters .filter-button.selected { color:var(--text); border-bottom-color:var(--text); font-weight:600; }
-.filter-count { margin-left:8rpx; font-size:22rpx; color:var(--muted); font-weight:400; }
+.pagination { display:flex; align-items:center; justify-content:center; gap:24rpx; padding:16rpx 0 30rpx; }
+.pagination button.page-button { flex:none; width:auto; min-height:44px; margin:0; padding:20rpx 30rpx; border-radius:16rpx; background:var(--soft); font-size:25rpx; }
+.pagination button.page-button[disabled] { opacity:.4; }
+.page-number { color:var(--muted); font-size:24rpx; font-variant-numeric:tabular-nums; }
 .file-count { font-size:25rpx; }
 .file-count .muted { font-size:23rpx; }
 .library-page .section-heading { margin:8rpx 0; }

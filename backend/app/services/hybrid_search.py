@@ -15,6 +15,7 @@ from app.services.bm25_service import bm25_service
 from app.services.chunk_context import enrich_results
 from app.services.milvus_service import milvus_service
 from app.services.reranker_service import reranker_service
+from app.services.retrieval_trace import retrieval_stage
 
 
 class HybridSearchService:
@@ -28,6 +29,7 @@ class HybridSearchService:
             document_type: str | None = None,
             top_k: int = 5,
             allowed_document_ids: list[str] | None = None,
+            public_document_ids: list[str] | None = None,
             enable_reranker: bool | None = None,
             rrf_candidate_k: int | None = None,
     ) -> list[dict[str, Any]]:
@@ -60,13 +62,15 @@ class HybridSearchService:
                 document_type=document_type,
                 top_k=candidate_k,
                 allowed_document_ids=allowed_document_ids,
+                public_document_ids=public_document_ids,
             ),
-            bm25_service.search(
+            self._keyword_search(
                 query=query,
                 owner_id=owner_id,
                 document_type=document_type,
                 top_k=candidate_k,
                 allowed_document_ids=allowed_document_ids,
+                public_document_ids=public_document_ids,
             ),
         )
 
@@ -84,16 +88,16 @@ class HybridSearchService:
         if not rerank_enabled:
             return await enrich_results(rrf_results[:top_k])
 
-        results = await reranker_service.rerank(
-            query=query,
-            results=rrf_results,
-            top_k=min(
-                top_k,
-                settings.RERANKER_TOP_K,
-            ),
-            enabled=rerank_enabled,
-        )
+        async with retrieval_stage('rerank'):
+            results = await reranker_service.rerank(
+                query=query, results=rrf_results,
+                top_k=min(top_k, settings.RERANKER_TOP_K), enabled=rerank_enabled,
+            )
         return await enrich_results(results)
+
+    async def _keyword_search(self, **kwargs):
+        async with retrieval_stage('keyword'):
+            return await bm25_service.search(**kwargs)
 
     async def _dense_search(
             self,
@@ -103,20 +107,19 @@ class HybridSearchService:
             document_type: str | None,
             top_k: int,
             allowed_document_ids: list[str] | None = None,
+            public_document_ids: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """执行 Milvus Dense Search。"""
 
-        query_vector = await bailian_service.embed_query(
-            query
-        )
-
-        return await milvus_service.search(
-            query_vector=query_vector,
-            owner_id=owner_id,
-            document_type=document_type,
-            top_k=top_k,
-            allowed_document_ids=allowed_document_ids,
-        )
+        async with retrieval_stage('embedding'):
+            query_vector = await bailian_service.embed_query(query)
+        async with retrieval_stage('vector'):
+            return await milvus_service.search(
+                query_vector=query_vector, owner_id=owner_id,
+                document_type=document_type, top_k=top_k,
+                allowed_document_ids=allowed_document_ids,
+                public_document_ids=public_document_ids,
+            )
 
 
 def rrf_fusion(

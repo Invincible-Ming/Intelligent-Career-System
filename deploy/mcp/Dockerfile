@@ -5,7 +5,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends iptables util-l
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY policy.py db_guard.py server.py broker.py entrypoint.py ./
+COPY policy.py db_guard.py server.py broker.py search_config.py entrypoint.py ./
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 USER 10001:10001
 CMD ["python", "-u", "server.py", "search"]

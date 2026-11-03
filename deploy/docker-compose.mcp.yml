@@ -5,6 +5,10 @@ services:
     image: career-mcp:1
     user: "0:0"
     command: [ "python", "-u", "/app/entrypoint.py", "broker" ]
+    # Only the broker receives a search credential, never the model/tool container.
+    environment:
+      MCP_SEARCH_PROVIDER: ${MCP_SEARCH_PROVIDER:-bing_html}
+      MCP_SEARCH_API_KEY: ${MCP_SEARCH_API_KEY:-}
     read_only: true
     cap_drop: [ ALL ]
     # Used only by startup; setpriv removes every capability before serving.

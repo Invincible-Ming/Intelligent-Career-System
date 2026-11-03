@@ -1,7 +1,12 @@
 """Small, independently rerunning matching controls; IDs remain the identity."""
+from html import escape
+
 import streamlit as st
-from career_ui.api import security_options
-from career_ui.render import document_label, show_document_preview, match_stepper
+from career_ui.api import APIError, security_options
+from career_ui.endpoints import (MATCH_STATUS_NAMES, get_document_preview, match_report_of,
+                                 match_run_label, revise_job_description)
+from career_ui.render import (document_label, open_job_editor, show_document_preview,
+                              show_job_editor, match_stepper)
 
 
 def _remember_jd_text():
@@ -11,28 +16,44 @@ def _remember_jd_text():
 
 @st.fragment
 def render_match_setup(*, resume_documents, job_documents, ready_documents, on_run, on_switch, step_area):
+    pending_editor = st.session_state.pop("job_editor_target", "")
+    if pending_editor:
+        show_job_editor({"id": pending_editor})
     # Reserve the outside placeholder during the initial fragment render too.
     stage = 3 if st.session_state.get("match_report") or st.session_state.get("match_paused") else 1
     step_area.html(match_stepper(stage))
     with st.container(key="match_setup", border=True):
         # 数据来自本轮开头的一次拉取。若用户刚在「知识库」页上传了新文档，
         # 这里可能仍是旧快照，给一个显式刷新入口比让用户困惑地看到空列表好。
-        title_column, refresh_column = st.columns([4, 1.3], vertical_alignment="center")
-        title_column.caption("选择一份简历，添加目标岗位要求。")
-        if refresh_column.button(
-            "刷新文档列表",
-            key="refresh_match_documents",
-            help="在知识库页上传了新文档后，点击此处拉取最新列表",
-        ):
-            st.rerun()
+        # Select by immutable ID; a filename is only display text, never an identity.
+        with st.container(key="match_document_heading"):
+            title_column, refresh_column = st.columns([5, 1], vertical_alignment="center")
+            title_column.html('<div class="form-step"><span>01</span><h3>选择你的简历</h3></div>')
+            if refresh_column.button("刷新", icon=":material/refresh:", type="tertiary",
+                                     key="refresh_match_documents", use_container_width=True,
+                                     help="刷新简历和岗位文件列表；已填写的岗位要求会保留。"):
+                st.rerun()
+        resume_by_id = {document["id"]: document for document in resume_documents}
+        resume_key = "match_resume_document_id"
+        if st.session_state.get(resume_key) not in resume_by_id:
+            st.session_state.pop(resume_key, None)
+        resume_id = st.selectbox(
+            "选择候选人简历", options=list(resume_by_id),
+            format_func=lambda identifier: document_label(resume_by_id[identifier]), key=resume_key,
+            label_visibility="collapsed",
+        )
+        selected_resume = resume_by_id.get(resume_id)
+        if selected_resume and st.button("查看简历", key="preview-match-resume", type="tertiary"):
+            show_document_preview(selected_resume)
 
-        # 来源切换是轻量交互，放在 form 外：
-        # form 内控件只有提交时才返回值，把 radio 放进去会导致
-        # 切换来源时整个 form 重跑、状态互相覆盖。
-        jd_source = st.radio(
+        st.html('<div class="form-step"><span>02</span><h3>补充岗位要求</h3></div>')
+        jd_source = st.segmented_control(
             "岗位描述 (JD) 来源",
             options=["直接输入", "已上传文档"],
-            horizontal=True,
+            default=None if "jd_source_choice" in st.session_state else "直接输入",
+            selection_mode="single", required=True,
+            format_func=lambda value: "粘贴文本" if value == "直接输入" else "选择文件",
+            width="stretch",
             key="jd_source_choice",
             on_change=_remember_jd_text,
         )
@@ -60,22 +81,6 @@ def render_match_setup(*, resume_documents, job_documents, ready_documents, on_r
                 on_click=on_switch,
             )
 
-        # Select by immutable ID; a filename is only display text, never an identity.
-        resume_by_id = {document["id"]: document for document in resume_documents}
-        resume_key = "match_resume_document_id"
-        if st.session_state.get(resume_key) not in resume_by_id:
-            st.session_state.pop(resume_key, None)
-        resume_id = st.selectbox(
-            "选择候选人简历",
-            options=list(resume_by_id),
-            format_func=lambda identifier: document_label(resume_by_id[identifier]),
-            key=resume_key,
-        )
-        selected_resume = resume_by_id.get(resume_id)
-        st.caption("最近上传优先 · 北京时间")
-        if selected_resume and st.button("查看所选简历原文", key="preview-match-resume"):
-            show_document_preview(selected_resume)
-
         selected_job = None
         if jd_source == "已上传文档":
             job_by_id = {document["id"]: document for document in job_documents}
@@ -89,8 +94,13 @@ def render_match_setup(*, resume_documents, job_documents, ready_documents, on_r
                 key=job_key,
             )
             selected_job = job_by_id.get(job_id)
-            if selected_job and st.button("查看所选岗位原文", key="preview-match-job"):
-                show_document_preview(selected_job)
+            if selected_job:
+                preview_column, edit_column = st.columns(2, gap="small")
+                if preview_column.button("查看所选岗位原文", key="preview-match-job",
+                                         use_container_width=True):
+                    show_document_preview(selected_job)
+                if edit_column.button("编辑岗位信息", key="edit-match-job", use_container_width=True):
+                    open_job_editor(selected_job["id"])
 
         # Keep text submission in the form; selectors stay outside for immediate previews.
         jd_text = ""
@@ -99,14 +109,16 @@ def render_match_setup(*, resume_documents, job_documents, ready_documents, on_r
         if jd_source == "直接输入":
             jd_text = st.text_area(
                 "输入岗位描述 (JD)",
-                placeholder="粘贴岗位名称、职责要求与技术栈门槛...",
+                placeholder="粘贴工作职责和任职要求即可，岗位名称可不填…",
                 height=200,
                 max_chars=security_options()["jd_max_input_chars"],
                 key="match_jd_text",
                 on_change=_remember_jd_text,
             )
 
-        research_approved = st.checkbox("补充检索公开岗位资料", value=False)
+        st.caption("不含岗位名称也可以匹配，分析以你提供的要求为准。")
+        research_approved = st.toggle("补充公开岗位资料", value=False,
+                                      help="开启后允许联网查询相关信息；只粘贴岗位要求也可正常匹配。")
         can_match = bool(
             selected_resume
             and (
@@ -120,7 +132,7 @@ def render_match_setup(*, resume_documents, job_documents, ready_documents, on_r
         match_submitted = st.button(
             "开始岗位匹配",
             type="primary",
-            use_container_width=False,
+            use_container_width=True,
         )
 
         if match_submitted:
@@ -135,3 +147,66 @@ def render_match_setup(*, resume_documents, job_documents, ready_documents, on_r
                     research_approved=research_approved,
                 )
 
+
+
+@st.fragment
+def render_match_history(history_runs, all_documents, *, on_delete):
+    """History controls rerun locally; opening a delete dialog must not reload the whole page."""
+    st.subheader("匹配历史")
+    if history_runs:
+        paused_count = sum(1 for r in history_runs if r.get("status") == "paused")
+        with st.container(key="match_history"):
+            if paused_count:
+                st.info(f"检测到 **{paused_count}** 个已挂起、等待人工审核的任务，可直接载入继续。")
+            for run in history_runs:
+                run_id = str(run["run_id"])
+                status = run.get("status")
+                with st.container(border=True, key=f"match_history_{run_id}"):
+                    col_info, col_state, col_action, col_delete = st.columns(
+                        [5.3, 1, 1.3, .9], vertical_alignment="center",
+                    )
+                    with col_info:
+                        st.markdown(f"**{match_run_label(run, all_documents)}**")
+                    with col_state:
+                        status_class = status if status in ("completed", "paused", "failed", "running") else "unknown"
+                        status_label = MATCH_STATUS_NAMES.get(status, str(status))
+                        st.html(f'<span class="match-run-status {status_class}" role="status">'
+                                f'{escape(status_label)}</span>')
+                    with col_action:
+                        if status == "paused":
+                            if st.button("载入审核", key=f"load-run-{run_id}", use_container_width=True):
+                                res_data = run.get("result") or {}
+                                st.session_state["match_run_id"] = run_id
+                                st.session_state["match_thread_id"] = run_id
+                                st.session_state["match_paused"] = True
+                                st.session_state["preliminary_report"] = res_data.get("current_report") or res_data
+                                st.session_state.pop("match_report", None)
+                                st.success("已成功加载任务存档！")
+                                st.rerun()
+                        elif status == "completed":
+                            if st.button("查看报告", key=f"view-run-{run_id}", use_container_width=True):
+                                report = match_report_of(run)
+                                if not report:
+                                    st.warning("该任务没有可展示的报告")
+                                else:
+                                    st.session_state["match_report"] = report
+                                    st.session_state["reveal_match_report"] = True
+                                    st.session_state["match_paused"] = False
+                                    st.session_state.pop("preliminary_report", None)
+                                    st.session_state["match_run_id"] = run_id
+                                    st.session_state["match_thread_id"] = run_id
+                                    st.rerun()
+                        else:
+                            st.caption("—")
+                    with col_delete:
+                        can_delete = status in ("completed", "failed", "paused")
+                        if st.button(
+                            "删除", key=f"delete-match-run-{run_id}", use_container_width=True,
+                            disabled=not can_delete,
+                            help=None if can_delete else "任务正在运行，请等待完成后再删除",
+                        ):
+                            on_delete(run_id, match_run_label(run, all_documents))
+                    if status == "failed" and run.get("error_message"):
+                        st.caption(f"失败原因：{run['error_message']}")
+    else:
+        st.caption("暂无历史匹配任务，完成第一次匹配后会显示在这里。")

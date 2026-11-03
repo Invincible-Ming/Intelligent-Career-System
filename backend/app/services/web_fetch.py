@@ -56,7 +56,8 @@ async def _send_pinned(client: httpx.AsyncClient, url: str) -> httpx.Response:
             return await client.send(request, stream=True)
         except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
             last_error = exc
-    raise FetchBlocked("无法连接目标站点") from last_error
+    # Transport failures are retryable; do not misclassify them as policy blocks.
+    raise ConnectionError("无法连接目标站点") from last_error
 
 
 async def fetch_page_text(url: str, *, max_chars: int = 8000) -> str:
@@ -80,7 +81,7 @@ async def fetch_page_text(url: str, *, max_chars: int = 8000) -> str:
                     current = urljoin(current, location)
                     continue
                 if resp.status_code >= 400:
-                    raise FetchBlocked(f"网页返回错误状态 {resp.status_code}")
+                    resp.raise_for_status()
                 content_type = resp.headers.get("content-type", "").split(";")[0].strip()
                 if not content_type.startswith(("text/", "application/json", "application/xml")):
                     raise FetchBlocked(f"不支持的内容类型：{content_type}")

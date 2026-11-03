@@ -10,6 +10,7 @@ from typing import Any
 import streamlit as st
 
 from career_ui.config import DOCUMENT_TYPE_NAMES
+from career_ui.presentation import role_title
 from career_ui.documents import (
     document_identity_label,
     document_name_marker,
@@ -105,6 +106,10 @@ def show_document_preview(document: dict[str, Any]) -> None:
         f'<h3>{filename}</h3><p>{upload_time}</p>'
         '</header>'
     )
+    if document.get('citation_excerpt'):
+        st.html('<aside class="citation-preview-focus">'
+                f'<strong>引用位置 · {escape(str(document.get("citation_location") or ""))}</strong>'
+                f'<p>{escape(str(document["citation_excerpt"])[:800])}</p></aside>')
     if preview.get("truncated"):
         st.info("仅显示前部分内容")
     # Render untrusted document text literally; it must never become active HTML.
@@ -115,6 +120,69 @@ def show_document_preview(document: dict[str, Any]) -> None:
     )
 
 
+def open_job_editor(document_id: str) -> None:
+    """弹窗不能在 run_every 的 fragment 里直接开：记下目标，交给页面顶层渲染。
+
+    资料列表每 3 秒自动重跑，直接在 fragment 内打开弹窗会被下一次刷新销毁，
+    点击保存时弹窗已不存在，请求根本不会发出（前端日志会报 fragment 不存在）。
+    """
+    st.session_state["job_editor_target"] = str(document_id)
+    st.rerun(scope="app")   # 必须是整页重跑：只重跑 fragment 的话弹窗仍然不会出现
+
+
+@st.dialog("编辑岗位信息", width="large")
+def show_job_editor(document: dict[str, Any]) -> None:
+    """与「粘贴岗位」表单保持同一版式：公司/岗位同一行，正文在下。"""
+    from career_ui.api import security_options
+    from career_ui.endpoints import APIError, get_document_preview, revise_job_description
+
+    try:
+        preview = get_document_preview(str(document["id"]))
+    except APIError as exc:
+        st.warning(str(exc))
+        return
+    if preview.get("truncated"):
+        st.warning("这份岗位正文超过可编辑上限，请下载后重新上传，或改用「直接输入」粘贴。")
+        return
+    document_id = str(document["id"])
+    stem = str(preview.get("filename") or "").rsplit(".", 1)[0]
+    default_company, default_title = stem.split(" - ", 1) if " - " in stem else ("", stem)
+    with st.form(f"job_revision_editor_{document_id}", border=False):
+        company, role = st.columns(2)
+        company_name = company.text_input("公司名称（选填）", value=default_company, max_chars=100,
+                                          key=f"edit-jd-company-{document_id}", placeholder="例如：某某科技")
+        job_title = role.text_input("岗位名称（选填）", value=default_title, max_chars=100,
+                                    key=f"edit-jd-title-{document_id}",
+                                    placeholder="例如：AI Agent 开发实习生")
+        content = st.text_area("岗位要求", value=str(preview.get("content") or ""), height=340,
+                               max_chars=security_options()["jd_max_input_chars"],
+                               key=f"edit-jd-content-{document_id}",
+                               placeholder="在这里修改岗位职责、任职要求、加分项等，保留原有换行…")
+        submitted = st.form_submit_button("保存为新版本", type="primary", use_container_width=True)
+    if not submitted:
+        return
+    if not content.strip():
+        st.warning("请先填写岗位要求正文")
+        return
+    try:
+        with st.spinner("正在保存新版本…"):
+            result = revise_job_description(document_id, content,
+                                            company_name=company_name.strip(),
+                                            job_title=job_title.strip())
+    except APIError as exc:
+        st.error(str(exc))
+        return
+    saved = result.get("document") or {}
+    if result.get("deduplicated"):
+        st.toast("正文与已有版本相同，已复用那份文档")
+    elif saved.get("status") == "ready":
+        st.session_state["match_job_document_id"] = saved.get("id")
+        st.toast("已保存为新版本，并自动选中")
+    else:
+        st.toast("已保存为新版本，解析完成后可在列表中选择")
+    st.rerun()
+
+
 def show_string_list(title: str, values: list[str] | None) -> None:
     st.markdown(f"#### {title}")
     if not values:
@@ -122,6 +190,10 @@ def show_string_list(title: str, values: list[str] | None) -> None:
         return
     for value in values:
         st.markdown(f"- {value}")
+
+
+def show_tags(values):
+    st.html('<div class="tag-list">' + ''.join(f'<span>{escape(str(value))}</span>' for value in values) + '</div>')
 
 
 def show_match_report(report: dict[str, Any], *, actions=None, menu=None) -> None:
@@ -136,6 +208,7 @@ def show_match_report(report: dict[str, Any], *, actions=None, menu=None) -> Non
         st.caption(f"评估日期：{report['assessment_date']}")
 
     with st.container(key="match_report_summary"):
+        st.caption(role_title((report.get("job_analysis") or {}).get("job_title")))
         score_column, level_column = st.columns(2)
         with score_column:
             st.metric("综合加权匹配分", f"{float(report.get('total_score', 0)):.1f} 分")
@@ -177,9 +250,14 @@ def show_match_report(report: dict[str, Any], *, actions=None, menu=None) -> Non
 
     strengths, gaps = st.columns(2)
     with strengths:
-        show_string_list("已经具备", (report.get("strengths") or report.get("matched_skills") or [])[:3])
+        with st.container(border=True):
+            show_string_list("你的优势", (report.get("strengths") or report.get("matched_skills") or [])[:3])
     with gaps:
-        show_string_list("优先补齐", (report.get("missing_skills") or [])[:3])
+        with st.container(border=True):
+            st.markdown("#### 需要补齐")
+            show_tags((report.get("missing_skills") or [])[:6])
+            if not report.get("missing_skills"):
+                st.caption("暂无明确技能缺口")
     risks = [value for value in (report.get("risks") or [])
              if not str(value).startswith(("需人工复核：", "自动校验提示（人工已确认）："))]
     if risks:
@@ -272,8 +350,10 @@ def match_progress_updates(status_box, *, resuming: bool = False):
 
 
 def show_interview_plan(plan: dict[str, Any]) -> None:
-    st.subheader(f"面试预测题库：{plan.get('job_title', '目标岗位')}")
-    show_string_list("重点准备方向", plan.get("focus_areas"))
+    st.subheader(role_title(plan.get("job_title")))
+    with st.container(border=True):
+        st.markdown("#### 重点方向")
+        show_tags(plan.get("focus_areas") or [])
 
     questions = plan.get("questions", [])
     if not questions:
@@ -282,19 +362,19 @@ def show_interview_plan(plan: dict[str, Any]) -> None:
 
     for index, question in enumerate(questions, start=1):
         question_text = question.get("question", f"面试问题 {index}")
-        with st.expander(f"{index}. {question_text}", expanded=index == 1):
-            st.markdown(
-                f"**问题类型：** {question.get('question_type', '未分类')}"
-            )
-            st.markdown(f"**考察目的：** {question.get('purpose', '')}")
+        with st.container(border=True, key=f"interview_question_{index}"):
+            st.caption(f"问题 {index:02d} · {question.get('question_type', '面试练习')}")
+            st.subheader(question_text)
+            st.caption(question.get('purpose', ''))
             show_string_list("回答要点", question.get("answer_points"))
 
 
 def show_learning_plan(plan: dict[str, Any]) -> None:
-    st.subheader(f"能力提升路径：{plan.get('target_role', '目标岗位')}")
+    st.subheader(role_title(plan.get("target_role")))
     summary = plan.get("summary", "")
     if summary:
-        st.info(summary)
+        with st.container(border=True):
+            st.write(summary)
 
     for index, item in enumerate(plan.get("items", []), start=1):
         priority = item.get("priority", "medium")
@@ -303,14 +383,14 @@ def show_learning_plan(plan: dict[str, Any]) -> None:
         )
         skill = item.get("skill", f"学习任务 {index}")
 
-        with st.expander(
-            f"{index}. {skill} ｜ 优先级：{priority_name}", expanded=index == 1
-        ):
-            st.markdown(f"**提升原因：** {item.get('reason', '')}")
-            st.markdown(f"**预计周期：** {item.get('estimated_days', 0)} 天")
-            show_string_list("具体行动任务", item.get("tasks"))
+        with st.container(border=True, key=f"learning_item_{index}"):
+            st.caption(f"计划 {index:02d} · {priority_name}优先级 · 约 {item.get('estimated_days', 0)} 天")
+            st.subheader(skill)
+            st.caption(item.get('reason', ''))
+            show_string_list("具体行动", item.get("tasks"))
 
-    show_string_list("每周执行安排", plan.get("weekly_plan"))
+    with st.container(border=True):
+        show_string_list("每周安排", plan.get("weekly_plan"))
 
 
 def get_search_score_display(
@@ -325,7 +405,7 @@ def get_search_score_display(
         return ("关键词覆盖率", "本地文件全文检索", float(result.get("score", 0.0)))
     if source == "hybrid_reranked":
         return (
-            "BGE 重排分",
+            "相关性",
             "Milvus + BM25 + RRF + BGE",
             float(result.get("rerank_score", result.get("score", 0.0))),
         )
@@ -341,6 +421,37 @@ def get_search_score_display(
     return ("余弦相似度", "Milvus", float(result.get("score", 0.0)))
 
 
+@st.dialog("来源原文", width="large")
+def show_search_source(result: dict[str, Any]) -> None:
+    from career_ui.endpoints import APIError, get_document_preview, get_knowledge_source
+
+    metadata = result.get("chunk_metadata") or {}
+    st.caption("本次命中片段")
+    st.text(result.get("content", ""))
+    try:
+        with st.spinner("正在读取来源原文…"):
+            if result.get("source") == "ima":
+                query = metadata.get("search_query")
+                if not query:
+                    st.info("请重新执行检索后查看来源")
+                    return
+                preview = get_knowledge_source(str(result["document_id"]), query)
+                st.subheader(preview["title"])
+                st.caption("来源：ima 知识库 · 与检索词相关的原文节选")
+            else:
+                preview = get_document_preview(str(result["document_id"]))
+                st.subheader(preview.get("filename") or metadata.get("title") or "来源文件")
+                st.caption(('来源：公共资料' if metadata.get('visibility') == 'public' else '来源：我的文件')
+                           + ' · 已保存的解析正文')
+                if preview.get("truncated"):
+                    st.info("原文较长，当前仅展示前部分内容；本次命中片段见上方")
+    except APIError as exc:
+        st.error(str(exc))
+        return
+    # 来源文本始终按纯文本展示，防止原文中的 HTML 或链接变成活动内容。
+    st.text(preview.get("content") or "暂无可读取正文")
+
+
 def show_search_results(
     results: list[dict[str, Any]], search_mode: str
 ) -> None:
@@ -348,25 +459,38 @@ def show_search_results(
         st.info("没有检索到相关内容")
         return
 
+    if any(result.get("source") == "hybrid_reranked" for result in results):
+        st.caption("相关性为模型评分，数值越高越相关；不代表相关概率或答案正确率。")
+
     for index, result in enumerate(results, start=1):
         score_name, source_name, main_score = get_search_score_display(
             result, search_mode
         )
-        with st.expander(
-            f"结果 {index}｜{score_name} {main_score:.8f}", expanded=index == 1
-        ):
-            st.caption(f"召回来源：{source_name}")
+        metadata = result.get("chunk_metadata") or {}
+        if result.get('source') != 'ima':
+            source_name = ('公共资料' if metadata.get('visibility') == 'public' else '我的文件') + ' · ' + source_name
+        title = metadata.get("title") or metadata.get("filename") or "来源资料"
+        if result.get("source") == "hybrid_reranked":
+            score_text = "<0.0001" if 0 < main_score < 0.0001 else f"{main_score:.4f}"
+        else:
+            score_text = f"{main_score:.8f}"
+        label = (f"结果 {index}｜{title}" if result.get("source") == "ima"
+                 else f"结果 {index}｜{score_name} {score_text}")
+        with st.expander(label, expanded=index == 1):
+            st.caption(f"资料来源：{source_name} · {title}")
+            if st.button("查看来源原文", key=f"search_source_{index}_{result.get('document_id')}", type="tertiary"):
+                show_search_source(result)
             if result.get("source") == "ima":
                 evidence = (result.get("chunk_metadata") or {}).get("evidence")
                 st.caption("搜索摘要" if evidence == "search_excerpt" else "原文节选")
-            st.write(result.get("content", ""))
+            st.text(result.get("content", ""))
 
             rrf_score = result.get("rrf_score")
             rerank_score = result.get("rerank_score")
             if rrf_score is not None:
                 st.caption(f"RRF 分数：{float(rrf_score):.8f}")
             if rerank_score is not None:
-                st.caption(f"BGE 重排分：{float(rerank_score):.8f}")
+                st.caption("评分方式：BGE 语义相关性重排")
 
             document_type = result.get("document_type", "")
             st.caption(

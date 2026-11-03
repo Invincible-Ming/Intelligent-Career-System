@@ -1,7 +1,7 @@
 # ima 知识库接入
 
 通过 `backend/.env` 的 `KNOWLEDGE_PROVIDER` 切换，取值 `milvus` / `ima` / `subscription` / `credits`，
-**代码默认是 `credits`**：按用户在知识库页面的选择路由到 ima 或本地混合检索。`milvus` 与 `ima` 是部署级
+**代码及当前部署默认是 `milvus`**：使用管理员发布的公共知识资料与当前用户的私有文件，详见 [公共知识库](public_knowledge.md)。`credits` 为保留的兼容模式，按用户选择路由到 ima 或本地混合检索。`milvus` 与 `ima` 是部署级
 统一开关，忽略用户选择。切换后重启后端并刷新前端。不会删除本地文件、数据库记录、Milvus Collection 或 Docker 数据卷。
 
 ## 实际能力与边界
@@ -19,6 +19,15 @@
 原文不可读取时，先用剩余本地正文或远端摘要补位；仍有空位才尝试其他原文，
 初选与补位共用原文获取次数和截止时间，不会因补位重置预算。
 只有标题、文件夹、无原文权限的条目不会冒充正文进入模型。
+
+检索结果标题展示资料名称，不展示内部名次倒数权重。点击“查看来源原文”可在站内查看
+本次命中片段及对应来源：本地资料复用带当前用户归属校验的正文预览；ima 资料通过
+`POST /api/knowledge/source` 重新搜索当前配置的共享库，确认资料仍在结果内后读取原文。
+来源只在点击时加载，不增加每次检索的原文读取次数。ima 预览展示与查询词相关的原文节选，
+不是全文或精确页码定位；当前官方搜索结果没有公开原文页链接，下载 URL 还可能附带认证头，
+因此不拼接未经验证的外链，也不向浏览器返回签名下载地址和认证信息。来源不可读时保留
+原搜索片段并提示在 ima 客户端按标题查看。旧检索结果缺少查询元信息时需重新执行检索。
+
 
 交给模型的正文另有总预算 `KNOWLEDGE_TOTAL_CONTENT_CHARS`（默认 12000 字符，上限为聊天上下文预算）：
 命中条目按剩余预算均摊，超出部分截断并在 `chunk_metadata.truncated` 标注，不再等到模型调用时
@@ -75,38 +84,9 @@ KNOWLEDGE_TOTAL_CONTENT_CHARS=12000
 - 岗位匹配、评分、报告校验、聊天与摘要仍使用百炼。现有匹配流程不会因切换知识库多调用模型。
 - Dense/BM25/Hybrid 消融评测仅能在 Milvus 模式启动，ima 模式隐藏新建评测入口；历史报告仍保留。
 
-只读检查，不上传或修改远端资料：
-
-```bash
-cd backend
-python scripts/check_ima.py --query RAG
-```
-
-空库可以正常连接，但没有正文可用于问答。部分订阅库能搜索到条目，却可能没有读取原文的权限；
-不能因搜索接口成功就认定原文读取或语义召回质量已经验证。
-
-## 批量导出与上传（scripts/ima_kb.py）
-
-跨知识库直接复制资料不被 ima 支持：`add_knowledge` 传入其他库的 `media_id` 返回
-`220030 权限不足`（OpenAPI 与个人账号 MCP 都一样），订阅库条目的 `get_media_info`
-同样 220030。因此正文只能由 ima 客户端导出后重新上传，脚本负责清单与批量写入。
-
-```bash
-cd backend
-# 1. 只读导出清单（整库递归，或 --folder-id 指定文件夹）
-python scripts/ima_kb.py export --kb ima_kb_nkxx5XK6 --folder-id folder_xxx --out /tmp/sub.csv
-
-# 2. 本地文件批量上传到目标库（默认预演，--execute 才真正写入）
-python scripts/ima_kb.py upload ~/Downloads/agent资料
-python scripts/ima_kb.py upload ~/Downloads/agent资料 --execute --limit 20
-
-# 3. 网页/公众号文章：贴链接直接让服务端抓正文（每批最多 10 个）
-python scripts/ima_kb.py urls https://mp.weixin.qq.com/s/xxxxx
-python scripts/ima_kb.py urls --file links.txt --execute
-```
-
-限制：`get_knowledge_list` 只返回标题、类型与文件夹（大小、摘要仅客户端可见）；
-上传占用目标库配额；ima 未提供删除接口，写入后只能在客户端手动删除，预演确认后再 `--execute`。
+ima 的一次性检查、导出和批量上传 CLI 已清理，当前部署以 Milvus 为主。
+如以后启用 ima，可通过客户端管理云端资料，并在知识库页面核对连接状态。
+空库可以正常连接，但没有正文可用于问答；搜索成功也不代表具备读取原文的权限。
 
 ## Docker 保留项与回退
 

@@ -11,13 +11,14 @@ from pathlib import Path
 from langchain_mcp_adapters.client import MultiServerMCPClient
 
 from app.core.config import settings
+from app.services.tool_gateway import MAP_TOOLS
 
 logger = logging.getLogger(__name__)
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 ALLOWED_TOOLS = {
     "search": frozenset({"search_web"}),
     # 远程官方服务，工具清单由服务端决定，不做强等校验
-    "baidu_map": None,
+    "baidu_map": MAP_TOOLS,
 }
 
 
@@ -69,7 +70,7 @@ class MCPService:
                 tools = await asyncio.wait_for(self.client.get_tools(server_name=mode), settings.MCP_STARTUP_TIMEOUT)
                 names = {tool.name for tool in tools}
                 allowed = ALLOWED_TOOLS.get(mode)
-                if allowed is not None and names != allowed:
+                if allowed is not None and (names != allowed if mode == 'search' else not names <= allowed):
                     raise PermissionError("MCP tool inventory differs from the capability allowlist")
                 self.tools_by_service[mode] = tools
                 self.tools.extend(tools)

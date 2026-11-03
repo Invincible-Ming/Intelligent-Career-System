@@ -8,6 +8,8 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
+import statistics
 import time
 import uuid
 from datetime import datetime
@@ -22,7 +24,7 @@ from app.evaluation.config import EvaluationConfig, ExperimentConfig
 from app.evaluation.dataset import TestCase, TestDataset
 from app.evaluation.executor import rag_executor
 from app.evaluation.llm import evaluation_llm
-from app.evaluation.metrics import RAGAS_VERSION, ragas_metrics
+from app.evaluation.metrics import OPTIONAL_METRIC_NAMES, RAGAS_METRIC_NAMES, RAGAS_VERSION, ragas_metrics
 from app.evaluation.report import ReportGenerator
 from app.evaluation.scope import EvaluationScope, normalize_owner_id, prepare_evaluation_scope
 
@@ -63,34 +65,46 @@ class ConfigResult:
 
     @property
     def avg_metrics(self) -> dict[str, float]:
-        """平均指标。"""
+        """成功样本上的各指标均值；失败样本不计入，单独由 metric_stats 说明覆盖率。"""
+        return {name: item["mean"] for name, item in self.metric_stats.items()}
+
+    @property
+    def metric_stats(self) -> dict[str, dict]:
+        """逐指标的均值、中位数、P10/P90、样本数与"失败按 0 计"的保守均值。
+
+        只统计成功样本会系统性高估（超时往往发生在难样本上），
+        因此同时给出 n、success_rate 与 conservative_mean，报告里两者并列。
+        """
         if not self.results:
             return {}
-
-        metric_names = [
-            "context_precision",
-            "context_recall",
-            "faithfulness",
-            "answer_relevancy",
-            "overall_score",
-        ]
-
-        avg = {}
-
-        for name in metric_names:
-            values = [
-                result.get("metrics", {}).get(name, 0)
+        total = len(self.results)
+        stats: dict[str, dict] = {}
+        for name in (*RAGAS_METRIC_NAMES, *OPTIONAL_METRIC_NAMES):
+            values = sorted(
+                float(result["metrics"][name])
                 for result in self.results
-                if result.get("status") == "success"
-            ]
-
-            avg[name] = (
-                sum(values) / len(values)
-                if values
-                else 0.0
+                if result.get("status") == "success" and name in (result.get("metrics") or {})
             )
+            successes = len(values)
+            stats[name] = {
+                "mean": sum(values) / successes if successes else 0.0,
+                "median": statistics.median(values) if values else 0.0,
+                "p10": _percentile(values, 10),
+                "p90": _percentile(values, 90),
+                "n": successes,
+                "total": total,
+                "success_rate": successes / total if total else 0.0,
+                "conservative_mean": sum(values) / total if total else 0.0,
+            }
+        return stats
 
-        return avg
+
+def _percentile(values: list[float], rank: int) -> float:
+    """最近秩法分位数，样本量为 0 时返回 0。"""
+    if not values:
+        return 0.0
+    index = max(0, min(len(values) - 1, math.ceil(rank / 100 * len(values)) - 1))
+    return values[index]
 
 
 class EvaluationRunner:
@@ -378,6 +392,10 @@ class EvaluationRunner:
                         "duration": round(config_result.duration, 2),
                     },
                     "metrics": config_result.avg_metrics,
+                    "metric_stats": config_result.metric_stats,
+                    "success_rate": round(
+                        config_result.success_count / config_result.total_count, 3
+                    ) if config_result.total_count else 0.0,
                     "results": config_result.results,
                 }
                 for config_result in self.config_results.values()

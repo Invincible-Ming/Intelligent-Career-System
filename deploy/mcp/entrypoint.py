@@ -7,7 +7,8 @@ import subprocess
 import sys
 
 from psycopg.conninfo import conninfo_to_dict
-from policy import DATABASE_ROLE, SEARCH_HOST, public_address
+from policy import DATABASE_ROLE, public_address
+from search_config import provider_host
 
 
 def ipv4_addresses(host):
@@ -28,7 +29,7 @@ def firewall(destinations):
 
 mode = sys.argv[1]
 if mode == "broker":
-    addresses = ipv4_addresses(SEARCH_HOST)
+    addresses = ipv4_addresses(provider_host())
     if not addresses or not all(public_address(a) for a in addresses):
         raise SystemExit("Search DNS must resolve exclusively to public IPv4 addresses")
     firewall([(address, 443) for address in addresses])

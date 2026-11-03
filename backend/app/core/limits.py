@@ -121,22 +121,32 @@ def validate_model_input(messages):
         raise BudgetExceeded("模型输入超过预算，请缩短资料")
 
 
+def document_text_write(path):
+    prefix = settings.API_PREFIX + "/documents/"
+    parts = path[len(prefix):].split("/") if path.startswith(prefix) else []
+    return path == prefix + "job-description" or (len(parts) == 2 and bool(parts[0]) and parts[1] == "content")
+
+
 def operation_timeout(path):
     prefix = settings.API_PREFIX
     if path == f"{prefix}/chat/completions":
         return settings.CHAT_TOTAL_TIMEOUT
-    if path == f"{prefix}/documents/upload" or document_retry(path):
+    if path in (f"{prefix}/documents/upload", f"{prefix}/documents/batch-upload") or document_text_write(path) or document_retry(path):
         return settings.UPLOAD_TOTAL_TIMEOUT
     if path == f"{prefix}/match" or path.startswith(f"{prefix}/match/"):
         return settings.MATCH_TOTAL_TIMEOUT
-    if path.startswith((f"{prefix}/interview", f"{prefix}/learning-plan", f"{prefix}/evaluation")):
+    if path in (f"{prefix}/interview", f"{prefix}/learning-plan"):
+        return settings.PLAN_TOTAL_TIMEOUT
+    if path.startswith(f"{prefix}/evaluation"):
         return settings.ANALYSIS_TOTAL_TIMEOUT
     return settings.API_TOTAL_TIMEOUT
 
 
 def heavy_operation(path, method):
+    if method == "PUT" and document_text_write(path):
+        return True
     return method == "POST" and (document_retry(path) or path.startswith(tuple(settings.API_PREFIX + suffix for suffix in
-                                                      ("/chat/completions", "/documents/upload", "/search", "/match",
+                                                      ("/chat/completions", "/documents/upload", "/documents/batch-upload", "/documents/job-description", "/search", "/match",
                                                        "/interview", "/learning-plan", "/evaluation/experiments",
                                                        "/knowledge/index/retry"))))
 
@@ -157,6 +167,12 @@ class SecurityLimitsMiddleware:
         path = scope.get("path", "")
         limit = (settings.max_upload_size_bytes + 65536 if path == settings.API_PREFIX + "/documents/upload"
                  else settings.JSON_BODY_MAX_BYTES)
+        if path == settings.API_PREFIX + '/documents/batch-upload':
+            limit = settings.DOCUMENT_BATCH_TOTAL_MAX_MB * 1024**2 + 1024**2
+        if document_text_write(path):
+            # JSON can escape a non-BMP character as two six-byte surrogate escapes.
+            limit = min(settings.max_upload_size_bytes,
+                        max(limit, (settings.MAX_DOCUMENT_TEXT_CHARS + 200) * 12 + 4096))
         started = ended = disconnected = False
         headers = dict(scope.get("headers", []))
         try:
@@ -192,9 +208,10 @@ class SecurityLimitsMiddleware:
 
         timeout = operation_timeout(path)
         is_match = path == settings.API_PREFIX + "/match" or path.startswith(settings.API_PREFIX + "/match/")
+        is_plan = path in (settings.API_PREFIX + "/interview", settings.API_PREFIX + "/learning-plan")
         token = invocation_budget.set(InvocationBudget(
             time.monotonic() + timeout, settings.MAX_MODEL_CALLS_PER_OPERATION,
-            model_timeout=settings.MATCH_MODEL_TIMEOUT if is_match else None,
+            model_timeout=settings.MATCH_MODEL_TIMEOUT if is_match else settings.PLAN_MODEL_TIMEOUT if is_plan else None,
         ))
         try:
             try:
@@ -223,8 +240,8 @@ class SecurityLimitsMiddleware:
                         scope, receive, send)
                 else:
                     if path == settings.API_PREFIX + "/chat/completions":
-                        error_type = "insufficient_credits" if isinstance(exc,
-                                                                          InsufficientCredits) else "operation_limit"
+                        error_type = ("insufficient_credits" if isinstance(exc, InsufficientCredits) else
+                                      "operation_timeout" if isinstance(exc, TimeoutError) else "operation_limit")
                         body = "data: " + json.dumps({"error": {"message": message, "type": error_type}},
                                                      ensure_ascii=False) + "\n\ndata: [DONE]\n\n"
                     else:

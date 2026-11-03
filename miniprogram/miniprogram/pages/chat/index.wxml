@@ -1,6 +1,43 @@
-<view class="chat-page"><view class="chat-toolbar row between"><view class="chat-heading">对话</view><view class="row"><button class="quiet small" bindtap="toggleHistory" disabled="{{sending}}">历史</button><button class="quiet small" bindtap="newChat" disabled="{{sending}}">新对话</button></view></view><view wx:if="{{historyOpen}}" class="history-panel"><view class="muted small">最近对话</view><view wx:for="{{conversations}}" wx:key="id" class="list-row history-row"><button class="history-title" data-id="{{item.id}}" bindtap="openConversation" hover-class="tap">{{item.pinned?'置顶 · ':''}}{{item.title}}</button><button class="quiet history-manage" data-id="{{item.id}}" bindtap="manageConversation">管理</button></view><view wx:if="{{!conversations.length}}" class="empty">还没有历史对话</view></view><scroll-view scroll-y class="messages" scroll-into-view="{{scrollTo}}" scroll-with-animation="{{false}}"><view wx:if="{{!messages.length&&!conversationId}}" class="welcome"><view class="eyebrow">简面职说 · 你的求职搭子</view><view class="title">你好，{{username}}</view><view class="subtitle">简历怎么写，面试怎么说。</view></view><button wx:if="{{canLoadMore}}" class="quiet small" bindtap="loadMore" loading="{{loadingHistory}}">加载更多历史</button><view wx:for="{{messages}}" wx:key="index" class="message {{item.role==='user'?'user':'assistant'}}"><view wx:if="{{item.role==='assistant'}}" class="message-name">简面职说 {{item.incomplete?'· 回复已中断':''}}</view><rich-text wx:if="{{item.role==='assistant'&&item.content}}" nodes="{{item.html}}" user-select/><text wx:elif="{{item.content}}" class="text-content" selectable>{{item.content}}</text><view wx:elif="{{sending}}" class="muted small"><view class="loading-dot"/>正在组织回复</view></view><view wx:if="{{error}}" class="error">{{error}}<view class="small">历史记录会保存已接收的内容，请先核对再发起下一次提问。</view></view><view id="chat-bottom" class="bottom-space"/></scroll-view><view class="composer-wrap">
+<view class="chat-page"><view class="chat-toolbar row between"><view class="chat-heading">对话</view><view class="row"><button class="quiet small" bindtap="toggleHistory" disabled="{{sending}}">历史</button><button class="quiet small" bindtap="newChat" disabled="{{sending}}">新对话</button></view></view><view wx:if="{{historyOpen}}" class="history-panel"><view class="muted small">最近对话</view><view wx:for="{{conversations}}" wx:key="id" class="list-row history-row"><button class="history-title" data-id="{{item.id}}" bindtap="openConversation" hover-class="tap">{{item.pinned?'置顶 · ':''}}{{item.title}}</button><button class="quiet history-manage" data-id="{{item.id}}" bindtap="manageConversation">管理</button></view><view wx:if="{{!conversations.length}}" class="empty">还没有历史对话</view></view><scroll-view scroll-y class="messages" scroll-into-view="{{scrollTo}}" scroll-with-animation="{{false}}"><view wx:if="{{!messages.length&&!conversationId}}" class="welcome"><view class="eyebrow">简面职说 · 你的求职搭子</view><view class="title">你好，{{username}}</view><view class="subtitle">简历怎么写，面试怎么说。</view></view><button wx:if="{{canLoadMore}}" class="quiet small" bindtap="loadMore" loading="{{loadingHistory}}">加载更多历史</button><view wx:for="{{messages}}" wx:key="index" class="message {{item.role==='user'?'user':'assistant'}}"><view wx:if="{{item.role==='assistant'}}" class="message-name">简面职说 {{item.incomplete?'· 回复已中断':''}}</view><view wx:if="{{item.tool_calls.length||item.research_plan||item.tool_execution.length}}" class="chat-detail-panel">
+  <button class="chat-detail-toggle" data-index="{{index}}" bindtap="toggleTools">{{item.research_plan?'调研计划与工具':'检索与工具'}}<text>{{item.toolsOpen?'收起':'展开'}}</text></button>
+  <view wx:if="{{item.toolsOpen}}" class="chat-detail-content">
+    <view wx:if="{{item.research_plan}}">
+      <view class="muted small">{{item.research_plan.statusText}} · 计划版本 {{item.research_plan.version}}</view>
+      <view wx:for="{{item.research_plan.steps}}" wx:for-item="step" wx:key="id" class="tool-receipt"><text>{{step.label}} · {{step.statusText}}</text></view>
+      <view wx:for="{{item.research_plan.gaps}}" wx:for-item="gap" wx:key="*this" class="muted small">{{gap}}</view>
+      <view wx:for="{{item.research_plan.sources}}" wx:for-item="source" wx:key="url" class="web-receipt"><text>{{source.title}}</text><button class="quiet small source-open" data-url="{{source.url}}" bindtap="copyWebLink">复制来源链接</button></view>
+    </view>
+    <view wx:for="{{item.tool_execution}}" wx:for-item="receipt" wx:key="id" class="tool-receipt"><text>{{receipt.tool}} · {{receipt.provider}} · {{receipt.statusText}}</text></view>
+    <view wx:for="{{item.tool_calls}}" wx:for-item="call" wx:for-index="callIndex" wx:key="id" class="tool-receipt">
+      <view class="tool-receipt-heading"><text>{{call.label}}</text><text class="muted">{{call.statusText}}</text></view>
+      <text wx:if="{{call.query}}" class="source-excerpt muted" selectable>{{call.query}}</text>
+      <view wx:if="{{call.error_label}}" class="muted small">{{call.error_label}}</view>
+      <view wx:if="{{call.filtered_count}}" class="muted small">已过滤 {{call.filtered_count}} 条低相关候选</view>
+      <view wx:for="{{call.web_results}}" wx:for-item="web" wx:for-index="webIndex" wx:key="url" class="web-receipt">
+        <text selectable>{{web.title}}</text><button class="quiet small source-open" data-url="{{web.url}}" bindtap="copyWebLink">复制来源链接</button>
+      </view>
+    </view>
+  </view>
+</view><view wx:if="{{item.role==='assistant'&&sending&&index===messages.length-1}}" class="chat-progress-line"><view class="loading-dot"/><text>{{item.progress.label||'我在准备回复…'}}</text></view><view wx:if="{{item.role==='assistant'&&item.knowledgeNotice}}" class="muted small">{{item.knowledgeNotice}}</view><rich-text wx:if="{{item.role==='assistant'&&item.content}}" nodes="{{item.html}}" user-select/><text wx:elif="{{item.content}}" class="text-content" selectable>{{item.content}}</text>
+<view wx:if="{{item.finish_reason==='length'}}" class="muted small">回复达到单次输出上限，可以发送“继续”接着回答。</view>
+<view wx:if="{{item.sources.length}}" class="chat-detail-panel">
+  <button class="chat-detail-toggle" data-index="{{index}}" bindtap="toggleSources">参考资料 · {{item.sources.length}}<text>{{item.sourcesOpen?'收起':'展开'}}</text></button>
+  <view wx:if="{{item.sourcesOpen}}" class="chat-detail-content">
+    <view wx:for="{{item.sources}}" wx:for-item="source" wx:for-index="sourceIndex" wx:key="citation_id" class="source-receipt">
+      <view class="source-title">[{{source.display_id}}] {{source.title}}</view>
+      <view class="muted small">{{source.location}}</view>
+      <view class="muted small">{{source.cited?'回答已标注引用':'检索命中，回答未标注引用'}}</view>
+      <text class="source-excerpt" selectable>{{source.excerpt}}</text>
+      <view wx:if="{{source.excerpt_truncated}}" class="muted small">仅展示命中片段的前部分内容</view>
+      <button wx:if="{{source.source==='local'}}" class="quiet small source-open" data-id="{{source.document_id}}" bindtap="openSource">查看文件原文</button>
+      <button wx:if="{{source.source==='web'&&source.url}}" class="quiet small source-open" data-url="{{source.url}}" bindtap="copyWebLink">复制来源链接</button>
+    </view>
+  </view>
+</view><view wx:if="{{item.role==='assistant'&&item.statsText}}" class="reply-summary">{{item.statsText}}</view></view><view wx:if="{{error}}" class="error">{{error}}<view class="small">历史记录会保存已接收的内容，请先核对再发起下一次提问。</view></view><view id="chat-bottom" class="bottom-space"/></scroll-view><view class="composer-wrap">
   <view class="composer">
     <textarea class="composer-input" value="{{draft}}" bindinput="input" maxlength="{{maxChars}}" auto-height fixed cursor-spacing="16" placeholder="聊聊你的求职想法…" placeholder-class="composer-placeholder" disabled="{{sending}}"/>
+    <view class="composer-footer">
+      <button class="search-mode {{webSearch?'is-selected':''}}" bindtap="toggleWebSearch" disabled="{{sending}}" aria-role="switch" aria-checked="{{webSearch}}" aria-label="联网搜索，{{webSearch?'已开启':'已关闭'}}"><text>联网搜索</text><view class="search-switch"><view class="search-thumb"/></view></button>
     <view class="composer-action-slot">
       <button wx:if="{{sending}}" size="mini" class="composer-action" style="width:44px;height:44px;min-width:44px;min-height:44px;max-width:44px;padding:0;margin:0;background:transparent;" bindtap="stop" aria-label="停止生成" hover-class="composer-pressed">
         <view class="send-face is-stopping"><view class="stop-icon"/></view>
@@ -8,6 +45,7 @@
       <button wx:else size="mini" class="composer-action" style="width:44px;height:44px;min-width:44px;min-height:44px;max-width:44px;padding:0;margin:0;background:transparent;" bindtap="send" disabled="{{!draft||loadingHistory}}" aria-label="发送消息" hover-class="composer-pressed">
         <view class="send-face"><view class="send-arrow"><view class="arrow-stem"/><view class="arrow-head"/></view></view>
       </button>
+    </view>
     </view>
   </view>
 </view></view>

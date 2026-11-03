@@ -15,7 +15,8 @@ sys.path.insert(0, str(ROOT / "backend"))
 # has no use for them. Its Docker subprocesses get a separate allowlisted env.
 for secret_name in ("DASHSCOPE_API_KEY", "MIMO_API_KEY", "OPENAI_API_KEY", "DATABASE_URL",
                     "MCP_ADMIN_DATABASE_URL", "REDIS_URL", "MINIO_ACCESS_KEY",
-                    "MINIO_SECRET_KEY", "MILVUS_TOKEN"):
+                    "MINIO_SECRET_KEY", "MILVUS_TOKEN", "RABBITMQ_URL",
+                    "RABBITMQ_DEFAULT_PASS", "CAREER_RABBITMQ_PASSWORD"):
     os.environ.pop(secret_name, None)
 path = Path(os.environ.get("SANDBOX_RUNNER_SOCKET", str(ROOT / "deploy" / ".local" / "sandbox.sock")))
 if not path.is_absolute():

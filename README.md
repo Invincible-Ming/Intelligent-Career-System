@@ -6,7 +6,9 @@
 按 0.001 分累计。调用前预留，结束后按用量结算；缓存命中的步骤不重复扣分。
 积分余额、签到和流水由后端 PostgreSQL 校验，管理员同样扣分。
 
-`KNOWLEDGE_PROVIDER=credits` 时，用户可自行选择 ima 与本地关键词检索，或
+默认 `KNOWLEDGE_PROVIDER=milvus`，检索管理员发布的公共知识资料与当前用户的私有文件，详见 [公共知识库说明](docs/public_knowledge.md)。
+
+兼容模式 `KNOWLEDGE_PROVIDER=credits` 时，用户可自行选择 ima 与本地关键词检索，或
 Milvus + BM25 + RRF + BGE 重排，不再依赖订阅等级。默认使用 ima；切换混合检索后
 旧文件会后台建立索引，Embedding 用量计入文件所有者积分。
 规则与部署见 [积分和检索配置](docs/subscriptions.md)，ima 配置见 [ima 接入说明](docs/ima.md)。
@@ -25,6 +27,10 @@ cpolar 内网穿透与公网登录见 [同域网关启动说明](deploy/gateway/
 自动复用或取得 cpolar 公网地址，更新登录允许列表和小程序开发地址，再启动后端，完成后输出访问地址。
 查看状态用 `./start.sh status`，停止脚本管理的服务用 `./start.sh stop`。
 完整选项、日志和首次准备要求见 [一键启动说明](deploy/LOCAL_START.md)。
+
+文档上传通过 RabbitMQ 独立 Worker 异步解析和索引，上传后可关闭页面；任务状态持久化，异常自动重试。部署、配置和验证见 [文档后台队列](docs/document_queue.md)。
+
+聊天与岗位调研支持有界计划、失败重试与替代来源，并通过统一工具执行层进行权限、持久化预算和审计检查，见 [调研与工具执行说明](docs/tool_research.md)。
 
 | 页面 | 说明 |
 |------|------|
@@ -69,9 +75,13 @@ MCP 工具按信任等级分两条接入路径：
   匹配评分、事实校验、面试、学习计划、聊天、摘要、OCR、RAG 问答/反思和 JSON 修复。
   统一原文证据、能力程度、条件逻辑及简短输出要求，业务材料按 JSON 字段传入。
   版本及维护边界见 [提示词说明](backend/PROMPTS.md)；提示词不替代程序鉴权、工具限制和预算控制。
-- **文档复用**：同一用户、格式、类型、解析版本下按整文件 SHA-256 去重；变更文件仍完整
+- **文档复用**：同一用户、格式、类型、解析版本和分块配置指纹下按整文件 SHA-256 去重；变更文件仍完整
   解析和分块，Embedding 按模型、维度和分块文本复用缓存，仅未命中的分块调用向量模型。
   这属于向量计算复用，不是 PDF/DOCX 的二进制增量解析。
+- **按类型分块**：简历按经历/项目、JD 按职责/必备项/优先项，技术资料按章节；无明显结构时递归切分。
+  Markdown 表格和代码、Excel/Word 记录独立处理，长段落再切为有界子块。父正文保存于
+  `document_parses.parents` 一次，子块只保留引用与位置；`chunking_config` 记录策略、预算和独立版本。
+  旧块与旧向量继续可用，不自动调用模型重建。存储去重与升级说明见 [文档处理说明](backend/DOCUMENT_PIPELINE.md)。
 - **PDF 阅读顺序**：根据文本块坐标做递归空白分割，优先按栏阅读，并分隔跨栏标题；
   模糊或重叠版面回退到几何顺序，低质量文本继续走 OCR。复杂表格、无明显栏间空白等版面
   不保证正确恢复；当前解析版本为 `structure-v5-pdf-headings`。
@@ -134,8 +144,7 @@ backend/
 │   │                        # 混合检索、百炼、缓存、MCP、沙箱客户端等服务
 │   ├── agents/              # LangGraph Multi-Agent 工作流与对话 Agent
 │   └── evaluation/          # 评测模块（数据集 / 运行器 / 报告）
-├── scripts/                 # 管理与运维脚本（含Milvus owner_id 迁移）
-└── tests/                   # 测试
+└── scripts/                 # 启动依赖、管理员维护和 RAGAS 评测脚本
 frontend/
 ├── app.py                   # 页面编排（只做布局与状态协调）
 ├── career_ui/               # 前端可复用模块
@@ -237,6 +246,8 @@ streamlit run app.py
 | `BAILIAN_OCR_MODEL` | OCR_PROVIDER=bailian 时使用 | qwen-vl-ocr-2025-11-20 |
 | `BAIDU_MAP_MCP_URL` | 百度地图 MCP 接入地址（含 AK），留空则不加载 | 见 .env |
 | `CHUNK_SIZE` / `CHUNK_OVERLAP` | 切块长度与重叠 | 800 / 100 |
+| `RESUME_CHUNK_SIZE` / `RESUME_CHUNK_OVERLAP` | 简历子块长度与重叠（字符） | 600 / 60 |
+| `JD_CHUNK_SIZE` / `JD_CHUNK_OVERLAP` | JD 子块长度与重叠（字符） | 600 / 60 |
 | `EMBED_CACHE_TTL` | Embedding 向量缓存时长（秒） | 604800（7 天） |
 | `EVALUATION_STORE_REDIS_ENABLED` | 评测实验状态落 Redis | true |
 | `LOG_LEVEL` | 日志级别 | INFO |
@@ -252,6 +263,12 @@ MiMo OCR 关闭深度思考，并继续受全局模型输出、调用次数及�
 接口说明见[小米图片理解文档](https://mimo.mi.com/docs/en-US/quick-start/usage-guide/multimodal-understanding/image-understanding)。
 
 ## 缓存与状态存储
+
+BGE 重排默认按需加载，避免在 8GB Mac 等资源紧张环境中提前占用统一内存。内存充足时可设置 `RERANKER_PRELOAD_ON_STARTUP=true`，在后端启动时加载并执行一次本地推理，完成后才开放 API；启动预热上限由 `RERANKER_STARTUP_TIMEOUT` 控制，默认 120 秒。开启后预热失败会停止启动；仅 ima 模式或关闭重排时跳过。模型按后端进程各持有一份，现有单进程启动方式会在请求间复用。
+
+本地重排同一时刻只允许一次推理，其余请求按先到先服务排队。每个后端进程默认最多等待 8 个请求（`RERANKER_MAX_WAITERS`，范围 0～64，0 表示不排队），排队上限 10 秒（`RERANKER_QUEUE_TIMEOUT`，范围大于 0 且不超过 60 秒）；队列满或等待超时明确报错，不伪装成零命中。入队发生在懒加载前，冷启动同样受限。排队时取消会移除请求；正在计算时取消不会中断 PyTorch 原生计算，执行位置保留到计算结束，防止推理叠加。关闭服务时拒绝新请求并清退等待者，等正在加载或计算的任务结束后释放模型。每次计算结束释放空闲 MPS 缓冲区，工具层不立即重试本地检索超时。排队耗时仍计入工具和请求总耗时预算，没有额外延长外层超时。
+
+一键启动脚本在原有后端就绪等待时间上，额外预留该模型预热上限；不改变单次检索超时或其他服务的等待时间。
 
 | 数据 | 存储位置 | 失效策略 |
 |------|---------|---------|
@@ -335,45 +352,21 @@ AIRBench-zh 略优约 3%。**代码检索能力两者都支持**，换 flash 不
 - 评测实验列表保存在 Redis，重启后仍可查询；已生成的 HTML 报告保留在 `backend/evaluation_reports/`
 - 免费模型额度按系列各 100 万 Token、90 天有效，批量上传扫描版大文件前请留意控制台余量
 
-## 升级到含owner_id 的 Milvus Schema
+## 索引重建与项目检查
 
-若 Milvus 中的 Collection 是旧版本（无 `owner_id` 字段），后端会拒绝启动以避免在无隔离的索引上提供检索。迁移步骤：
-
-```bash
-cd backend
-python scripts/migrate_milvus_owner.py --dry-run   # 预检，不写入
-python scripts/migrate_milvus_owner.py             # 正式执行
-```
-
-脚本会将旧 Collection **重命名**为 `_backup_<时间戳>`（保留而非删除），新建带 `owner_id` 标量索引的
-Collection，并按 PostgreSQL 的解析文本重新向量化回填。回填失败时把 `MILVUS_COLLECTION` 改回备份名即可回滚。
-
-
-## 自动化测试
-
-GitHub Actions 会为测试创建独立的 PostgreSQL 和 Redis 服务，无需配置模型密钥。
-测试配置不读取开发环境 `.env` 的连接地址与凭据，模型、MinIO、Milvus、MCP 调用由测试模拟。
-本地运行完整测试前，可创建同样的临时服务（需要 Docker）：
-
-```bash
-docker run -d --rm --name career-ci-postgres -p 127.0.0.1:15432:5432 -e POSTGRES_USER=career_ci -e POSTGRES_PASSWORD=career_ci_test -e POSTGRES_DB=career_ci_test postgres:17
-docker run -d --rm --name career-ci-redis -p 127.0.0.1:16379:6379 redis:7.4-alpine
-```
-
-待 `docker exec career-ci-postgres pg_isready -U career_ci -d career_ci_test` 和
-`docker exec career-ci-redis redis-cli ping` 确认服务就绪后，在项目虚拟环境中执行：
+日常上传、解析与检索不依赖本地知识资料目录；原文件存于 MinIO，正文和分块存于
+PostgreSQL，向量存于 Milvus。重新建立索引时使用已有分块，不必重新上传：
 
 ```bash
 cd backend
-python -m pip install -r requirements-test.txt
-python -m pytest -q --tb=short
+python scripts/reindex_local_documents.py
+# 确认预检结果后才执行，真实调用 Embedding，创建新 Collection 并保留旧集合。
+python scripts/reindex_local_documents.py --execute
 ```
 
-默认连接 PostgreSQL `127.0.0.1:15432/career_ci_test` 和 Redis `127.0.0.1:16379/15`。
-需要调整测试连接时使用 `CAREER_TEST_DATABASE_URL` 和 `CAREER_TEST_REDIS_URL`；
-仅允许本机地址，数据库名称须包含 `test`。鉴权集成测试会创建并删除随机命名的临时数据库，
-因此 PostgreSQL 测试账号需要 `CREATEDB` 权限。测试完成后清理临时服务：
+按脚本输出配置目标 Collection 后再启动后端，不要直接清空线上集合。
+旧集合若缺少 owner_id，不能继续用它提供多用户检索。
 
-```bash
-docker stop career-ci-postgres career-ci-redis
-```
+2026-11-03 按当前使用需求移除了代码测试与一次性实验脚本。CI 保留语法和静态检查，
+小程序可以运行 `npm run check` 检查类型；RAGAS 业务评测、数据集与文档重建功能保留。
+保留脚本的用途见 [脚本说明](backend/scripts/README.md)。

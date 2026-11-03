@@ -18,6 +18,8 @@ def public_address(value):
 
 
 def validate_query(query, count):
+    if not isinstance(query, str):
+        raise ValueError("搜索词必须是文本")
     if any(ord(c) < 32 for c in query):
         raise ValueError("搜索词不能含控制字符")
     query = query.strip()

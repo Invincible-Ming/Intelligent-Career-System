@@ -7,17 +7,19 @@ import logging
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, timezone
 
 import anyio
+from fastapi import HTTPException
 from langchain_core.callbacks import AsyncCallbackHandler
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert
 
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
-from app.core.models import CreditEntry, CreditWallet
+from app.core.models import CreditEntry, CreditWallet, User
+from app.services.model_metrics import ModelObservation, usage_metrics
 
 logger = logging.getLogger(__name__)
 UNITS = 1000
@@ -35,6 +37,24 @@ class InsufficientCredits(BaseException):
 class CreditActor:
     owner_id: uuid.UUID
     operation: str
+    summary: BillingSummary = field(default_factory=lambda: BillingSummary())
+
+
+@dataclass
+class BillingSummary:
+    """Request-local receipts; children share this object, never another request's wallet delta."""
+
+    receipts: dict[uuid.UUID, tuple[str, int]] = field(default_factory=dict)
+
+    def pending(self, identifier):
+        self.receipts.setdefault(identifier, ('pending', 0))
+
+    def settled(self, identifier, status, units):
+        self.receipts[identifier] = (status, max(0, units))
+
+    def snapshot(self):
+        return {'credits_used': sum(units for _, units in self.receipts.values()) / UNITS,
+                'billing_status': 'pending' if any(status == 'pending' for status, _ in self.receipts.values()) else 'settled'}
 
 
 credit_actor: ContextVar[CreditActor | None] = ContextVar("credit_actor", default=None)
@@ -120,6 +140,49 @@ async def check_in(session, owner_id, *, now=None):
     return result
 
 
+def entry_response(row, *, actor_username=None):
+    return {
+        "id": str(row.id), "kind": row.kind, "status": row.status, "points": row.delta_units / UNITS,
+        "reserved": row.reserved_units / UNITS, "model": row.model, "operation": row.operation,
+        "input_tokens": row.input_tokens, "output_tokens": row.output_tokens, "usage_source": row.usage_source,
+        "balance_after": row.balance_after_units / UNITS if row.balance_after_units is not None else None,
+        "created_at": row.created_at.isoformat(), "note": row.note,
+        "actor_id": str(row.actor_id) if row.actor_id else None, "actor_username": actor_username,
+    }
+
+
+async def grant_credits(session, *, actor_id, user_id, points, reason, request_id):
+    """Add points and a durable receipt atomically; retries cannot add them twice."""
+    key = f"admin-grant:{actor_id}:{request_id}"
+    units = int(points * UNITS)
+    # Serializes the request identity even if a retry changes its target account.
+    await session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": key})
+    previous = (await session.execute(select(CreditEntry).where(CreditEntry.idempotency_key == key))).scalar_one_or_none()
+    if previous and (previous.user_id != user_id or previous.delta_units != units or previous.note != reason):
+        raise HTTPException(409, "同一发放编号不能用于不同账号、积分或原因")
+    target = await session.get(User, user_id)
+    if target is None:
+        raise HTTPException(404, "账号不存在")
+    if not target.is_active and previous is None:
+        raise HTTPException(409, "该账号已停用，不能发放积分")
+    wallet = await ensure_wallet(session, user_id)
+    await release_expired(session, wallet, datetime.now(UTC))
+    entry = previous
+    if entry is None:
+        wallet.balance_units += units
+        entry = CreditEntry(
+            user_id=user_id, actor_id=actor_id, idempotency_key=key, kind="admin_grant", status="settled",
+            delta_units=units, balance_after_units=wallet.balance_units, operation="admin_grant", note=reason,
+            settled_at=datetime.now(UTC),
+        )
+        session.add(entry)
+        await session.flush()
+    result = {"user_id": str(user_id), "username": target.username, "replayed": previous is not None,
+              "entry": entry_response(entry), "wallet": wallet_response(wallet)}
+    await session.commit()
+    return result
+
+
 def estimate_tokens(messages):
     """Conservative text preflight only; provider usage replaces this at settlement."""
     total = 0
@@ -168,6 +231,8 @@ class ModelCharge:
     output_text: str = ""
     usage: tuple[int, int] | None = None
     completed: bool = False
+    note: str = ''
+    summary: BillingSummary | None = field(default=None, repr=False)
 
     @classmethod
     async def begin(cls, model, messages, output_cap, *, extra_input=0):
@@ -175,6 +240,7 @@ class ModelCharge:
         actor = credit_actor.get()
         if actor is None:
             return charge  # Health probes/maintenance are not silently assigned to a random user.
+        charge.summary = actor.summary
         charge.entry_id, charge.owner_id = uuid.uuid4(), actor.owner_id
         rate = settings.CREDITS_UNITS_PER_TOKEN
         held = (charge.input_estimate + output_cap) * rate
@@ -190,8 +256,11 @@ class ModelCharge:
                 kind="usage", status="pending", reserved_units=held, units_per_token=rate,
                 model=str(model)[:160], operation=actor.operation,
                 expires_at=datetime.now(UTC) + timedelta(seconds=max(settings.MODEL_TIMEOUT,
-                    settings.MATCH_MODEL_TIMEOUT, settings.KNOWLEDGE_INDEX_TIMEOUT) + 120),
+                    settings.MATCH_MODEL_TIMEOUT, settings.PLAN_MODEL_TIMEOUT, settings.KNOWLEDGE_INDEX_TIMEOUT) + 120),
             ))
+            # Register before COMMIT: if its acknowledgement is interrupted,
+            # report pending rather than claiming the attempt cost nothing.
+            charge.summary.pending(charge.entry_id)
             await session.commit()
         return charge
 
@@ -211,6 +280,8 @@ class ModelCharge:
                 CreditWallet.user_id == self.owner_id).with_for_update())).scalar_one()
             entry = await session.get(CreditEntry, self.entry_id)
             if entry.status != "pending":
+                if self.summary is not None:
+                    self.summary.settled(entry.id, entry.status, -entry.delta_units)
                 return  # Retry/disconnect cleanup cannot debit the same receipt twice.
             if self.usage is not None:
                 inputs, outputs = self.usage
@@ -231,10 +302,14 @@ class ModelCharge:
             wallet.balance_units -= actual
             entry.delta_units = -actual
             entry.input_tokens, entry.output_tokens, entry.usage_source = inputs, outputs, source
+            if self.note:
+                entry.note = self.note[:200]
             entry.status = "settled" if (actual or self.completed) else "released"
             entry.settled_at = datetime.now(UTC)
             entry.balance_after_units = wallet.balance_units
             await session.commit()
+            if self.summary is not None:
+                self.summary.settled(entry.id, entry.status, actual)
 
     async def _settle_with_budget(self) -> None:
         """结算带独立预算：超时只留下 pending 记录，不把失败当成功扣费。"""
@@ -272,6 +347,7 @@ class CreditModelCallback(AsyncCallbackHandler):
 
     def __init__(self):
         self.charges = {}
+        self.observations = {}
 
     async def on_chat_model_start(self, serialized, messages, *, run_id, **kwargs):
         params = kwargs.get("invocation_params") or {}
@@ -285,22 +361,47 @@ class CreditModelCallback(AsyncCallbackHandler):
             params.get("max_tokens") or settings.CHAT_MAX_OUTPUT_TOKENS, extra_input=extra,
         )
 
+        self.observations[run_id] = ModelObservation(
+            params.get("model_name", params.get("model", settings.BAILIAN_CHAT_MODEL)),
+            transport='langchain', cache_mode='auto')
+
+    async def on_llm_new_token(self, token, *, run_id, **kwargs):
+        observation = self.observations.get(run_id)
+        if observation is not None:
+            observation.token(token)
+
     async def on_llm_end(self, response, *, run_id, **kwargs):
         charge = self.charges.pop(run_id, None)
         if charge is None:
             return
         usage = (response.llm_output or {}).get("token_usage")
+        metric_usage = usage
+        finish_reason = None
         texts = []
         for batch in response.generations:
             for generation in batch:
                 message = getattr(generation, "message", None)
+                finish_reason = ((getattr(message, 'response_metadata', None) or {}).get('finish_reason')
+                                 or (getattr(generation, 'generation_info', None) or {}).get('finish_reason')
+                                 or finish_reason)
                 usage = usage or getattr(message, "usage_metadata", None)
+                candidates = [(getattr(message, 'response_metadata', None) or {}).get('token_usage'),
+                              getattr(message, 'usage_metadata', None), usage]
+                for candidate in candidates:
+                    if candidate and (metric_usage is None or usage_metrics(candidate)['cached_input_tokens'] is not None):
+                        metric_usage = candidate
                 texts.append(str(getattr(generation, "text", "")))
                 texts.append(json.dumps(getattr(message, "tool_calls", []), ensure_ascii=False))
+        observation = self.observations.pop(run_id, None)
+        if observation is not None:
+            observation.finish(usage=metric_usage, finish_reason=finish_reason)
         charge.record(usage=usage, output="".join(texts))
         await charge.finish()
 
     async def on_llm_error(self, error, *, run_id, **kwargs):
+        observation = self.observations.pop(run_id, None)
+        if observation is not None:
+            observation.finish(status='interrupted')
         charge = self.charges.pop(run_id, None)
         if charge is not None:
             await charge.finish()

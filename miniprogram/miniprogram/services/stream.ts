@@ -1,6 +1,7 @@
 import { apiBase } from '../config'
 import { session } from './session'
 import { ApiError, checkResponse } from './api'
+import { ChatSource, ChatToolCall, ResearchPlan, ToolExecution, ChatProgress, ReplyStats, KnowledgeSearchState } from './types'
 
 // WeChat's JS runtime does not consistently expose TextDecoder. Carry incomplete
 // UTF-8 sequences across chunks, including four-byte emoji characters.
@@ -40,8 +41,8 @@ export class SseDecoder {
     return frames
   }
 }
-export interface StreamEvent { conversation_id?: string; user_message_id?: string; message_id?: string; choices?: { delta?: { content?: string } }[]; content?: string; error?: { message?: string } }
-export function streamChat(payload: object, onEvent: (event: StreamEvent) => void): { done: Promise<void>; stop: () => void } {
+export interface StreamEvent { event?:string; progress?:ChatProgress; processing_steps?:ChatProgress[]; reply_stats?:ReplyStats; knowledge_search?:KnowledgeSearchState; conversation_id?: string; user_message_id?: string; message_id?: string; sources?:ChatSource[]; tool_calls?:ChatToolCall[]; research_plan?:ResearchPlan; tool_execution?:ToolExecution[]; choices?: { delta?: { content?: string }; finish_reason?:string }[]; content?: string; error?: { message?: string } }
+export function streamChat(payload: object, onEvent: (event: StreamEvent) => void, timeoutSeconds = 90): { done: Promise<void>; stop: () => void } {
   let task: WechatMiniprogram.RequestTask | undefined
   let stopped = false, ended = false, received = false
   const decoder = new SseDecoder()
@@ -53,11 +54,12 @@ export function streamChat(payload: object, onEvent: (event: StreamEvent) => voi
         if (frame === '[DONE]') { ended = true; return }
         let value: StreamEvent
         try { value = JSON.parse(frame) as StreamEvent } catch (_) { return }
-        if (value.error) { reject(new ApiError(value.error.message || '回复中断')); task?.abort(); return }
+        if (value.error) { if(value.reply_stats)onEvent({reply_stats:value.reply_stats});reject(new ApiError(value.error.message || '回复中断')); task?.abort(); return }
         onEvent(value)
       }
       task = wx.request({ url: apiBase() + '/chat/completions', method: 'POST', data: payload,
-        enableChunked: true, responseType: 'arraybuffer', timeout: 120000,
+        enableChunked: true, responseType: 'arraybuffer',
+        timeout: Math.min(600000, Math.max(120000, ((Number.isFinite(timeoutSeconds) ? timeoutSeconds : 90) + 10) * 1000)),
         header: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'text/event-stream' },
         success: response => {
           try {
@@ -71,7 +73,8 @@ export function streamChat(payload: object, onEvent: (event: StreamEvent) => voi
             if (ended || stopped) resolve(); else reject(new ApiError('连接在回复完成前中断，请查看历史后重试'))
           } catch (error) { reject(error) }
         },
-        fail: () => stopped ? resolve() : reject(new ApiError('连接已中断，请查看历史后重试')),
+        fail: error => stopped ? resolve() : reject(new ApiError(
+          /timeout/i.test(error.errMsg||'')?'等待回复超时，请查看历史后重试':'网络连接已中断，请查看历史后重试')),
       })
       task.onChunkReceived(response => {
         received = true

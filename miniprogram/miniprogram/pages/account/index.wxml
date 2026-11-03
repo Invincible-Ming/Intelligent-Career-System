@@ -13,10 +13,11 @@
     <view class="muted small quota-note">每日额度于北京时间 08:00 更新</view>
   </view>
   <view class="card account-menu">
+    <button wx:if="{{isAdmin}}" class="menu-row" bindtap="manageCredits" hover-class="tap"><view>积分管理</view><view class="chevron"/></button>
     <button class="menu-row" bindtap="toggleLedger" hover-class="tap"><view>积分明细</view><view class="chevron {{ledgerOpen?'down':''}}"/></button>
     <view wx:if="{{ledgerOpen}}" class="menu-content ledger">
       <view class="row between ledger-heading"><text class="muted small">最近的积分变动</text><button class="quiet small" bindtap="refresh" loading="{{loading}}">刷新</button></view>
-      <view wx:for="{{entries}}" wx:key="id" class="list-row"><view class="row between"><text>{{item.label}}</text><text class="points {{item.points>0?'positive':''}}">{{item.pointsText}}</text></view><view class="muted entry-time">{{item.timeText}}</view><view wx:if="{{item.kind==='usage'}}" class="muted entry-time">输入 {{item.input_tokens}} · 输出 {{item.output_tokens}} Token {{item.status==='pending'?'· 预留中':item.status==='released'?'· 已释放':''}}</view></view>
+      <view wx:for="{{entries}}" wx:key="id" class="list-row"><view class="row between"><text>{{item.label}}</text><text class="points {{item.points>0?'positive':''}}">{{item.pointsText}}</text></view><view class="muted entry-time">{{item.timeText}}</view><view wx:if="{{item.note}}" class="muted entry-time">{{item.note}}</view><view wx:if="{{item.actor_username}}" class="muted entry-time">操作人 · {{item.actor_username}}</view><view wx:if="{{item.kind==='usage'}}" class="muted entry-time">输入 {{item.input_tokens}} · 输出 {{item.output_tokens}} Token {{item.status==='pending'?'· 预留中':item.status==='released'?'· 已释放':''}}</view></view>
       <view wx:if="{{!entries.length&&!loading}}" class="empty">暂无积分记录</view>
       <button wx:if="{{hasMore}}" class="quiet more-button" bindtap="more">加载更多明细</button>
     </view>

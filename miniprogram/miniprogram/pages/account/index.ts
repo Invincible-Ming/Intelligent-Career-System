@@ -13,5 +13,6 @@ Page({
   toggleLedger(){this.setData({ledgerOpen:!this.data.ledgerOpen,rulesOpen:false,aboutOpen:false})},
   toggleRules(){this.setData({rulesOpen:!this.data.rulesOpen,ledgerOpen:false,aboutOpen:false})},
   toggleAbout(){this.setData({aboutOpen:!this.data.aboutOpen,rulesOpen:false,ledgerOpen:false})},
+  manageCredits(){if(this.data.isAdmin)wx.navigateTo({url:'/pages/credit-admin/index'})},
   async logout(){const response=await wx.showModal({title:'退出登录',content:'确定退出当前账号吗？',confirmText:'退出'});if(!response.confirm)return;try{await request('/auth/logout','POST')}catch(_){/* Local sign-out is still possible when offline. */}clearSession();wx.reLaunch({url:'/pages/login/index'})},
 })

@@ -62,6 +62,7 @@ from app.services.analysis_cache import analysis_cache
 # 导入底层依赖服务
 from app.services.bailian import bailian_service
 from app.services.bm25_service import bm25_service
+from app.services.document_deletions import document_deletions
 from app.services.embed_cache import embed_cache
 from app.services.experiment_store import experiment_store
 from app.services.ima_service import ImaUnavailable, ima_service
@@ -69,8 +70,9 @@ from app.services.knowledge_index import knowledge_index_service
 from app.services.mcp_tools import mcp_service
 from app.services.milvus_service import milvus_service
 from app.services.minio_service import minio_service
-from app.services.mobile_jobs import close_mobile_jobs
+from app.services.mobile_jobs import close_mobile_jobs, import_legacy_jobs
 from app.services.redis_pool import close_pool, warm_up_redis_pool
+from app.services.reranker_service import reranker_service
 from app.services.sandbox_client import check_runner
 
 # ----------------------------------------------------------------------
@@ -118,6 +120,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     应用启动和关闭时的生命周期管理。
 
     启动时初始化：
+    - BGE 重排权重与本地推理预热（启用本地重排时）
     - PostgreSQL 业务表与连接池
     - LangGraph PostgresSaver 状态持久化检查点表
     - MinIO 对象存储 Bucket
@@ -133,6 +136,24 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """
 
     app.state.startup_errors = []
+    app.state.reranker_warmup = None
+    # Warm the one per-process model before opening pools or background jobs.
+    # Failed required warmup must never announce a ready but still-cold API.
+    if (settings.KNOWLEDGE_PROVIDER in ('milvus', 'subscription', 'credits')
+            and settings.RERANKER_ENABLED and settings.RERANKER_PRELOAD_ON_STARTUP):
+        logger.info('正在启动预热 BGE：加载权重并执行一次本地推理，完成后开放 API…')
+        try:
+            async with asyncio.timeout(settings.RERANKER_STARTUP_TIMEOUT):
+                app.state.reranker_warmup = await reranker_service.warm_up()
+        except BaseException as exc:
+            await reranker_service.close()
+            if not isinstance(exc, Exception):
+                raise
+            logger.error('BGE 启动预热失败（%s），本次启动已停止', type(exc).__name__)
+            raise RuntimeError('BGE 启动预热失败，请检查模型路径、内存、设备或启动超时配置') from None
+        logger.info('✓ BGE 启动预热完成：device=%s dtype=%s，用时 %.1f 秒',
+                    app.state.reranker_warmup['device'], app.state.reranker_warmup['dtype'],
+                    app.state.reranker_warmup['duration_ms'] / 1000)
     # 先预热共享池：冷启动时池内无连接，并发建连会触发
     # TimeoutError 并产生大量无谓的「缓存不可用」告警。
     await warm_up_redis_pool()
@@ -166,6 +187,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # 1. 初始化 PostgreSQL 基础业务表
     try:
         await init_database()
+        await import_legacy_jobs()
         logger.info("✓ PostgreSQL 业务数据表初始化完成")
     except Exception as exc:
         error_msg = f"PostgreSQL 初始化失败: {exc}"
@@ -217,8 +239,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 app.state.startup_errors.append(error_msg)
                 logger.error(f"✗ {error_msg}")
 
+    from app.services.document_jobs import document_jobs
+    app.state.document_deletion_task = asyncio.create_task(document_deletions.run())
+    app.state.document_dispatch_task = (asyncio.create_task(document_jobs.dispatch_loop())
+                                        if settings.DOCUMENT_QUEUE_ENABLED else None)
+    app.state.document_reconcile_task = (asyncio.create_task(document_jobs.reconcile_loop())
+                                         if settings.DOCUMENT_QUEUE_ENABLED else None)
     app.state.knowledge_index_task = (asyncio.create_task(knowledge_index_service.run())
-                                      if settings.KNOWLEDGE_PROVIDER in ("subscription", "credits") else None)
+                                      if not settings.DOCUMENT_QUEUE_ENABLED and settings.KNOWLEDGE_PROVIDER in ("subscription", "credits") else None)
 
     # 6. 🌟 初始化 MCP 外部工具能力子进程
     try:
@@ -258,6 +286,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         except Exception as exc:
             logger.warning("清理任务退出异常：%s", type(exc).__name__)
 
+    for task in (app.state.document_deletion_task, app.state.document_dispatch_task, app.state.document_reconcile_task):
+        if task is None:
+            continue
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+    if app.state.document_dispatch_task is not None:
+        await document_jobs.broker.close()
+
     if app.state.knowledge_index_task is not None:
         app.state.knowledge_index_task.cancel()
         try:
@@ -266,6 +305,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             pass
 
     await mcp_service.close()
+    await reranker_service.close()
     await evaluation_llm.close()
     await bailian_service.close()
     await embed_cache.close()

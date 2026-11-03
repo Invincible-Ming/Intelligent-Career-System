@@ -1,0 +1,28 @@
+name: career-queue
+services:
+  rabbitmq:
+    image: rabbitmq:4.2-management-alpine
+    container_name: career-rabbitmq
+    user: rabbitmq
+    hostname: career-rabbitmq
+    ports: ["127.0.0.1:5672:5672", "127.0.0.1:15672:15672"]
+    environment:
+      RABBITMQ_DEFAULT_USER: ${CAREER_RABBITMQ_USER:?Run setup_rabbitmq.py first}
+      RABBITMQ_DEFAULT_PASS: ${CAREER_RABBITMQ_PASSWORD:?Run setup_rabbitmq.py first}
+      RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: "+S 2:2 +A 4"
+    volumes: ["rabbitmq_data:/var/lib/rabbitmq"]
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=32m", "/var/log/rabbitmq:rw,nosuid,size=16m,uid=999,gid=999"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 384m
+    cpus: 1
+    pids_limit: 128
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+volumes:
+  rabbitmq_data:

@@ -1,0 +1,14 @@
+<view class="page jd-editor-page">
+  <view class="page-header"><view class="title">粘贴岗位描述</view><view class="subtitle">不用先创建文件，直接存好招聘信息。</view></view>
+  <view class="card jd-editor">
+    <label class="label">公司名称 <text class="muted small">选填</text></label>
+    <input class="field" value="{{company_name}}" data-field="company_name" bindinput="input" maxlength="100" disabled="{{saving}}" placeholder="例如：某某科技"/>
+    <label class="label">岗位名称 <text class="muted small">选填</text></label>
+    <input class="field" value="{{job_title}}" data-field="job_title" bindinput="input" maxlength="100" disabled="{{saving}}" placeholder="例如：AI Agent 开发实习生"/>
+    <label class="label">岗位要求</label>
+    <textarea class="textarea jd-content" value="{{content}}" data-field="content" bindinput="input" maxlength="{{maxChars}}" disabled="{{saving}}" cursor-spacing="80" placeholder="粘贴岗位职责、任职要求、加分项等，保留原有换行…"/>
+    <view class="muted small jd-limit">最多 {{maxChars}} 字符</view>
+  </view>
+  <view wx:if="{{error}}" class="error">{{error}}</view>
+  <view class="jd-save"><button class="primary" bindtap="submit" loading="{{saving}}" disabled="{{saving||!content}}" hover-class="tap">{{saving?'正在保存':'保存到资料库'}}</button><view class="muted small">保存后可在资料库查看，并用于岗位匹配。</view></view>
+</view>

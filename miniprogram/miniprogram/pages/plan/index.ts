@@ -1,11 +1,11 @@
-import { dateLabel } from '../../services/presentation'
+import { dateLabel, roleTitle } from '../../services/presentation'
 import { errorMessage, request, uuid } from '../../services/api'
 import { requireSession } from '../../services/session'
 import { submitJob } from '../../services/jobs'
 import { Run } from '../../services/types'
 Page({
   data:{runId:'',kind:'interview',difficultyIndex:1,difficulties:['入门','进阶','深入'],questionCount:8,weeks:4,hours:10,submitting:false,error:'',requestId:'',history:[] as Run[]},
-  async onLoad(query:Record<string,string|undefined>){if(!requireSession())return;const kind=query.kind==='learning'?'learning':'interview';this.setData({runId:query.runId||'',kind});wx.setNavigationBarTitle({title:kind==='interview'?'面试准备':'学习计划'});try{this.setData({history:await request<Run[]>('/runs?task_type='+(kind==='learning'?'learning_plan':'interview')+'&status=completed&limit=20').then(rows=>rows.map(item=>({...item,timeText:dateLabel(item.created_at)})))})}catch(error){this.setData({error:errorMessage(error)})}},
+  async onLoad(query:Record<string,string|undefined>){if(!requireSession())return;const kind=query.kind==='learning'?'learning':'interview';this.setData({runId:query.runId||'',kind});wx.setNavigationBarTitle({title:kind==='interview'?'面试准备':'学习计划'});try{this.setData({history:await request<Run[]>('/runs?task_type='+(kind==='learning'?'learning_plan':'interview')+'&status=completed&limit=20').then(rows=>rows.map(item=>({...item,displayTitle:roleTitle(item.result?.job_title||item.result?.target_role),timeText:dateLabel(item.created_at)})))})}catch(error){this.setData({error:errorMessage(error)})}},
   difficultyChange(e:WechatMiniprogram.PickerChange){this.setData({difficultyIndex:Number(e.detail.value),requestId:''})},
   countChange(e:WechatMiniprogram.SliderChange){this.setData({questionCount:e.detail.value,requestId:''})},
   weeksChange(e:WechatMiniprogram.SliderChange){this.setData({weeks:e.detail.value,requestId:''})},

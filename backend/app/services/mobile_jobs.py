@@ -1,7 +1,7 @@
-"""Bounded mobile jobs: poll Redis, execute the existing authorized API unchanged.
+"""Durable mobile jobs execute the existing authorized API, without persisting tokens.
 
-Credentials stay in worker memory. Results/runs are still owned by PostgreSQL users.
-An interrupted worker is never automatically replayed (which could charge twice).
+PostgreSQL owns idempotency, progress and execution leases. Redis eviction or
+restart cannot admit a second execution. Interrupted work is never auto-replayed.
 """
 from __future__ import annotations
 
@@ -11,59 +11,33 @@ import contextvars
 import hashlib
 import json
 import logging
-import time
 from uuid import UUID
 
+import anyio
 import httpx
 from fastapi import HTTPException
-from redis.exceptions import RedisError
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.config import settings
-from app.services.redis_pool import get_redis
+from app.services.mobile_job_store import (
+    INTERRUPTED,
+    STOPPED,
+    MobileCancelRequested,
+    MobileJobStore,
+)
 
-TTL = 86400
-ACTIVE_JOBS = "mobile-job:v1:active"
-LEASE_SECONDS = 45
 HEARTBEAT_SECONDS = 3
-# 面试与学习任务可能持续生成较久，这里给一个足够长但仍有限的上限：
-# 无上限（timeout=None）时，一次卡死的内部请求会永久占住一个任务名额。
 JOB_REQUEST_TIMEOUT_SECONDS = 3600.0
 logger = logging.getLogger(__name__)
-# Reserve identity, progress record and a shared execution slot in ONE Redis
-# operation. Different workers cannot overbook or observe a half-created job.
-ADMIT_JOB = """
-local previous = redis.call('GET', KEYS[1])
-if previous then
-    if previous == ARGV[1] then return 0 else return -1 end
-end
-redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', ARGV[3])
-if redis.call('ZCARD', KEYS[3]) >= tonumber(ARGV[4]) then return 2 end
-redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
-redis.call('HSET', KEYS[2], 'job_id', ARGV[5], 'kind', ARGV[6],
-    'status', 'queued', 'message', ARGV[7], 'created_at', ARGV[3], 'heartbeat', ARGV[3])
-redis.call('EXPIRE', KEYS[2], ARGV[2])
-redis.call('ZADD', KEYS[3], ARGV[8], KEYS[2])
-return 1
-"""
 PATHS = {"match": "/match/stream", "resume": "/match/stream/resume",
          "interview": "/interview", "learning": "/learning-plan"}
-TERMINAL = {"completed", "paused", "failed", "cancelled"}
 _tasks: dict[str, asyncio.Task] = {}
+job_store = MobileJobStore()
 
 
 def job_key(owner: UUID, identifier: UUID) -> str:
+    # Also identifies legacy Redis records during the one-way upgrade.
     return f"mobile-job:v1:{owner}:{identifier}"
-
-
-def unpack(raw):
-    return {k.decode() if isinstance(k, bytes) else k: v.decode() if isinstance(v, bytes) else v
-            for k, v in raw.items()}
-
-
-def public_job(record):
-    return {key: record.get(key, "") for key in (
-        "job_id", "kind", "status", "run_id", "message", "error", "created_at",
-    )} | {"result": json.loads(record.get("result") or "null")}
 
 
 class EventDecoder:
@@ -96,76 +70,59 @@ class EventDecoder:
         return events
 
 
+def unavailable():
+    return HTTPException(503, "任务服务暂不可用，请使用原请求编号重试或查看任务历史")
+
+
 async def load_job(owner: UUID, identifier: UUID):
     try:
-        redis = get_redis()
-        record = unpack(await redis.hgetall(job_key(owner, identifier)))
-        if not record:
-            raise HTTPException(404, "任务不存在或已过期，请查看任务历史")
-        if record["status"] not in TERMINAL and time.time() - float(record["heartbeat"]) > 30:
-            # Heartbeats stop on a worker restart. Do not silently resubmit a paid operation.
-            await redis.hset(job_key(owner, identifier), mapping={"status": "failed", "error": "执行连接已中断，请先查看任务历史，确认结果后再决定是否重新提交"})
-            record.update(status="failed", error="执行连接已中断，请先查看任务历史")
-        return public_job(record)
-    except RedisError:
-        raise HTTPException(503, "任务进度服务暂不可用，请稍后重试") from None
+        return await job_store.load(owner, identifier)
+    except (SQLAlchemyError, TimeoutError):
+        raise unavailable() from None
 
 
 async def start_job(*, app, owner: UUID, identifier: UUID, kind: str, payload: dict, token: str):
-    key = job_key(owner, identifier)
+    if kind not in PATHS:
+        raise HTTPException(422, "未知任务类型")
     signature = hashlib.sha256(json.dumps([kind, payload], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-    redis = get_redis()
     try:
-        now = time.time()
-        admitted = await redis.eval(
-            ADMIT_JOB, 3, key + ":claim", key, ACTIVE_JOBS,
-            signature, TTL, now, settings.MOBILE_JOB_MAX_WORKERS,
-            str(identifier), kind, "任务已提交", now + LEASE_SECONDS,
-        )
-        if admitted == -1:
-            raise HTTPException(409, "同一请求编号不能用于不同操作")
-        if admitted == 0:
-            return await load_job(owner, identifier)
-        if admitted == 2:
-            raise HTTPException(429, "当前任务较多，请稍后提交", headers={"Retry-After": "3"})
-        task = asyncio.create_task(execute_job(app, key, kind, payload, token), context=contextvars.Context())
+        state, execution = await job_store.admit(owner, identifier, kind, signature)
+    except (SQLAlchemyError, TimeoutError):
+        # A lost COMMIT acknowledgement is not permission to try a new ID.
+        raise unavailable() from None
+    if execution is not None:
+        key = job_key(owner, identifier)
+        task = asyncio.create_task(execute_job(app, owner, identifier, execution, kind, payload, token),
+                                   context=contextvars.Context())
         _tasks[key] = task
+
         def finished(done):
-            _tasks.pop(key, None)
+            if _tasks.get(key) is done:
+                _tasks.pop(key, None)
             if not done.cancelled() and done.exception() is not None:
                 logger.error("小程序任务清理失败（%s）", type(done.exception()).__name__)
         task.add_done_callback(finished)
-        return await load_job(owner, identifier)
-    except RedisError:
-        # A connection may drop after Redis accepted the atomic reservation.
-        # Keep the client request ID so retries never duplicate a paid operation.
-        raise HTTPException(503, "任务服务暂不可用，请使用原请求编号重试或查看任务历史") from None
+    return state
 
 
-async def execute_job(app, key, kind, payload, token):
-    redis = get_redis()
+async def execute_job(app, owner, identifier, execution, kind, payload, token):
     decoder = EventDecoder()
     main_task = asyncio.current_task()
     status = 0
+    interruption = "cancelled"
+    outcome = {"status": "failed", "error": INTERRUPTED}
 
     async def heartbeat():
+        nonlocal interruption
         try:
             while True:
                 await asyncio.sleep(HEARTBEAT_SECONDS)
-                if await redis.hget(key, "cancel") == b"1":
-                    main_task.cancel()
-                    return
-                now = time.time()
-                # XX prevents a delayed worker from resurrecting an expired slot.
-                if not await redis.zadd(ACTIVE_JOBS, {key: now + LEASE_SECONDS}, xx=True):
-                    # ZADD without CH counts additions, not updated scores. Check
-                    # membership separately to distinguish a renewal from expiry.
-                    if await redis.zscore(ACTIVE_JOBS, key) is None:
-                        main_task.cancel()
-                        return
-                await redis.hset(key, "heartbeat", str(now))
-        except RedisError:
-            # Never keep generating after losing the shared capacity lease.
+                await job_store.renew(owner, identifier, execution)
+        except MobileCancelRequested:
+            main_task.cancel()
+        except Exception as exc:
+            interruption = "failed"
+            logger.warning("小程序任务续租失败，停止执行（%s）job_id=%s", type(exc).__name__, identifier)
             main_task.cancel()
 
     async def observed(scope, receive, send):
@@ -175,27 +132,31 @@ async def execute_job(app, key, kind, payload, token):
                 status = message["status"]
             if message["type"] == "http.response.body" and status < 400:
                 for event, value in decoder.feed(message.get("body", b"")):
-                    update = {}
+                    fields = {}
                     if value.get("run_id") or value.get("thread_id"):
-                        update["run_id"] = str(value.get("run_id") or value["thread_id"])
+                        fields["run_id"] = str(value.get("run_id") or value["thread_id"])[:64]
                     if value.get("message"):
-                        update["message"] = str(value["message"])[:600]
+                        fields["message"] = str(value["message"])[:600]
                     if event in ("complete", "interrupt"):
-                        update.update(status="completed" if event == "complete" else "paused",
-                                      result=json.dumps(value, ensure_ascii=False))
+                        fields.update(status="completed" if event == "complete" else "paused", result=value)
                     elif event == "error":
-                        update.update(status="failed", error="任务未完成，请查看进度或稍后重试")
-                    if update:
-                        await redis.hset(key, mapping=update)
+                        fields.update(status="failed", error=str(value.get("message") or "任务未完成，请查看进度或稍后重试")[:600])
+                    if fields:
+                        await job_store.progress(owner, identifier, execution, **fields)
             await send(message)
         await app(scope, receive, capture)
 
     watcher = None
     try:
-        await redis.hset(key, mapping={"status": "running", "heartbeat": str(time.time())})
+        await job_store.progress(owner, identifier, execution, status="running", message={
+            "learning": "正在生成学习计划…", "interview": "正在生成面试题与回答要点…",
+        }.get(kind, "任务执行中…"))
         watcher = asyncio.create_task(heartbeat())
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=observed), base_url="http://127.0.0.1:8000",
-                                      timeout=JOB_REQUEST_TIMEOUT_SECONDS, trust_env=False) as client:
+        # ASGITransport has no network timeout; bound the actual execution too.
+        async with asyncio.timeout(JOB_REQUEST_TIMEOUT_SECONDS), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=observed), base_url="http://127.0.0.1:8000",
+            timeout=JOB_REQUEST_TIMEOUT_SECONDS, trust_env=False,
+        ) as client:
             response = await client.post(settings.API_PREFIX + PATHS[kind], json=payload,
                                          headers={"Authorization": "Bearer " + token})
         if response.is_error:
@@ -203,32 +164,39 @@ async def execute_job(app, key, kind, payload, token):
                 detail = response.json().get("detail")
             except ValueError:
                 detail = None
-            await redis.hset(key, mapping={"status": "failed", "error": detail if isinstance(detail, str) else "操作未完成，请稍后重试"})
+            outcome = {"status": "failed", "error": detail[:600] if isinstance(detail, str) else "操作未完成，请稍后重试"}
         elif kind in ("interview", "learning"):
             result = response.json()
-            await redis.hset(key, mapping={"status": result["status"], "run_id": result["run_id"],
-                                          "result": json.dumps(result, ensure_ascii=False), "message": "生成完成"})
-        elif (await redis.hget(key, "status")) not in (b"completed", b"paused", b"failed"):
-            await redis.hset(key, mapping={"status": "failed", "error": "执行结束但未收到完整结果，请查看任务历史"})
+            if result["status"] not in ("completed", "paused", "failed", "cancelled"):
+                raise ValueError("Incomplete task response")
+            outcome = {"status": result["status"], "run_id": str(result["run_id"])[:64],
+                       "result": result, "message": "生成完成"}
+        else:
+            # Terminal SSE results are already durable; 200 alone is not success.
+            outcome = {"status": "failed", "error": "执行结束但未收到完整结果，请查看任务历史"}
+    except MobileCancelRequested:
+        outcome = {"status": "cancelled", "error": STOPPED}
     except asyncio.CancelledError:
-        await redis.hset(key, mapping={"status": "cancelled", "error": "任务已停止，已产生的模型用量仍会结算"})
-    except Exception:
-        await redis.hset(key, mapping={"status": "failed", "error": "任务执行中断，请查看任务历史"})
+        outcome = {"status": interruption, "error": STOPPED if interruption == "cancelled" else INTERRUPTED}
+    except Exception as exc:
+        logger.warning("小程序任务执行中断（%s）job_id=%s", type(exc).__name__, identifier)
     finally:
-        if watcher:
-            watcher.cancel()
-            await asyncio.gather(watcher, return_exceptions=True)
-        try:
-            await redis.zrem(ACTIVE_JOBS, key)
-        except RedisError:
-            pass  # Crashed/disconnected workers' slots expire after 45 seconds.
+        with anyio.CancelScope(shield=True):
+            if watcher:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
+            try:
+                await job_store.finish(owner, identifier, execution, **outcome)
+            except (Exception, asyncio.CancelledError) as exc:
+                logger.warning("小程序任务状态未确认，保留原编号等待查询（%s）job_id=%s",
+                               type(exc).__name__, identifier)
 
 
 async def cancel_job(owner: UUID, identifier: UUID):
-    state = await load_job(owner, identifier)
-    if state["status"] not in TERMINAL:
-        await get_redis().hset(job_key(owner, identifier), "cancel", "1")
-    return state
+    try:
+        return await job_store.load(owner, identifier, cancel=True)
+    except (SQLAlchemyError, TimeoutError):
+        raise unavailable() from None
 
 
 async def close_mobile_jobs():
@@ -237,3 +205,47 @@ async def close_mobile_jobs():
         task.cancel()
     if tasks:
         await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def import_legacy_jobs():
+    """Best-effort one-way import of surviving pre-upgrade Redis records."""
+    from redis.exceptions import RedisError
+
+    from app.services.redis_pool import get_redis
+
+    count, seen = 0, set()
+    try:
+        async with asyncio.timeout(8):
+            redis = get_redis()
+            async for raw in redis.scan_iter(match="mobile-job:v1:*", count=100):
+                key = raw.decode() if isinstance(raw, bytes) else raw
+                parts = key.split(":")
+                if len(parts) not in (4, 5) or (len(parts) == 5 and parts[4] != "claim"):
+                    continue
+                try:
+                    owner, identifier = UUID(parts[2]), UUID(parts[3])
+                except ValueError:
+                    continue
+                if (owner, identifier) in seen:
+                    continue
+                seen.add((owner, identifier))
+                base = job_key(owner, identifier)
+                values = await redis.hgetall(base)
+                record = {k.decode(): v.decode() for k, v in values.items()}
+                signature = await redis.get(base + ":claim")
+                signature = signature.decode() if signature else "0" * 64
+                try:
+                    record["result"] = json.loads(record.get("result") or "null")
+                except ValueError:
+                    record["result"] = None
+                if record["result"] is not None and not isinstance(record["result"], dict):
+                    record["result"] = None
+                try:
+                    await job_store.import_legacy(owner, identifier, signature, record)
+                    count += 1
+                except SQLAlchemyError:
+                    logger.warning("旧小程序任务记录无法导入，保留 Redis 原记录")
+    except (RedisError, TimeoutError):
+        logger.info("旧小程序任务记录导入暂不可用，新任务使用 PostgreSQL")
+    if count:
+        logger.info("已保留 %s 条旧小程序任务记录，不自动重跑", count)

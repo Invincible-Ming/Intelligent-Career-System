@@ -6,6 +6,14 @@ from importlib.metadata import PackageNotFoundError, version
 
 RAGAS_VERSION = "0.3.9"
 
+# 四个官方指标 + 一个 embedding 相似度；不再合成总分，各指标独立呈现。
+RAGAS_METRIC_NAMES = (
+    "context_precision", "context_recall", "faithfulness",
+    "answer_relevancy", "answer_similarity",
+)
+# 自研指标，不属于 RAGAS 官方口径：仅当样本提供了 reference_contexts 时才计算。
+OPTIONAL_METRIC_NAMES = ("reference_context_coverage",)
+
 
 class RAGASMetrics:
     """Adapter for the pinned RAGAS package; importing the app does not require it."""
@@ -34,17 +42,14 @@ class RAGASMetrics:
         self.ensure_available()
         if not ground_truth or not ground_truth.strip():
             raise ValueError("完整 RAGAS 四指标评测需要非空 ground_truth")
-        if not contexts or not answer.strip():
-            # An empty retrieval/answer is a real zero, not an infrastructure failure.
-            return {name: 0.0 for name in (
-                "context_precision", "context_recall", "faithfulness",
-                "answer_relevancy", "overall_score",
-            )}
+        if not answer.strip():
+            # 空回答是真实的 0 分，不是基础设施故障。
+            return {name: 0.0 for name in RAGAS_METRIC_NAMES}
         from app.evaluation.ragas_adapter import evaluate_sample
 
         raw = await evaluate_sample(
             query=query, answer=answer, contexts=contexts, reference=ground_truth,
-            progress=progress,
+            reference_contexts=reference_contexts, progress=progress,
         )
         metrics = {}
         for name, value in raw.items():
@@ -52,8 +57,13 @@ class RAGASMetrics:
             if not math.isfinite(score):
                 raise ValueError(f"RAGAS 指标 {name} 无有效分数，当前样本应记为失败")
             metrics[name] = max(0.0, min(1.0, score))
-        # Genuine zeros participate in the mean; do not discard low scores.
-        metrics["overall_score"] = sum(metrics.values()) / len(metrics)
+        if not contexts:
+            # 没有检索结果时，检索类与忠实度按 0 计；相关性与相似度仍然有效。
+            for name in ("context_precision", "context_recall", "faithfulness"):
+                metrics.setdefault(name, 0.0)
+        missing = set(RAGAS_METRIC_NAMES) - set(metrics)
+        if missing:
+            raise ValueError(f"RAGAS 指标缺失：{sorted(missing)}")
         return metrics
 
 

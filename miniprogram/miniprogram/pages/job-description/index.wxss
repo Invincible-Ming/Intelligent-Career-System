@@ -1,0 +1,6 @@
+.jd-editor { padding:8rpx 28rpx 26rpx; }
+.jd-content { height:640rpx; min-height:400rpx; }
+.jd-limit { text-align:right; margin-top:12rpx; }
+.jd-save { position:sticky; bottom:0; background:var(--bg); padding:20rpx 0 calc(16rpx + env(safe-area-inset-bottom)); }
+.jd-save button { width:100%; }
+.jd-save>view { text-align:center; margin-top:16rpx; }

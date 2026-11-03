@@ -1,4 +1,6 @@
 """RAGAS 0.3.9 adapters with an independent LLM and existing embedding model."""
+
+# ruff: noqa: E402 —— 必须先安装兼容垫片再导入 ragas，导入顺序是有意为之。
 from __future__ import annotations
 
 import asyncio
@@ -10,11 +12,17 @@ import time
 # Set before importing RAGAS; evaluation telemetry is unnecessary for this app.
 os.environ["RAGAS_DO_NOT_TRACK"] = "true"
 
+# ragas 仍需导入 langchain-community 0.4 已移除的模块，先补占位再导入。
+from app.evaluation import _ragas_compat
+
+_ragas_compat.install()
+
 from langchain_core.outputs import Generation, LLMResult
 from ragas import SingleTurnSample
 from ragas.embeddings.base import BaseRagasEmbeddings
 from ragas.llms.base import BaseRagasLLM
 from ragas.metrics import (
+    AnswerSimilarity,
     Faithfulness,
     LLMContextPrecisionWithReference,
     LLMContextRecall,
@@ -25,6 +33,7 @@ from ragas.run_config import RunConfig
 
 from app.core.config import settings
 from app.evaluation.llm import evaluation_llm, transient_model_failure
+from app.evaluation.metrics import OPTIONAL_METRIC_NAMES, RAGAS_METRIC_NAMES
 from app.services.bailian import ModelServiceError, bailian_service
 
 logger = logging.getLogger(__name__)
@@ -44,7 +53,8 @@ class BailianRagasLLM(BaseRagasLLM):
 
     async def agenerate_text(self, prompt, n=1, temperature=0.01, stop=None, callbacks=None):
         generations = []
-        temperature = self.get_temperature(n) if temperature is None else temperature
+        # n>1 时按 RAGAS 的温度策略升温；否则 strictness=3 生成的多个问题几乎相同。
+        temperature = self.get_temperature(n) if n > 1 else (0.01 if temperature is None else temperature)
         for _ in range(n):
             for attempt in range(settings.EVALUATION_METRIC_MAX_RETRIES + 1):
                 if self.calls >= settings.EVALUATION_METRIC_MAX_CALLS:
@@ -88,18 +98,29 @@ class PreparedEmbeddings(BaseRagasEmbeddings):
     def __init__(self, vectors):
         super().__init__()
         self.vectors = vectors
+        self.dimension = settings.EMBEDDING_DIMENSION
+
+    def _vector(self, text):
+        # 未预取的文本可能是空白问题，回零向量而不是 KeyError。
+        return self.vectors.get(text or " ", [0.0] * self.dimension)
 
     def embed_query(self, text):
-        return self.vectors[text]
+        return self._vector(text)
 
     def embed_documents(self, texts):
-        return [self.vectors[text] for text in texts]
+        return [self._vector(text) for text in texts]
+
+    def embed_text(self, text):
+        return self._vector(text)
 
     async def aembed_query(self, text):
-        return self.embed_query(text)
+        return self._vector(text)
 
     async def aembed_documents(self, texts):
-        return self.embed_documents(texts)
+        return [self._vector(text) for text in texts]
+
+    async def aembed_text(self, text):
+        return self._vector(text)
 
 
 class AsyncResponseRelevancy(ResponseRelevancy):
@@ -122,7 +143,38 @@ class AsyncResponseRelevancy(ResponseRelevancy):
         return self._calculate_score(responses, row)
 
 
-async def evaluate_sample(*, query: str, answer: str, contexts: list[str], reference: str, progress=None):
+class AsyncAnswerSimilarity(AnswerSimilarity):
+    """答案与参考答案的语义相似度：只花 embedding，不占评判模型调用预算。"""
+
+    async def _ascore(self, row, callbacks=None):
+        texts = list(dict.fromkeys([row.get("response") or " ", row.get("reference") or " "]))
+        vectors = await bailian_service.embed(texts)
+        self.embeddings = PreparedEmbeddings(dict(zip(texts, vectors, strict=True)))
+        return await super()._ascore(row, callbacks)
+
+
+def _cosine(left: list[float], right: list[float]) -> float:
+    dot = sum(a * b for a, b in zip(left, right, strict=True))
+    norm = math.sqrt(sum(a * a for a in left)) * math.sqrt(sum(b * b for b in right))
+    return dot / norm if norm else 0.0
+
+
+async def _reference_context_coverage(reference_contexts, contexts) -> float | None:
+    """自研指标：每条参考片段与检索片段的最大余弦相似度的均值。
+
+    衡量"标准证据有没有被检索到"，与 context_recall（基于参考答案）互补；
+    不消耗评判模型调用，只在样本带 reference_contexts 时计算。
+    """
+    if not reference_contexts or not contexts:
+        return None
+    vectors = await bailian_service.embed([*reference_contexts, *contexts])
+    refs, retrieved = vectors[:len(reference_contexts)], vectors[len(reference_contexts):]
+    covered = [max(_cosine(ref, item) for item in retrieved) for ref in refs]
+    return sum(covered) / len(covered)
+
+
+async def evaluate_sample(*, query: str, answer: str, contexts: list[str], reference: str,
+                          reference_contexts: list[str] | None = None, progress=None):
     llm = BailianRagasLLM()
     sample = SingleTurnSample(
         user_input=query, response=answer, retrieved_contexts=contexts, reference=reference,
@@ -132,10 +184,15 @@ async def evaluate_sample(*, query: str, answer: str, contexts: list[str], refer
         "context_recall": LLMContextRecall(llm=llm),
         "faithfulness": Faithfulness(llm=llm),
         "answer_relevancy": AsyncResponseRelevancy(llm=llm, strictness=3),
+        "answer_similarity": AsyncAnswerSimilarity(),
     }
+    if not contexts:
+        # 没有检索结果时，检索类与忠实度不评，避免无意义调用与 NaN。
+        metrics = {name: metric for name, metric in metrics.items()
+                   if name in ("answer_relevancy", "answer_similarity")}
     # Serial metrics share one attempt counter, including transport retries.
     scores = (progress.get("metrics") or {}) if progress is not None else {}
-    if not isinstance(scores, dict) or set(scores) - set(metrics):
+    if not isinstance(scores, dict) or set(scores) - set(RAGAS_METRIC_NAMES):
         raise ValueError("评测进度包含未知指标")
     if any(not isinstance(value, (float, int)) or not math.isfinite(value) or not 0 <= value <= 1
            for value in scores.values()):
@@ -153,4 +210,9 @@ async def evaluate_sample(*, query: str, answer: str, contexts: list[str], refer
         if progress is not None:
             progress.save("metrics", scores)
         logger.info("指标完成：%s，用时 %.1f 秒", name, time.monotonic() - started)
+    coverage = await _reference_context_coverage(reference_contexts or [], contexts)
+    if coverage is not None:
+        scores[OPTIONAL_METRIC_NAMES[0]] = max(0.0, min(1.0, coverage))
+        if progress is not None:
+            progress.save("metrics", scores)
     return scores
