@@ -47,6 +47,7 @@ from app.evaluation.scope import EvaluationScope, _validate_chunk_layout
 from app.services.bailian import bailian_service
 from app.services.bm25_service import bm25_service
 from app.services.knowledge_index import knowledge_index_service
+from app.services.local_models import close_local_models
 from app.services.milvus_service import milvus_service
 from app.services.redis_pool import close_pool
 
@@ -149,6 +150,7 @@ async def run(args):
             raise SystemExit("部分题目失败，详细原因见 results.json；这些结果不能视为完整成功评测。")
     finally:
         await evaluation_llm.close()
+        await close_local_models()
         await bailian_service.close()
         await milvus_service.close()
         await close_pool()

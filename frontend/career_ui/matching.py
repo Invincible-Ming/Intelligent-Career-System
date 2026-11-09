@@ -22,7 +22,7 @@ def render_match_setup(*, resume_documents, job_documents, ready_documents, on_r
     # Reserve the outside placeholder during the initial fragment render too.
     stage = 3 if st.session_state.get("match_report") or st.session_state.get("match_paused") else 1
     step_area.html(match_stepper(stage))
-    with st.container(key="match_setup", border=True):
+    with st.container(key="match_setup"):
         # 数据来自本轮开头的一次拉取。若用户刚在「知识库」页上传了新文档，
         # 这里可能仍是旧快照，给一个显式刷新入口比让用户困惑地看到空列表好。
         # Select by immutable ID; a filename is only display text, never an identity.
@@ -37,14 +37,22 @@ def render_match_setup(*, resume_documents, job_documents, ready_documents, on_r
         resume_key = "match_resume_document_id"
         if st.session_state.get(resume_key) not in resume_by_id:
             st.session_state.pop(resume_key, None)
-        resume_id = st.selectbox(
-            "选择候选人简历", options=list(resume_by_id),
-            format_func=lambda identifier: document_label(resume_by_id[identifier]), key=resume_key,
-            label_visibility="collapsed",
-        )
+        # Picker and its action share one row: the button reads as "view the
+        # resume that is currently selected" instead of floating below it.
+        picker, view_action = st.columns([3, 1], vertical_alignment="center")
+        with picker:
+            resume_id = st.selectbox(
+                "选择候选人简历", options=list(resume_by_id),
+                format_func=lambda identifier: document_label(resume_by_id[identifier]), key=resume_key,
+                label_visibility="collapsed",
+            )
         selected_resume = resume_by_id.get(resume_id)
-        if selected_resume and st.button("查看简历", key="preview-match-resume", type="tertiary"):
-            show_document_preview(selected_resume)
+        with view_action:
+            if selected_resume and st.button(
+                "查看简历", key="preview-match-resume", icon=":material/visibility:",
+                type="secondary", use_container_width=True,
+            ):
+                show_document_preview(selected_resume)
 
         st.html('<div class="form-step"><span>02</span><h3>补充岗位要求</h3></div>')
         jd_source = st.segmented_control(

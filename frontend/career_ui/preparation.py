@@ -44,9 +44,11 @@ def _history(kind):
 
 @st.fragment
 def render_interview_panel(*, open_match):
-    with st.container(key="interview_setup", border=True):
-        st.button("刷新任务", key="interview_refresh_matches", type="tertiary", icon=":material/refresh:",
-                  on_click=_refresh_preparation, args=("interview",))
+    with st.container(key="interview_setup"):
+        heading, refresh = st.columns([5, 1], vertical_alignment="center")
+        heading.subheader("准备面试题")
+        refresh.button("刷新", key="interview_refresh_matches", type="tertiary", icon=":material/refresh:",
+                       on_click=_refresh_preparation, args=("interview",))
         history_runs, all_documents = fragment_data("preparation_context", fetch_match_context)
         completed_runs = [r for r in history_runs if r.get("status") == "completed"]
 
@@ -82,10 +84,10 @@ def render_interview_panel(*, open_match):
             )
 
         if st.button(
-                "生成面试题与回答要点",
+                "生成面试题",
                 type="primary",
                 disabled=not interview_run_id,
-                use_container_width=True,
+                use_container_width=False,
         ):
             try:
                 with st.spinner("正在根据岗位要求和你的经历准备面试题…"):
@@ -116,9 +118,11 @@ def render_interview_panel(*, open_match):
 
 @st.fragment
 def render_learning_panel(*, open_match):
-    with st.container(key="learning_setup", border=True):
-        st.button("刷新任务", key="learning_refresh_matches", type="tertiary", icon=":material/refresh:",
-                  on_click=_refresh_preparation, args=("learning",))
+    with st.container(key="learning_setup"):
+        heading, refresh = st.columns([5, 1], vertical_alignment="center")
+        heading.subheader("制定学习计划")
+        refresh.button("刷新", key="learning_refresh_matches", type="tertiary", icon=":material/refresh:",
+                       on_click=_refresh_preparation, args=("learning",))
         history_runs, all_documents = fragment_data("preparation_context", fetch_match_context)
         completed_runs = [r for r in history_runs if r.get("status") == "completed"]
 
@@ -151,7 +155,7 @@ def render_learning_panel(*, open_match):
                 "生成学习计划",
                 type="primary",
                 disabled=not learning_run_id,
-                use_container_width=True,
+                use_container_width=False,
         ):
             try:
                 with st.spinner("正在安排学习重点与每周计划…"):

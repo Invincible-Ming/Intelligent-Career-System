@@ -80,6 +80,7 @@ from app.services.knowledge_policy import knowledge_provider_for
 from app.services.knowledge_service import knowledge_service
 from app.services.milvus_service import milvus_service
 from app.services.minio_service import minio_service
+from app.services.run_labels import run_display_titles
 from app.services.sandbox_client import SandboxUnavailable
 from app.services.web_fetch import FetchBlocked
 
@@ -635,7 +636,11 @@ async def publish_knowledge_document(document_id: uuid.UUID, request: PublishDoc
 @router.get("/knowledge/status", tags=["知识库"])
 async def knowledge_status(user: CurrentUser, session: DatabaseSession):
     if knowledge_provider_for(user) != "ima":
-        result = {"provider": "milvus", "name": "本地知识库"}
+        result = {"provider": "milvus", "name": "本地知识库",
+                  'embedding_provider': settings.EMBEDDING_PROVIDER,
+                  'embedding_model': (settings.OLLAMA_EMBEDDING_MODEL if settings.EMBEDDING_PROVIDER == 'ollama'
+                                      else settings.BAILIAN_EMBEDDING_MODEL),
+                  'reranker_provider': settings.RERANKER_PROVIDER}
         if settings.KNOWLEDGE_PROVIDER in ("subscription", "credits") or settings.DOCUMENT_QUEUE_ENABLED:
             result["index"] = await knowledge_index_service.status(session, user.id)
         return result
@@ -1305,7 +1310,17 @@ async def list_runs(
     result = await session.execute(query)
     runs = result.scalars().all()
 
-    return [to_run_response(run) for run in runs]
+    responses = [to_run_response(run) for run in runs]
+    # display_title exists on RunResponse but was never filled; resolve 公司 · 岗位
+    # through plan → match → JD so history cards do not show the role alone.
+    try:
+        titles = await run_display_titles(session, user.id, runs)
+    except Exception:  # noqa: BLE001 - 标题只是展示，不应影响列表
+        titles = {}
+    for response, run in zip(responses, runs, strict=False):
+        raw = (titles.get(run.id) or "").strip()
+        response.display_title = raw.removeprefix("未注明公司 · ") or None
+    return responses
 
 
 @router.get(

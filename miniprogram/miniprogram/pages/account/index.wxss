@@ -15,6 +15,7 @@
 .quota-minute { border-left:1rpx solid var(--line); padding-left:26rpx; }
 .quota-value { font-size:42rpx; font-weight:600; margin-top:10rpx; font-variant-numeric:tabular-nums; }
 .quota-value text { font-size:24rpx; color:var(--muted); font-weight:400; }
+.quota-value text.quota-used { font-size:50rpx; color:var(--text); font-weight:650; margin-right:6rpx; }
 .quota-note { font-size:22rpx; border-top:1rpx solid var(--line); padding-top:22rpx; }
 .account-menu { padding:0 26rpx; overflow:hidden; }
 button.menu-row { display:flex; align-items:center; justify-content:space-between; width:100%; min-height:112rpx;

@@ -46,6 +46,14 @@ class Settings(BaseSettings):
     DEBUG: bool = True
     API_PREFIX: str = "/api"
 
+    # Local speech runs in its own Python process and reuses downloaded MLX weights.
+    ASR_PYTHON: str = str(Path(__file__).resolve().parents[3] / "deploy/.local/asr/venv/bin/python")
+    ASR_MODEL_PATH: str = str(Path.home() / ".lmstudio/models/mlx-community/Qwen3-ASR-0.6B-8bit")
+    ASR_MAX_UPLOAD_MB: int = Field(default=8, ge=1, le=20)
+    ASR_MAX_AUDIO_SECONDS: int = Field(default=120, ge=5, le=300)
+    ASR_TIMEOUT: float = Field(default=90, ge=10, le=300)
+    MOCK_INTERVIEW_TIMEOUT: float = Field(default=150, ge=30, le=600)
+
     # 日志：text 便于人读，json 便于采集；级别过低会丢掉慢请求诊断信息。
     LOG_LEVEL: str = "INFO"
     LOG_JSON: bool = False
@@ -166,6 +174,42 @@ class Settings(BaseSettings):
     MIMO_BASE_URL: str = "https://api.xiaomimimo.com/v1"
     MIMO_OCR_MODEL: str = "mimo-v2.6-flash"
 
+    # 语音面试官朗读。qwen = 本机 MLX 模型（离线、跨设备音色一致但慢）；
+    # mimo = 云端 mimo-v2.5-tts；local = 不调用服务端，回退浏览器 speechSynthesis。
+    # 整段文本一次合成，韵律与段落停顿由模型自己处理，服务端不拼接静音。
+    TTS_PROVIDER: Literal["qwen", "mimo", "local"] = "qwen"
+    # 能力票据的 HMAC 密钥。留空时依次回退 MIMO_API_KEY、DATABASE_URL，
+    # 因此纯本地离线部署不需要额外配置密钥。
+    TTS_TICKET_SECRET: str = Field(default="", repr=False)
+    TTS_TICKET_TTL: int = Field(default=3600, ge=60, le=86400)
+    TTS_REQUESTS_PER_MINUTE: int = Field(default=60, ge=1, le=600)
+    TTS_REQUESTS_PER_DAY: int = Field(default=1000, ge=1, le=100000)
+    TTS_MAX_CONCURRENT_REQUESTS: int = Field(default=4, ge=1, le=32)
+
+    # Qwen3-TTS-12Hz-1.7B-CustomVoice-4bit（MLX）。完整模型需要两组文件：
+    # 根目录 model.safetensors + speech_tokenizer/ 子目录；LM Studio 只下前者。
+    # 预设音色默认使用分段解码、FP16 解码器且不加载克隆用编码器；与 ASR 共用租约。
+    QWEN_TTS_PYTHON: str = str(Path(__file__).resolve().parents[3] / "deploy/.local/asr/venv/bin/python")
+    QWEN_TTS_MODEL_PATH: str = str(
+        Path.home() / ".lmstudio/models/mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-4bit")
+    QWEN_TTS_VOICE: str = "uncle_fu"  # 默认值；前端音色选择器按会话覆盖
+    QWEN_TTS_INSTRUCTION: str = "用专业、自然、沉稳的中文面试官语气朗读，语速适中，吐字清楚。"
+    QWEN_TTS_LANG_CODE: str = "chinese"  # mlx-audio 默认 en，会把中文念成英文腔
+    QWEN_TTS_MAX_CHARS: int = Field(default=600, ge=50, le=2000)
+    QWEN_TTS_TIMEOUT: float = Field(default=300, ge=30, le=600)
+    QWEN_TTS_LOW_MEMORY: bool = True
+    QWEN_TTS_STREAMING_INTERVAL: float = Field(default=1.0, ge=.32, le=2.0)
+
+    # 云端朗读。MIMO_TTS_MODEL 留空时 TTS_PROVIDER=mimo 会自动降级到浏览器本机语音，
+    # 不影响同一把密钥的文档 OCR 与 RAGAS 评测。
+    MIMO_TTS_MODEL: str = "mimo-v2.5-tts"
+    MIMO_TTS_VOICE: str = "冰糖"  # 默认值；前端音色选择器按会话覆盖
+    MIMO_TTS_INSTRUCTION: str = (
+        "用专业、自然、沉稳的中文面试官语气朗读，语速适中，吐字清楚。"
+        "文本中的换行表示段落切换，段落之间自然停顿约半秒；不要读出换行或括号里的提示。")
+    MIMO_TTS_MAX_CHARS: int = Field(default=2000, ge=100, le=8000)
+    MIMO_TTS_TIMEOUT: float = Field(default=60.0, ge=10, le=180)
+
     # RAGAS 的回答、反思和指标评判可独立切换，不影响业务聊天与 Embedding。
     EVALUATION_LLM_PROVIDER: Literal["bailian", "mimo"] = "bailian"
     # 留空时，百炼使用 BAILIAN_CHAT_MODEL，小米使用 mimo-v2.6-flash。
@@ -179,6 +223,20 @@ class Settings(BaseSettings):
     # 换模型后维度必须与 Milvus Collection 的 dim 一致，否则需要重建 Collection。
     BAILIAN_EMBEDDING_MODEL: str = "qwen3.7-text-embedding"
     EMBEDDING_DIMENSION: int = 1024
+    EMBEDDING_PROVIDER: Literal['bailian', 'ollama'] = 'bailian'
+    OLLAMA_BASE_URL: str = 'http://127.0.0.1:11434'
+    OLLAMA_EMBEDDING_MODEL: str = 'qwen3-embedding:0.6b'
+    LOCAL_MODEL_TIMEOUT: float = Field(default=120, gt=0, le=600)
+    LOCAL_EMBED_BATCH_SIZE: int = Field(default=4, ge=1, le=32)
+    LOCAL_EMBED_KEEP_ALIVE: str = Field(default='5m', pattern=r'^(?:0|[1-9]\d*(?:ms|s|m|h))$')
+    LOCAL_INFERENCE_MAX_WAITERS: int = Field(default=16, ge=1, le=128)
+    LOCAL_INFERENCE_QUEUE_TIMEOUT: float = Field(default=30, ge=1, le=120)
+    LOCAL_INFERENCE_HANDOFF_TIMEOUT: float = Field(default=15, ge=1, le=60)
+    LOCAL_INFERENCE_KEEP_RETRIEVAL_WARM: bool = False
+    QWEN_RERANK_URL: str = 'http://127.0.0.1:8091'
+    QWEN_RERANK_MODEL: str = 'pdurugyan/qwen3-reranker-0.6b-q8_0:latest'
+    QWEN_RERANK_CHARS: int = Field(default=800, ge=128, le=4000)
+    QWEN_RERANK_IDLE_SECONDS: int = Field(default=300, ge=1, le=3600)
 
     MODEL_TIMEOUT: float = 60.0
     MODEL_MAX_RETRIES: int = 2
@@ -260,6 +318,7 @@ class Settings(BaseSettings):
 
     # BGE CrossEncoder 重排
     RERANKER_ENABLED: bool = True
+    RERANKER_PROVIDER: Literal['bge', 'qwen'] = 'bge'
     RERANKER_PRELOAD_ON_STARTUP: bool = False
     RERANKER_STARTUP_TIMEOUT: float = Field(default=120.0, gt=0, le=900)
     RERANKER_MAX_WAITERS: int = Field(default=8, ge=0, le=64)
@@ -353,6 +412,8 @@ class Settings(BaseSettings):
         # flash 版维度上限是 1024，与标准版不同。
         # 不在启动时拦住的话，要等到调用模型返回维度不符才会报错。
         if (
+                self.EMBEDDING_PROVIDER == 'bailian'
+                and
                 "flash" in self.BAILIAN_EMBEDDING_MODEL.lower()
                 and self.EMBEDDING_DIMENSION > 1024
         ):
@@ -362,6 +423,9 @@ class Settings(BaseSettings):
                 "如需更大维度请改用 qwen3.7-text-embedding，"
                 "并重建 Milvus Collection 以匹配新维度"
             )
+
+        if self.EMBEDDING_PROVIDER == 'ollama' and self.EMBEDDING_DIMENSION != 1024:
+            raise ValueError('当前本地 qwen3-embedding:0.6b 接入使用 1024 维，请重建匹配维度的索引')
 
         if self.MODEL_MAX_RETRIES < 0:
             raise ValueError(

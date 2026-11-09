@@ -1,8 +1,8 @@
-import { errorMessage, notifyError, request, uuid } from '../../services/api'
-import { requireSession } from '../../services/session'
-import { submitJob } from '../../services/jobs'
-import { roleTitle } from '../../services/presentation'
-import { Job, MatchReport, Run } from '../../services/types'
+import { errorMessage, notifyError, request, uuid } from '../../../services/api'
+import { requireSession } from '../../../services/session'
+import { submitJob } from '../../../services/jobs'
+import { roleTitle } from '../../../services/presentation'
+import { Job, MatchReport, Run } from '../../../services/types'
 interface Question {question:string;purpose:string;answer_points:string[]}
 interface LearningItem {skill:string;priority:string;reason:string;estimated_days:number;tasks:string[]}
 Page({
@@ -38,5 +38,5 @@ Page({
     try{const job=await submitJob('resume',{thread_id:this.data.runId,run_id:this.data.runId,human_feedback:this.data.feedback.trim()||null},id);this.setData({jobId:job.job_id,status:'running',message:'正在恢复任务',requestId:'',started:Date.now()});await this.refresh()}catch(error){notifyError(error)}finally{this.setData({submitting:false})}
   },
   async stop(){if(!this.data.jobId)return;try{await request('/mobile/jobs/'+this.data.jobId,'DELETE');wx.showToast({title:'已请求停止',icon:'none'});await this.refresh()}catch(error){notifyError(error)}},
-  plan(e:WechatMiniprogram.TouchEvent){wx.navigateTo({url:'/pages/plan/index?runId='+this.data.runId+'&kind='+String(e.currentTarget.dataset.kind)})},
+  plan(e:WechatMiniprogram.TouchEvent){wx.navigateTo({url:'/pkg-flow/pages/plan/index?runId='+this.data.runId+'&kind='+String(e.currentTarget.dataset.kind)})},
 })

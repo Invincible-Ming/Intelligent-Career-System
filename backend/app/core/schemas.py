@@ -126,6 +126,7 @@ class SearchResult(Schema):
     source: str = "dense"
     rrf_score: float | None = None
     rerank_score: float | None = None
+    reranker: Literal['bge', 'qwen'] | None = None
     chunk_metadata: dict | None = None
     parent_context: str | None = None
 
@@ -458,6 +459,7 @@ class RunResponse(Schema):
     run_id: uuid.UUID
     task_type: str
     status: str
+    display_title: str | None = None
     result: dict | None = None
     error_message: str | None = None
     input_data: dict | None = None

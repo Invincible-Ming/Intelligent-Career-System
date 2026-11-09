@@ -21,11 +21,16 @@ button.refresh-button { padding-right:0; width:90rpx; min-width:90rpx; max-width
 .file-type { flex:none; width:76rpx; height:88rpx; margin-top:2rpx; border:1rpx solid var(--line); border-radius:15rpx;
   background:var(--soft); color:var(--muted); display:flex; align-items:center; justify-content:center;
   font-size:21rpx; font-weight:600; letter-spacing:.2rpx; }
+.file-type--pdf    { color:var(--file-pdf);    background:var(--file-pdf-bg);    border-color:var(--file-pdf-bg); }
+.file-type--word   { color:var(--file-word);   background:var(--file-word-bg);   border-color:var(--file-word-bg); }
+.file-type--sheet  { color:var(--file-sheet);  background:var(--file-sheet-bg);  border-color:var(--file-sheet-bg); }
+.file-type--slides { color:var(--file-slides); background:var(--file-slides-bg); border-color:var(--file-slides-bg); }
+.file-type--image  { color:var(--file-image);  background:var(--file-image-bg);  border-color:var(--file-image-bg); }
 .file-name { font-size:28rpx; font-weight:550; line-height:1.5; word-break:break-all; display:-webkit-box;
   -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
 .file-meta { display:flex; align-items:center; gap:14rpx; flex-wrap:wrap; margin-top:10rpx; font-size:23rpx; color:var(--muted); }
 .file-status { padding:2rpx 10rpx; border:1rpx solid var(--line); border-radius:8rpx; font-size:21rpx; }
-.file-status.ready { color:var(--accent); }
+.file-status.ready { color:var(--accent); background:var(--file-ready-bg); border-color:var(--file-ready-bg); }
 .file-status.failed { color:var(--danger); }
 .file-time { color:var(--muted); font-size:22rpx; margin-top:6rpx; }
 .file-actions { display:flex; border-top:1rpx solid var(--line); padding:0 10rpx; }

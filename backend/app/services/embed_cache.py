@@ -54,9 +54,10 @@ class EmbedCache:
         )
 
     def key(self, text: str) -> str:
+        from app.services.local_models import embedding_identity
         fingerprint = json.dumps(
             {
-                "model": settings.BAILIAN_EMBEDDING_MODEL,
+                "model": embedding_identity(),
                 "dimension": settings.EMBEDDING_DIMENSION,
                 "text": text,
             },

@@ -12,7 +12,7 @@ export function checkResponse(status: number, data: unknown, auth = true): void 
   if (status >= 200 && status < 300) return
   if (status === 401 && auth) {
     clearSession()
-    wx.reLaunch({ url: '/pages/login/index' })
+    wx.reLaunch({ url: '/pkg-flow/pages/login/index' })
   }
   const detail = data && typeof data === 'object' ? (data as { detail?: unknown }).detail : null
   throw new ApiError(typeof detail === 'string' ? detail : status === 422 ? '请检查输入内容和长度' : '服务暂不可用，请稍后重试', status)

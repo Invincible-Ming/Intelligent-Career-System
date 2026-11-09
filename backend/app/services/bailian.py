@@ -5,7 +5,7 @@
     使用百炼 OpenAI 兼容接口。
 
 Embedding：
-    使用 DashScope SDK 调用 qwen3.7-text-embedding。
+    按 EMBEDDING_PROVIDER 调用本地 Ollama 或 DashScope。
 """
 
 from __future__ import annotations
@@ -414,7 +414,7 @@ class BailianService:
             texts: list[str],
     ) -> list[list[float]]:
         """
-        使用 qwen3.7-text-embedding 生成文本向量。
+        按配置生成文本向量。本地模式不调用百炼、不计云端 Token 积分。
 
         DashScope SDK 是同步接口，因此通过 asyncio.to_thread
         调用，避免阻塞 FastAPI 事件循环。
@@ -430,6 +430,10 @@ class BailianService:
 
         if not cleaned_texts:
             return []
+
+        if settings.EMBEDDING_PROVIDER == 'ollama':
+            from app.services.local_models import embed_local
+            return await embed_local(cleaned_texts)
 
         if not settings.DASHSCOPE_API_KEY:
             raise RuntimeError(
@@ -520,6 +524,8 @@ class BailianService:
                 "查询文本不能为空"
             )
 
+        if settings.EMBEDDING_PROVIDER == 'ollama':
+            query = 'Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: ' + query
         vectors = await self.embed([query])
         return vectors[0]
 

@@ -31,7 +31,10 @@ def render_plan_cards(kind, rows, *, rerun_scope="fragment"):
             continue
         with st.container(border=True):
             label, action = st.columns([5, 1], vertical_alignment="center")
-            label.write(role_title(plan.get("job_title") or plan.get("target_role")))
+            # /api/runs now resolves 公司 · 岗位 into display_title; fall back to
+            # the plan's own role name for runs saved before that existed.
+            label.write(row.get("display_title")
+                        or role_title(plan.get("job_title") or plan.get("target_role")))
             if row.get("created_at"):
                 label.caption(datetime.fromisoformat(row["created_at"]).astimezone(LOCAL_TZ).strftime("%Y/%m/%d %H:%M"))
             if action.button("查看方案", key=f"open_{kind}_{row['run_id']}", type="tertiary"):

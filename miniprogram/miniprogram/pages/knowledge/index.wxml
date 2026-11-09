@@ -31,7 +31,7 @@
     </view>
     <view wx:for="{{visibleDocuments}}" wx:key="id" class="card file-card">
       <view class="file-info row">
-        <view class="file-type">{{item.extension}}</view>
+        <view class="file-type {{item.typeClass}}">{{item.extension}}</view>
         <view class="grow">
           <view class="file-name">{{item.filename}}</view>
           <view class="file-meta"><text>{{item.label}}</text><text>{{item.visibility==='public'?'公共':'私有'}}</text><text class="file-status {{item.status}}">{{item.statusLabel}}</text></view>
@@ -63,7 +63,7 @@
     <view wx:if="{{publicLoading&&!publicDocuments.length}}" class="empty"><view class="loading-dot"/>正在查找公共资料</view>
     <view wx:elif="{{!publicLoading&&!error&&!publicDocuments.length}}" class="card empty">管理员暂未发布公共资料</view>
     <view wx:for="{{publicDocuments}}" wx:key="id" class="card file-card">
-      <view class="file-info row"><view class="file-type">{{item.extension}}</view><view class="grow"><view class="file-name">{{item.filename}}</view><view class="file-meta">公共资料</view></view></view>
+      <view class="file-info row"><view class="file-type {{item.typeClass}}">{{item.extension}}</view><view class="grow"><view class="file-name">{{item.filename}}</view><view class="file-meta">公共资料</view></view></view>
       <view class="file-actions"><button class="file-action" data-id="{{item.id}}" bindtap="preview">预览</button><button class="file-action" data-id="{{item.id}}" bindtap="downloadPublic">下载</button></view>
     </view>
     <view wx:if="{{publicPages>1}}" class="pagination">

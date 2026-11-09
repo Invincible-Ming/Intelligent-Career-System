@@ -12,10 +12,10 @@ import logging
 import math
 import time
 from collections import deque
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import torch
-from sentence_transformers import CrossEncoder
+if TYPE_CHECKING:
+    from sentence_transformers import CrossEncoder
 
 from app.core.config import settings
 from app.services.token_windows import make_rerank_pairs
@@ -93,6 +93,7 @@ class RerankerService:
 
     def choose_device(self) -> str:
         """选择推理设备，优先使用 MPS。"""
+        import torch
 
         configured = settings.RERANKER_DEVICE
 
@@ -164,6 +165,10 @@ class RerankerService:
     async def warm_up(self) -> dict:
         """Exercise serving batch sizes and near-limit inputs before traffic."""
         started = time.monotonic()
+        if settings.RERANKER_PROVIDER == 'qwen':
+            results = await self.rerank(query='什么是 RAG', results=[{'content': 'RAG 是检索增强生成'}], top_k=1)
+            return {'device': 'llama.cpp', 'dtype': 'Q8_0', 'duration_ms': (time.monotonic() - started) * 1000,
+                    'score': results[0]['score']}
         await self.load()
         query = '如何准备 AI 开发实习'
         tokenizer = self.model.tokenizer
@@ -197,6 +202,8 @@ class RerankerService:
             device: str,
     ) -> CrossEncoder:
         """同步加载模型。"""
+        import torch
+        from sentence_transformers import CrossEncoder
 
         # Keep the CPU fallback in FP32; load half weights directly on MPS
         # rather than first allocating an FP32 model on the GPU.
@@ -234,6 +241,18 @@ class RerankerService:
         await self._acquire_slot()
         handed_off = False
         try:
+            if settings.RERANKER_PROVIDER == 'qwen':
+                from app.services.local_models import rerank_qwen
+                # Remote native computation may outlive a disconnected HTTP caller.
+                async def local_inference():
+                    try:
+                        return await rerank_qwen(query, results, top_k)
+                    finally:
+                        self._release_slot()
+                task = asyncio.create_task(local_inference())
+                task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+                handed_off = True
+                return await asyncio.shield(task)
             await self.load()
             if self._closing:
                 raise RerankerBusy('重排服务正在关闭，请稍后重试', code='closing')
@@ -264,6 +283,7 @@ class RerankerService:
             # loaded, but cached intermediate allocations need not occupy the
             # unified memory of an 8GB Mac between requests.
             if self.device == 'mps':
+                import torch
                 try:
                     torch.mps.empty_cache()
                 except Exception as exc:
@@ -361,11 +381,13 @@ class RerankerService:
 
     async def switch_to_cpu(self) -> None:
         """释放当前模型并切换到 CPU。"""
+        import torch
 
+        old_device = self.device
         self.model = None
         self.device = None
 
-        if torch.backends.mps.is_available():
+        if old_device == 'mps':
             try:
                 torch.mps.empty_cache()
             except Exception as exc:
@@ -396,10 +418,12 @@ class RerankerService:
             except Exception as exc:
                 logger.debug('关闭时 BGE 加载失败（%s）', type(exc).__name__)
         self._load_task = None
+        old_device = self.device
         self.model = None
         self.device = None
 
-        if torch.backends.mps.is_available():
+        if old_device == 'mps':
+            import torch
             try:
                 torch.mps.empty_cache()
             except Exception as exc:

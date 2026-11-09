@@ -49,6 +49,10 @@ def token_hash(token):
 def rate_limit_message(key, ceiling, remaining):
     """Distinguish UI traffic from generation quotas without exposing internal bucket keys."""
     category = key.split(":", 1)[0]
+    if category == "speech-minute":
+        return f"朗读请求过于频繁（每分钟最多 {ceiling} 次），请在 {remaining} 秒后重试"
+    if category == "speech-day":
+        return f"今日朗读次数已达到上限（{ceiling} 次），请在配额重置后重试"
     if category == "api":
         return f"接口请求过于频繁（每分钟最多 {ceiling} 次），请在 {remaining} 秒后重试"
     if category == "generation-minute":

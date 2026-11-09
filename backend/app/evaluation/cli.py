@@ -30,6 +30,7 @@ from app.evaluation.metrics import ragas_metrics
 from app.evaluation.runner import EvaluationRunner
 from app.services.bailian import bailian_service
 from app.services.bm25_service import bm25_service
+from app.services.local_models import close_local_models
 from app.services.milvus_service import milvus_service
 from app.services.redis_pool import close_pool
 
@@ -210,6 +211,7 @@ async def run_evaluation(
         sys.exit(1)
     finally:
         await evaluation_llm.close()
+        await close_local_models()
         await bailian_service.close()
         await milvus_service.close()
         await close_pool()

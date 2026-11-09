@@ -363,7 +363,8 @@ class EvaluationRunner:
                 "thinking_enabled": False if evaluation_llm.provider == "mimo" else None,
                 "request_wall_timeout_seconds": settings.EVALUATION_LLM_REQUEST_TIMEOUT,
                 "answer_max_retries": settings.EVALUATION_LLM_MAX_RETRIES,
-                "embedding_model": settings.BAILIAN_EMBEDDING_MODEL,
+                "embedding_model": (settings.OLLAMA_EMBEDDING_MODEL if settings.EMBEDDING_PROVIDER == 'ollama'
+                                    else settings.BAILIAN_EMBEDDING_MODEL),
                 "metric_max_llm_calls_per_case": settings.EVALUATION_METRIC_MAX_CALLS,
                 "metric_max_retries_per_request": settings.EVALUATION_METRIC_MAX_RETRIES,
                 "answer_relevancy_strictness": 3,

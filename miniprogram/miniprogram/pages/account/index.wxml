@@ -9,7 +9,7 @@
   </view>
   <view class="card quota-card">
     <view class="row between"><view class="section-title">使用情况</view><text class="muted small">今日</text></view>
-    <view class="quota-grid"><view><view class="muted small">今日生成</view><view class="quota-value">{{usage.daily_used}}<text>{{isAdmin?' / 不限':' / '+usage.daily_limit}}</text></view></view><view class="quota-minute"><view class="muted small">本分钟生成</view><view class="quota-value">{{usage.minute_used}}<text>{{isAdmin?' / 不限':' / '+usage.minute_limit}}</text></view></view></view>
+    <view class="quota-grid"><view><view class="muted small">今日生成</view><view class="quota-value"><text class="quota-used">{{usage.daily_used}}</text><text>{{isAdmin?' / 不限':' / '+usage.daily_limit}}</text></view></view><view class="quota-minute"><view class="muted small">本分钟生成</view><view class="quota-value"><text class="quota-used">{{usage.minute_used}}</text><text>{{isAdmin?' / 不限':' / '+usage.minute_limit}}</text></view></view></view>
     <view class="muted small quota-note">每日额度于北京时间 08:00 更新</view>
   </view>
   <view class="card account-menu">

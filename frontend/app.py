@@ -13,8 +13,9 @@ UI 架构特点：
 from __future__ import annotations
 
 import os
-from contextlib import nullcontext
+
 from html import escape
+from urllib.parse import quote
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -24,6 +25,7 @@ from career_ui.credits import render_credit_account, render_credit_admin_page, r
 from career_ui.theme import apply_theme, preserve_drafts
 from career_ui.matching import render_match_history, render_match_setup
 from career_ui.preparation import render_interview_panel, render_learning_panel
+from career_ui.mock_interview import render_mock_interview_panel
 from career_ui.evaluation import render_evaluation_page
 from career_ui.chat import begin_chat, render_chat_history, render_chat_composer
 from career_ui.sidebar import render_chat_sidebar
@@ -87,7 +89,6 @@ from career_ui.render import (  # noqa: E402
     empty_state,
     match_progress_updates,
     match_stepper,
-    page_header,
     show_match_report,
 )
 from career_ui.session import (  # noqa: E402
@@ -433,6 +434,12 @@ except APIError as exc:
 
 def select_page(page: str):
     st.session_state.active_page = page
+    if st.query_params.get("page") != page:
+        st.query_params["page"] = page  # keeps the URL shareable
+
+
+def _toggle_rematch() -> None:
+    st.session_state["match_rematch_open"] = not st.session_state.get("match_rematch_open", False)
 
 
 def open_match_page():
@@ -440,31 +447,61 @@ def open_match_page():
     st.rerun(scope="app")
 
 
+def nav_links(pages: dict, active: str, *, cls: str, aria: str, glide: bool = False) -> str:
+    """Plain anchors: real URLs, and the selected state is fully ours to style.
+
+    With glide=True a single pill element is positioned behind the active link
+    and slides between items; the anchors themselves stay unstyled background-wise.
+    """
+    items = "".join(
+        f'<a class="nav-link{" is-active" if key == active else ""}" href="?page={quote(key)}"'
+        + (' aria-current="page"' if key == active else "")
+        + f">{escape(label)}</a>"
+        for key, label in pages.items())
+    pill = '<span class="nav-glide" aria-hidden="true"></span>' if glide else ""
+    return f'<nav class="{cls}" aria-label="{escape(aria)}">{pill}{items}</nav>'
+
+
 def career_navigation(page: str):
     with st.container(key="career_navigation"):
-        for column, (destination, label) in zip(st.columns(3, gap="small"),
-                (("match", "岗位匹配"), ("interview", "面试准备"), ("learning", "学习计划")), strict=True):
-            column.button(label, key=f"career_{destination}", type="primary" if destination == page else "tertiary",
-                          use_container_width=True, on_click=select_page, args=(destination,))
+        st.html(nav_links({"match": "岗位匹配", "interview": "面试准备", "learning": "学习计划"},
+                          page, cls="career-tabs", aria="求职模块"))
+
+
+def career_header(page: str, title: str):
+    """Page title and module tabs on one row; no eyebrow/description layer."""
+    navigation = nav_links({"match": "岗位匹配", "interview": "面试准备", "learning": "学习计划"},
+                           page, cls="career-tabs", aria="求职模块")
+    st.html(f'<header class="career-page-header"><h1>{escape(title)}</h1>{navigation}</header>')
 
 
 def report_next_actions():
-    next_interview, next_learning, _ = st.columns([1, 1.25, 3])
-    if next_interview.button("准备面试", key="report_to_interview", type="primary", use_container_width=True):
-        select_page("interview")
-        st.rerun()
-    if next_learning.button("制定学习计划", key="report_to_learning", use_container_width=True):
-        select_page("learning")
-        st.rerun()
+    """Two entry cards instead of two buttons: each states what you get."""
+    cards = (
+        ("interview", "准备面试", "针对这个岗位模拟真实面试，练习表达与追问",
+         ":material/mic:", "interview"),
+        ("learning", "制定学习计划", "按能力缺口安排每周学习内容与交付物",
+         ":material/menu_book:", "learning"),
+    )
+    columns = st.columns(2, gap="medium")
+    for column, (key, title, description, icon, target) in zip(columns, cards, strict=True):
+        with column, st.container(border=True, key=f"match_next_{key}"):
+            st.html(f'<div class="match-next-title">{title}</div>'
+                    f'<div class="match-next-desc">{description}</div>')
+            if st.button("开始", key=f"match_next_btn_{key}", type="secondary",
+                         icon=icon, use_container_width=True):
+                select_page(target)
+                st.rerun()
 
 
 
 def report_menu():
+    """One action does not deserve a menu — expose the delete button directly."""
     current_run_id = st.session_state.get("match_run_id")
     if current_run_id:
-        with st.popover("", icon=":material/more_horiz:"):
-            if st.button("删除本次匹配", key="delete-current-match", type="tertiary"):
-                _confirm_delete_match_run(str(current_run_id), "当前匹配报告")
+        if st.button("删除", key="delete-current-match", type="secondary",
+                     icon=":material/delete:", use_container_width=True):
+            _confirm_delete_match_run(str(current_run_id), "当前匹配报告")
 
 
 def start_new_chat():
@@ -527,10 +564,16 @@ if is_admin and not ima_mode:
     page_options["evaluation"] = "评测"
 if is_admin:
     page_options["credit_admin"] = "积分管理"
+# Read the address first: apply_page_link() may strip it, but we write it back
+# below so every page stays addressable (?page=interview) and back/forward works.
+_url_page = st.query_params.get("page")
 apply_page_link(page_options)
-active_page = st.session_state.active_page
+active_page = _url_page if _url_page in page_options else st.session_state.active_page
 if active_page not in page_options:
-    active_page = st.session_state.active_page = "chat"
+    active_page = "chat"
+st.session_state.active_page = active_page
+if st.query_params.get("page") != active_page:
+    st.query_params["page"] = active_page
 
 # 页面级侧边栏：仅智能对话显示（会话列表/账户区都在侧边栏），其余页面整栏隐藏。
 if active_page != "chat":
@@ -551,13 +594,8 @@ with navigation_area.container():
                     navigation_pages["evaluation"] = "评测"
                 navigation_active = "match" if active_page in ("interview", "learning") else (
                     "credits" if active_page == "credit_admin" else active_page)
-                for column, (page, label) in zip(st.columns(len(navigation_pages), gap="small"), navigation_pages.items(), strict=False):
-                    with column:
-                        st.button(
-                            label, key=f"nav_{page}", use_container_width=True,
-                            type="primary" if navigation_active == page else "tertiary",
-                            on_click=select_page, args=(page,),
-                        )
+                st.html(nav_links(navigation_pages, navigation_active, cls="app-nav",
+                              aria="主导航"))
         with account_column:
             account_area = st.empty()
 
@@ -632,8 +670,7 @@ with private_area.container():
             st.toast("请输入一个具体问题")
         if not st.session_state.chat_messages and not st.session_state.conversation_id:
             username = escape(st.session_state.auth_user['username'])
-            st.html(f'<div class="chat-welcome"><div class="welcome-kicker">{NAME} · 你的求职搭子</div>'
-                    f'<h1>你好，{username}</h1><p>{TAGLINE}</p></div>')
+            st.html(f'<div class="chat-welcome"><h1>你好，{username}</h1><p>{TAGLINE}</p></div>')
         # The history renderer owns its keyed container and viewport guard.
         render_chat_history()
 
@@ -649,8 +686,7 @@ with private_area.container():
     # ----------------------------------------------------------------------
 
     if active_page == "match":
-        career_navigation("match")
-        page_header("求职准备", "读懂岗位，也看见自己的优势。", eyebrow="你的求职准备")
+        career_header("match", "求职准备")
         step_area = st.empty()
         step_area.html(match_stepper(3 if st.session_state.get("match_report") or st.session_state.get("match_paused") else 1))
         delete_notice = st.session_state.pop("match_delete_notice", None)
@@ -675,11 +711,13 @@ with private_area.container():
             st.button("前往知识库", key="match_open_knowledge", on_click=select_page, args=("knowledge",))
         else:
             has_report = bool(st.session_state.get("match_report") or st.session_state.get("match_paused"))
-            with st.expander("重新匹配") if has_report else nullcontext():
+            if not has_report:
                 render_match_setup(resume_documents=resume_documents, job_documents=job_documents,
                                    ready_documents=ready_documents,
                                    on_run=lambda **values: _run_match_flow(**values, step_area=step_area),
                                    on_switch=_switch_to_direct_jd_input, step_area=step_area)
+            # The form moves under the report once a report exists; see the
+            # "重新匹配" action in the report heading.
 
         # ==================================================================
         # 人机协同 (Human-in-the-loop) 交互卡片
@@ -804,8 +842,27 @@ with private_area.container():
         # 渲染匹配完成的报告
         match_report = st.session_state.get("match_report")
         if match_report and not st.session_state.get("match_paused"):
-            st.divider()
-            show_match_report(match_report, actions=report_next_actions, menu=report_menu)
+            # No divider here: the gap from the page title must match the
+            # setup state, where the card follows the heading directly.
+            show_match_report(
+                match_report,
+                actions=report_next_actions,
+                menu=report_menu,
+                on_rematch=lambda: st.button(
+                    "重新匹配", key="match_rematch_toggle", type="secondary",
+                    icon=":material/restart_alt:", use_container_width=True,
+                    help="换一份简历或岗位要求，重新分析一次",
+                    on_click=_toggle_rematch,
+                ),
+            )
+            if st.session_state.get("match_rematch_open"):
+                with st.container(key="match_rematch_panel"):
+                    render_match_setup(
+                        resume_documents=resume_documents, job_documents=job_documents,
+                        ready_documents=ready_documents,
+                        on_run=lambda **values: _run_match_flow(**values, step_area=step_area),
+                        on_switch=_switch_to_direct_jd_input, step_area=step_area,
+                    )
         render_match_history(history_runs, all_documents, on_delete=_confirm_delete_match_run)
         render_match_strategy(st.session_state.auth_user)
 
@@ -821,18 +878,20 @@ with private_area.container():
     # ----------------------------------------------------------------------
 
     if active_page == "interview":
-        career_navigation("interview")
-        page_header("面试准备", "练好关键问题，带着底气去面试。", eyebrow="基于你的岗位匹配报告")
-
-        render_interview_panel(open_match=open_match_page)
+        career_header("interview", "面试准备")
+        with st.container(key="interview_tabs"):
+            practice_tab, questions_tab = st.tabs(["模拟面试", "面试题库"])
+        with practice_tab:
+            render_mock_interview_panel()
+        with questions_tab:
+            render_interview_panel(open_match=open_match_page)
 
     # ----------------------------------------------------------------------
     # 5. 学习计划页面
     # ----------------------------------------------------------------------
 
     if active_page == "learning":
-        career_navigation("learning")
-        page_header("学习计划", "把能力差距，拆成每周能完成的小目标。", eyebrow="基于你的岗位匹配报告")
+        career_header("learning", "学习计划")
 
         render_learning_panel(open_match=open_match_page)
 

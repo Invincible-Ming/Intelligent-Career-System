@@ -46,6 +46,21 @@ class StartError(RuntimeError):
     pass
 
 
+def reranker_ready(base, model):
+    key = ROOT / 'deploy/.local/qwen_reranker.key'
+    if not key.is_file():
+        return False
+    status, body = fetch(base.rstrip('/') + '/models', headers={
+        'Authorization': 'Bearer ' + key.read_text().strip()})
+    if status != 200:
+        return False
+    try:
+        return any(row.get('id') == model and isinstance(row.get('status'), dict)
+                   for row in json.loads(body).get('data', []))
+    except (ValueError, AttributeError):
+        return False
+
+
 def say(message):
     print(message, flush=True)
 
@@ -316,7 +331,14 @@ class Stack:
         if not self.docker_ready():
             say("启动 Docker Desktop，首次启动可能需要等待…")
             self.run(["docker", "desktop", "start", "--timeout", str(self.timeout)], "启动 Docker Desktop")
-            self.wait(self.docker_ready, "Docker 引擎")
+            try:
+                self.wait(self.docker_ready, "Docker 引擎", timeout=45)
+            except StartError:
+                raise StartError(
+                    "Docker Desktop 界面仍在但引擎未运行（常见于引擎进程被强制结束）。"
+                    "请在菜单栏彻底退出 Docker Desktop 再重新打开，"
+                    "确认 docker info 正常后重试 ./start.sh start"
+                ) from None
         for name in ("career-postgres", "career-minio"):
             result = subprocess.run(["docker", "container", "inspect", name],
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -423,6 +445,103 @@ class Stack:
         self.wait(found, "cpolar 公网隧道（请确认 cpolar 账号已配置）", service="tunnel", timeout=90)
         return self.state["public_url"]
 
+    def wait_port_free(self, port, timeout=8.0):
+        deadline = time.monotonic() + timeout
+        while port_open(port) and time.monotonic() < deadline:
+            time.sleep(.1)
+
+    def force_free_port(self, port):
+        """Release a port held by a stray Streamlit process.
+
+        Only LISTEN sockets are considered. A bare `lsof -ti tcp:PORT` also
+        lists clients attached to that port (Docker Desktop's port forwarder,
+        browsers, health checks); killing those can take down the whole Docker
+        engine and leave every docker command unusable.
+        """
+        if not port_open(port):
+            return
+        try:
+            result = subprocess.run(
+                ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
+                capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            return
+        pids = []
+        for value in result.stdout.split():
+            if not value.isdigit():
+                continue
+            pid = int(value)
+            try:
+                args = subprocess.run(["ps", "-p", str(pid), "-o", "args="],
+                                      capture_output=True, text=True, timeout=3).stdout.lower()
+            except (OSError, subprocess.SubprocessError):
+                args = ""
+            if "streamlit" in args or "app.py" in args:
+                pids.append(pid)
+            else:
+                say(f"跳过占用 {port} 的非前端进程 {pid}，不做强制结束")
+        if not pids:
+            say(f"{port} 被非 Streamlit 进程占用，未自动结束；请在原终端手动停止后重试")
+            return
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGTERM)
+                say(f"结束占用 {port} 的前端进程 {pid}")
+            except (ProcessLookupError, PermissionError):
+                continue
+        self.wait_port_free(port, timeout=6)
+        if port_open(port):
+            for pid in pids:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    continue
+            self.wait_port_free(port, timeout=4)
+
+    def start_frontend(self):
+        """Start Streamlit alone; shared by start() and reload."""
+        self.wait_port_free(8501)
+        frontend_env = os.environ.copy()
+        frontend_env.update(API_BASE_URL="http://127.0.0.1:8000", BROWSER_API_BASE_URL="auto")
+        bypass = frontend_env.get("NO_PROXY") or frontend_env.get("no_proxy") or ""
+        frontend_env["NO_PROXY"] = ",".join(filter(None, (bypass, "localhost", "127.0.0.1", "::1")))
+        self.ensure("frontend", [sys.executable, "-m", "streamlit", "run", "app.py", "--server.address",
+                                  "127.0.0.1", "--server.port", "8501", "--server.headless", "true",
+                                  "--browser.gatherUsageStats", "false"], ROOT / "frontend",
+                    lambda: ready_http("http://127.0.0.1:8501/_stcore/health"), lambda: port_open(8501),
+                    frontend_env)
+
+    def start_local_models(self, config):
+        """Lightweight model services; weights load only inside scheduled calls."""
+        embedding = config.get('EMBEDDING_PROVIDER', 'bailian') == 'ollama'
+        rerank = (config.get('RERANKER_PROVIDER', 'bge') == 'qwen'
+                  and str(config.get('RERANKER_ENABLED', 'true')).lower() not in ('false', '0', 'no'))
+        if not embedding and not rerank:
+            return
+        base = config.get('OLLAMA_BASE_URL') or 'http://127.0.0.1:11434'
+        parts = urlsplit(base)
+        if parts.hostname not in ('localhost', '127.0.0.1'):
+            raise StartError('本地模型调度要求 Ollama 使用本机回环地址')
+        executable = shutil.which('ollama')
+        if not executable:
+            raise StartError('找不到 ollama，请先安装本地模型运行时')
+        self.ensure('ollama', [executable, 'serve'], ROOT,
+                    lambda: fetch(base.rstrip('/') + '/api/version')[0] == 200,
+                    lambda: port_open(parts.port or 11434))
+        if rerank:
+            url = config.get('QWEN_RERANK_URL') or 'http://127.0.0.1:8091'
+            port = urlsplit(url).port or 8091
+            # Resolve argv first, then spawn the final native binary. The
+            # launcher can validate a stable command identity without relaxing
+            # PID ownership checks for a Python -> exec() transition.
+            result = subprocess.run([sys.executable, 'scripts/local_reranker.py', '--print-command'],
+                                    cwd=ROOT / 'backend', capture_output=True, text=True, timeout=30)
+            if result.returncode:
+                raise StartError('准备本地重排服务失败，请检查 llama.cpp 和本地模型文件')
+            command = json.loads(result.stdout)
+            self.ensure('qwen_reranker', command, ROOT / 'backend',
+                        lambda: reranker_ready(url, 'career-qwen-reranker'), lambda: port_open(port))
+
     def start(self, local_only=False):
         if not (ROOT / "backend/.env").is_file():
             raise StartError("backend/.env 不存在，请先完成后端配置")
@@ -432,6 +551,7 @@ class Stack:
                 raise StartError(f"当前 Python 缺少 {module}，请使用 career-agent 环境或设置 CAREER_PYTHON")
         self.prepare_docker()
         config = dotenv_values(ROOT / "backend/.env")
+        self.start_local_models(config)
         runner_socket = Path(config.get("SANDBOX_RUNNER_SOCKET") or ROOT / "deploy/.local/sandbox.sock")
         runner_env = os.environ.copy()
         runner_env["SANDBOX_RUNNER_SOCKET"] = str(runner_socket)
@@ -440,14 +560,7 @@ class Stack:
                 runner_env[name] = config[name]
         self.ensure("sandbox", [sys.executable, str(ROOT / "deploy/sandbox/start.py")], ROOT,
                     lambda: runner_ready(runner_socket), lambda: runner_connected(runner_socket), runner_env)
-        frontend_env = os.environ.copy()
-        frontend_env.update(API_BASE_URL="http://127.0.0.1:8000", BROWSER_API_BASE_URL="auto")
-        bypass = frontend_env.get("NO_PROXY") or frontend_env.get("no_proxy") or ""
-        frontend_env["NO_PROXY"] = ",".join(filter(None, (bypass, "localhost", "127.0.0.1", "::1")))
-        self.ensure("frontend", [sys.executable, "-m", "streamlit", "run", "app.py", "--server.address",
-                                  "127.0.0.1", "--server.port", "8501", "--server.headless", "true",
-                                  "--browser.gatherUsageStats", "false"], ROOT / "frontend",
-                    lambda: ready_http("http://127.0.0.1:8501/_stcore/health"), lambda: port_open(8501), frontend_env)
+        self.start_frontend()
         self.wait(lambda: ready_http("http://127.0.0.1:8080/_stcore/health"), "网关转发")
         if local_only:
             self.stop_service("tunnel")
@@ -500,22 +613,37 @@ class Stack:
                         lambda: False)
 
     def stop(self, containers=False):
-        for name in ("tunnel", "frontend", "document_parse_worker", "document_index_worker", "document_worker", "backend", "sandbox"):
+        for name in ("tunnel", "frontend", "document_parse_worker", "document_index_worker", "document_worker", "backend", "sandbox", "qwen_reranker", "ollama"):
             self.stop_service(name)
         self.state.pop("ready_at", None)
         self.save()
         if containers:
+            if not self.docker_ready():
+                say("Docker 引擎未运行，容器状态无法确认，未执行停止；"
+                    "请彻底退出并重新打开 Docker Desktop 后重试 ./start.sh stop --containers")
+                return
+            stopped, failed = [], []
             for name in CONTAINERS:
                 exists = subprocess.run(["docker", "container", "inspect", name],
                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                if exists.returncode == 0:
-                    self.run(["docker", "stop", name], f"停止 {name}")
-            say("项目容器已停止，数据卷保留")
+                if exists.returncode:
+                    continue
+                try:
+                    result = subprocess.run(["docker", "stop", name],
+                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                            timeout=60)
+                except subprocess.TimeoutExpired:
+                    failed.append(name)
+                    continue
+                (stopped if result.returncode == 0 else failed).append(name)
+            say(f"项目容器已停止 {len(stopped)} 个，数据卷保留")
+            if failed:
+                say("停止失败：" + ", ".join(failed))
         else:
             say("脚本管理的进程已停止，Docker 容器保留运行")
 
     def status(self):
-        for name in ("sandbox", "backend", "document_parse_worker", "document_index_worker", "frontend", "tunnel"):
+        for name in ("sandbox", "backend", "document_parse_worker", "document_index_worker", "frontend", "tunnel", "qwen_reranker", "ollama"):
             record = self.state["services"].get(name)
             value = "运行中" if owned_alive(record) else "未运行"
             if record and not record.get("managed"):
@@ -531,7 +659,7 @@ def main(argv=None):
     if not values or values[0].startswith("-"):
         values.insert(0, "start")
     parser = argparse.ArgumentParser(description="智能求职系统本地一键启动/停止")
-    parser.add_argument("action", choices=("start", "stop", "status", "restart"))
+    parser.add_argument("action", choices=("start", "stop", "status", "restart", "reload"))
     parser.add_argument("--local", action="store_true", help="仅本地启动，关闭脚本管理的公网隧道")
     parser.add_argument("--containers", action="store_true", help="stop 时也停止项目 Docker 容器，保留数据卷")
     args = parser.parse_args(values)
@@ -547,6 +675,12 @@ def main(argv=None):
                 stack.status()
             elif args.action == "stop":
                 stack.stop(args.containers)
+            elif args.action == "reload":
+                # Frontend only: no Docker, no backend, no tunnel.
+                stack.stop_service("frontend")
+                stack.force_free_port(8501)
+                stack.start_frontend()
+                say("前端已重新加载 · http://127.0.0.1:8501")
             else:
                 if args.action == "restart":
                     stack.stop()

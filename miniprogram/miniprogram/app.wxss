@@ -1,15 +1,28 @@
 page {
   --bg:#f6f7f8; --surface:#ffffff; --soft:#eef0f2; --text:#202326;
-  --muted:#737982; --line:#e5e7ea; --accent:#315e4e; --on-accent:#ffffff;
+  --muted:#737982; --line:#e5e7ea; --accent:#31594c; --on-accent:#ffffff;
   --danger:#b34740; --shadow:0 4rpx 20rpx rgba(25,32,42,.035);
+  /* File-type accents. Mirrors the web app's classification colors. */
+  --file-pdf:#b64a45;    --file-pdf-bg:#f8eeec;
+  --file-word:#4773ae;   --file-word-bg:#ecf1f8;
+  --file-sheet:#438165;  --file-sheet-bg:#eaf3ee;
+  --file-slides:#ad7443; --file-slides-bg:#f8f0e8;
+  --file-image:#81659d;  --file-image-bg:#f1ecf6;
+  --file-ready-bg:#edf4ef;
   background:var(--bg); color:var(--text);
   font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;
   font-size:28rpx; line-height:1.6;
 }
 @media (prefers-color-scheme:dark) {
   page { --bg:#191a1c; --surface:#242628; --soft:#2d3033; --text:#eff0f2;
-    --muted:#a5abb2; --line:#363a3e; --accent:#abd0ba; --on-accent:#172a20;
-    --danger:#f0a19a; --shadow:none; }
+    --muted:#a5abb2; --line:#363a3e; --accent:#a3c8b3; --on-accent:#172a20;
+    --danger:#f0a19a; --shadow:none;
+    --file-pdf:#e6a29c;    --file-pdf-bg:#3a2927;
+    --file-word:#98b7df;   --file-word-bg:#252e3a;
+    --file-sheet:#a3ccb6;  --file-sheet-bg:#26352c;
+    --file-slides:#dfb58d; --file-slides-bg:#383026;
+    --file-image:#c8b3df;  --file-image-bg:#302a38;
+    --file-ready-bg:#293a2f; }
   .brand-image { filter:invert(1) hue-rotate(180deg); }
 }
 view,button,input,textarea,text,scroll-view { box-sizing:border-box; }
@@ -22,7 +35,7 @@ button.primary[disabled] { opacity:.5; }
 button.quiet { background:transparent; padding:20rpx 18rpx; }
 button.danger { color:var(--danger); }
 .tap { opacity:.65; }
-.page { padding:28rpx 32rpx calc(36rpx + env(safe-area-inset-bottom)); }
+.page { padding:28rpx 32rpx calc(120rpx + env(safe-area-inset-bottom)); }
 .page-header { margin:4rpx 0 28rpx; }
 .title { font-size:44rpx; line-height:1.3; letter-spacing:-1rpx; font-weight:650; margin:0 0 12rpx; overflow-wrap:break-word; }
 .subtitle,.muted { color:var(--muted); }

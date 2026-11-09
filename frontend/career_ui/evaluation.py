@@ -28,7 +28,7 @@ def _close_report():
 
 @st.fragment
 def render_evaluation_page():
-    page_header("检索评测", "比较不同检索方案，衡量回答质量与证据支持程度。", eyebrow="管理员工作台")
+    page_header("检索评测", eyebrow="管理员工作台")
     with st.expander("评测范围与运行说明"):
         st.caption("仅检索当前账号的就绪文档；各配置复用同一批文档和现有切块，切块参数变化需先建立对应索引。")
 

@@ -49,6 +49,7 @@ from app.api.auth_api import router as auth_router
 from app.api.chat_api import router as chat_router
 from app.api.credits_api import router as credits_router
 from app.api.mobile_api import router as mobile_router
+from app.api.mock_interview_api import router as mock_interview_router
 from app.api.public_pages import router as public_pages_router
 from app.core.access_log import AccessLogMiddleware
 from app.core.config import settings
@@ -67,6 +68,7 @@ from app.services.embed_cache import embed_cache
 from app.services.experiment_store import experiment_store
 from app.services.ima_service import ImaUnavailable, ima_service
 from app.services.knowledge_index import knowledge_index_service
+from app.services.local_models import close_local_models
 from app.services.mcp_tools import mcp_service
 from app.services.milvus_service import milvus_service
 from app.services.minio_service import minio_service
@@ -137,23 +139,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     app.state.startup_errors = []
     app.state.reranker_warmup = None
-    # Warm the one per-process model before opening pools or background jobs.
-    # Failed required warmup must never announce a ready but still-cold API.
-    if (settings.KNOWLEDGE_PROVIDER in ('milvus', 'subscription', 'credits')
-            and settings.RERANKER_ENABLED and settings.RERANKER_PRELOAD_ON_STARTUP):
-        logger.info('正在启动预热 BGE：加载权重并执行一次本地推理，完成后开放 API…')
-        try:
-            async with asyncio.timeout(settings.RERANKER_STARTUP_TIMEOUT):
-                app.state.reranker_warmup = await reranker_service.warm_up()
-        except BaseException as exc:
-            await reranker_service.close()
-            if not isinstance(exc, Exception):
-                raise
-            logger.error('BGE 启动预热失败（%s），本次启动已停止', type(exc).__name__)
-            raise RuntimeError('BGE 启动预热失败，请检查模型路径、内存、设备或启动超时配置') from None
-        logger.info('✓ BGE 启动预热完成：device=%s dtype=%s，用时 %.1f 秒',
-                    app.state.reranker_warmup['device'], app.state.reranker_warmup['dtype'],
-                    app.state.reranker_warmup['duration_ms'] / 1000)
     # 先预热共享池：冷启动时池内无连接，并发建连会触发
     # TimeoutError 并产生大量无谓的「缓存不可用」告警。
     await warm_up_redis_pool()
@@ -193,6 +178,24 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         error_msg = f"PostgreSQL 初始化失败: {exc}"
         app.state.startup_errors.append(error_msg)
         logger.error(f"✗ {error_msg}")
+
+    # Qwen warmup uses the shared DB-backed scheduler; create its tables first.
+    # Required warmup still finishes before the API accepts requests.
+    if (settings.KNOWLEDGE_PROVIDER in ('milvus', 'subscription', 'credits')
+            and settings.RERANKER_ENABLED and settings.RERANKER_PRELOAD_ON_STARTUP):
+        logger.info('正在启动预热 本地重排模型：加载权重并执行一次本地推理，完成后开放 API…')
+        try:
+            async with asyncio.timeout(settings.RERANKER_STARTUP_TIMEOUT):
+                app.state.reranker_warmup = await reranker_service.warm_up()
+        except BaseException as exc:
+            await reranker_service.close()
+            if not isinstance(exc, Exception):
+                raise
+            logger.error('本地重排模型 启动预热失败（%s），本次启动已停止', type(exc).__name__)
+            raise RuntimeError('本地重排模型 启动预热失败，请检查模型路径、内存、设备或启动超时配置') from None
+        logger.info('✓ 本地重排模型 启动预热完成：device=%s dtype=%s，用时 %.1f 秒',
+                    app.state.reranker_warmup['device'], app.state.reranker_warmup['dtype'],
+                    app.state.reranker_warmup['duration_ms'] / 1000)
 
     # 2. 初始化 LangGraph 状态持久化表 (Checkpoints)
     try:
@@ -307,6 +310,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await mcp_service.close()
     await reranker_service.close()
     await evaluation_llm.close()
+    await close_local_models()
     await bailian_service.close()
     await embed_cache.close()
     await experiment_store.close()
@@ -383,6 +387,7 @@ app.include_router(auth_router, prefix=settings.API_PREFIX)
 app.include_router(credits_router, prefix=settings.API_PREFIX)
 app.include_router(public_pages_router)
 app.include_router(mobile_router, prefix=settings.API_PREFIX)
+app.include_router(mock_interview_router, prefix=settings.API_PREFIX)
 
 # ----------------------------------------------------------------------
 # 路由注册 - 按模块分组

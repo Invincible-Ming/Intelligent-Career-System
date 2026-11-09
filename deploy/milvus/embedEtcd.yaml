@@ -1,0 +1,6 @@
+# 内嵌 etcd 的元数据与本地向量文件一起持久化到 /var/lib/milvus。
+listen-client-urls: http://127.0.0.1:2379
+advertise-client-urls: http://127.0.0.1:2379
+quota-backend-bytes: 4294967296
+auto-compaction-mode: revision
+auto-compaction-retention: "1000"

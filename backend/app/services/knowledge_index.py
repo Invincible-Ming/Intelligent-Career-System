@@ -61,8 +61,9 @@ class KnowledgeIndexService:
         self._bm25_locks = weakref.WeakValueDictionary()
 
     def signature(self):
+        from app.services.local_models import embedding_identity
         # Immutable document IDs identify the persisted chunks. Model/collection changes invalidate indexes.
-        config = ["subscription-index-v1", settings.BAILIAN_BASE_URL, settings.BAILIAN_EMBEDDING_MODEL,
+        config = ["subscription-index-v1", *embedding_identity(),
                   settings.EMBEDDING_DIMENSION, milvus_service.collection]
         return hashlib.sha256(json.dumps(config).encode()).hexdigest()
 

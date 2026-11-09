@@ -1,15 +1,9 @@
 {
   "pages": [
     "pages/chat/index",
-    "pages/login/index",
     "pages/knowledge/index",
-    "pages/job-description/index",
     "pages/match/index",
-    "pages/task/index",
-    "pages/plan/index",
-    "pages/document/index",
-    "pages/account/index",
-    "pages/credit-admin/index"
+    "pages/account/index"
   ],
   "window": {
     "navigationBarTitleText": "简面职说",
@@ -59,5 +53,33 @@
     "request": 120000,
     "uploadFile": 120000,
     "downloadFile": 120000
+  },
+  "subpackages": [
+    {
+      "root": "pkg-flow",
+      "name": "pkg-flow",
+      "pages": [
+        "pages/login/index",
+        "pages/job-description/index",
+        "pages/task/index",
+        "pages/plan/index",
+        "pages/document/index"
+      ]
+    },
+    {
+      "root": "pkg-admin",
+      "name": "pkg-admin",
+      "pages": [
+        "pages/credit-admin/index"
+      ]
+    }
+  ],
+  "preloadRule": {
+    "pages/chat/index": {
+      "network": "all",
+      "packages": [
+        "pkg-flow"
+      ]
+    }
   }
 }

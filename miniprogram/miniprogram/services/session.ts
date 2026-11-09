@@ -17,6 +17,6 @@ export function clearSession(): void { wx.removeStorageSync(STORAGE); wx.removeS
 export function requireSession(): boolean {
   if (session()) return true
   const pages = getCurrentPages()
-  if (pages.length && pages[pages.length - 1].route !== 'pages/login/index') wx.reLaunch({ url: '/pages/login/index' })
+  if (pages.length && pages[pages.length - 1].route !== 'pkg-flow/pages/login/index') wx.reLaunch({ url: '/pkg-flow/pages/login/index' })
   return false
 }

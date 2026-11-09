@@ -1,8 +1,8 @@
-import { errorMessage, request } from '../../services/api'
-import { grantCredits } from '../../services/credit-admin'
-import { requireSession } from '../../services/session'
-import { dateLabel } from '../../services/presentation'
-import { CreditAdminUser, CreditEntry } from '../../services/types'
+import { errorMessage, request } from '../../../services/api'
+import { grantCredits } from '../../../services/credit-admin'
+import { requireSession } from '../../../services/session'
+import { dateLabel } from '../../../services/presentation'
+import { CreditAdminUser, CreditEntry } from '../../../services/types'
 
 Page({
   _usersEpoch:0,_historyEpoch:0,_loaded:false,

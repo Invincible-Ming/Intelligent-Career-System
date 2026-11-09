@@ -574,6 +574,33 @@ def render_document_card(document, *, bulk_mode):
                     return True
 
 
+KNOWLEDGE_VIEWS = {"files": "我的文件", "public": "公共资料", "search": "知识检索"}
+
+
+@st.fragment
+def _knowledge_view_body(ima_mode: bool, queued_indexing: bool) -> None:
+    """Switcher and panel share one fragment, so switching repaints this block
+    only — the page header and navigation stay put."""
+    view = st.session_state.get("knowledge_view", "files")
+    if view not in KNOWLEDGE_VIEWS:
+        view = "files"
+    with st.container(key="knowledge_view_switch", horizontal=True, gap="small",
+                      vertical_alignment="center"):
+        for key, label in KNOWLEDGE_VIEWS.items():
+            if st.button(label, key=f"knowledge_view_{key}",
+                         type="secondary" if view == key else "tertiary"):
+                st.session_state["knowledge_view"] = key
+                st.rerun(scope="fragment")
+    if view == "search":
+        with st.container(key="knowledge_search_panel"):
+            render_search(ima_mode=ima_mode, queued_indexing=queued_indexing)
+    elif view == "public":
+        render_public_library()
+    else:
+        with st.container(key="knowledge_files_panel"):
+            st.session_state["knowledge_modal_opened"] = render_document_list(ima_mode=ima_mode)
+
+
 @st.fragment
 def render_knowledge_page(user, *, queued_indexing):
     # 弹窗由页面顶层渲染：列表 fragment 每 3 秒重跑，弹窗开在里面会被销毁。
@@ -594,7 +621,7 @@ def render_knowledge_page(user, *, queued_indexing):
     with st.container(key="knowledge_toolbar"):
         heading, add, settings = st.columns([4.55, 1.2, .7], vertical_alignment="top")
         with heading:
-            page_header("资料库", "存好每份资料，用好每一次机会。", eyebrow="你的求职资料")
+            page_header("资料库", eyebrow="你的求职资料")
         with add.popover("添加资料", key="knowledge_add_menu", icon=":material/add:",
                          type="primary", use_container_width=True, on_change="rerun"):
             with st.container(key="knowledge_add_actions"):
@@ -620,19 +647,8 @@ def render_knowledge_page(user, *, queued_indexing):
         st.session_state.pop("search_results", None)
         st.session_state.pop("search_mode", None)
         st.session_state["knowledge_search_result_scope"] = result_scope
-    view = st.segmented_control("资料视图", ["files", "public", "search"],
-                                default=None if "knowledge_view" in st.session_state else "files", required=True,
-                                format_func=lambda value: {'files': '我的文件', 'public': '公共资料', 'search': '知识检索'}[value],
-                                label_visibility="collapsed", width="content", key="knowledge_view")
-    modal_opened = False
-    if view == "search":
-        with st.container(key="knowledge_search_panel"):
-            render_search(ima_mode=ima_mode, queued_indexing=queued_indexing)
-    elif view == 'public':
-        render_public_library()
-    else:
-        with st.container(key="knowledge_files_panel"):
-            modal_opened = render_document_list(ima_mode=ima_mode)
+    _knowledge_view_body(ima_mode, queued_indexing)
+    modal_opened = st.session_state.get("knowledge_modal_opened", False)
     dialog = st.session_state.get("knowledge_dialog")
     if dialog == 'batch' and is_admin:
         batch_upload_dialog()

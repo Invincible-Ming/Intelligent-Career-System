@@ -1,6 +1,6 @@
-import { request, errorMessage } from '../../services/api'
-import { saveSession, session } from '../../services/session'
-import { Auth, Options } from '../../services/types'
+import { request, errorMessage } from '../../../services/api'
+import { saveSession, session } from '../../../services/session'
+import { Auth, Options } from '../../../services/types'
 Page({
   data: { username:'', password:'', confirmation:'', register:false, registrationEnabled:false, loading:false, error:'' },
   async onLoad() {

@@ -4,9 +4,12 @@ import { dateLabel, fileExtension } from '../../services/presentation'
 import { DocumentItem, DocumentPage, Options, SearchResult, User } from '../../services/types'
 const names:Record<string,string>={resume:'简历',job_description:'岗位描述',knowledge:'知识资料',ready:'已就绪',processing:'处理中',failed:'处理失败',pending:'等待处理'}
 const stages:Record<string,string>={queued:'排队中',parsing:'安全解析中',ocr:'识别扫描页',chunking:'结构分块中',indexing:'建立检索索引',retrying:'等待自动重试',failed:'处理失败'}
-interface FileRow extends DocumentItem { extension:string; timeText:string }
+interface FileRow extends DocumentItem { extension:string; timeText:string; typeClass:string }
 const pageSize=12
-function fileRow(item:DocumentItem):FileRow{return {...item,label:names[item.document_type]||item.document_type,statusLabel:stages[item.processing_stage||'']||names[item.status]||item.status,extension:fileExtension(item.filename),timeText:dateLabel(item.created_at)}}
+const typeGroups:Record<string,string>={PDF:'pdf',MD:'word',TXT:'word',DOC:'word',DOCX:'word',
+  XLS:'sheet',XLSX:'sheet',CSV:'sheet',PPT:'slides',PPTX:'slides',
+  PNG:'image',JPG:'image',JPEG:'image',WEBP:'image',GIF:'image'}
+function fileRow(item:DocumentItem):FileRow{const extension=fileExtension(item.filename);return {...item,label:names[item.document_type]||item.document_type,statusLabel:stages[item.processing_stage||'']||names[item.status]||item.status,extension,typeClass:'file-type--'+(typeGroups[extension]||'default'),timeText:dateLabel(item.created_at)}}
 function activeFile(item:DocumentItem):boolean{return item.status==='processing'||['queued','parsing','ocr','chunking','indexing','retrying'].includes(item.processing_stage||'')}
 const categories=[{id:'all',label:'全部'},{id:'resume',label:'简历'},{id:'job_description',label:'岗位'},{id:'knowledge',label:'知识'}]
 Page({
@@ -131,7 +134,7 @@ Page({
       await this.chooseFile()
     }finally{this._choosing=false}
   },
-  pasteJob(){wx.navigateTo({url:'/pages/job-description/index'})},
+  pasteJob(){wx.navigateTo({url:'/pkg-flow/pages/job-description/index'})},
   async chooseFile(){
     if(this.data.uploading)return
     const type=['knowledge','resume','job_description'][this.data.typeIndex]
@@ -149,7 +152,7 @@ Page({
     }catch(error){this.setData({error:errorMessage(error)})}finally{this.setData({uploading:false})}
   },
   async search(){if(!this.data.query.trim()||this.data.searching)return;this.setData({searching:true,error:'',results:[],searched:false});try{this.setData({results:await request<SearchResult[]>('/search/hybrid','POST',{query:this.data.query.trim(),top_k:5}),searched:true})}catch(error){this.setData({error:errorMessage(error)})}finally{this.setData({searching:false})}},
-  preview(e:WechatMiniprogram.TouchEvent){if(!/^[0-9a-f-]{36}$/.test(String(e.currentTarget.dataset.id))){wx.showToast({title:'外部资料正文已显示在检索结果中',icon:'none'});return}wx.navigateTo({url:'/pages/document/index?id='+encodeURIComponent(String(e.currentTarget.dataset.id))})},
+  preview(e:WechatMiniprogram.TouchEvent){if(!/^[0-9a-f-]{36}$/.test(String(e.currentTarget.dataset.id))){wx.showToast({title:'外部资料正文已显示在检索结果中',icon:'none'});return}wx.navigateTo({url:'/pkg-flow/pages/document/index?id='+encodeURIComponent(String(e.currentTarget.dataset.id))})},
   manage(e:WechatMiniprogram.TouchEvent){const id=String(e.currentTarget.dataset.id);this.setData({expandedId:this.data.expandedId===id?'':id})},
   async fileAction(e:WechatMiniprogram.TouchEvent){
     if(this.data.busyFileId)return

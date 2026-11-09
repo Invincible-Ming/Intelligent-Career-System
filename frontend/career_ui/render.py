@@ -16,14 +16,20 @@ from career_ui.documents import (
     document_name_marker,
     document_upload_time,
 )
+from career_ui.pager import dots_html
 
 
-def page_header(title: str, description: str, *, eyebrow: str = "求职工作台") -> None:
-    """Consistent page hierarchy; all dynamic labels remain plain text."""
+def page_header(title: str, description: str = "", *, eyebrow: str = "求职工作台") -> None:
+    """Consistent page hierarchy; all dynamic labels remain plain text.
+
+    Description is optional: when omitted the <p> is not rendered at all, so
+    pages without a subtitle do not keep an empty paragraph and its margin.
+    """
+    eyebrow_html = f'<div class="page-eyebrow">{escape(eyebrow)}</div>' if eyebrow else ""
+    description_html = f"<p>{escape(description)}</p>" if description else ""
     st.html(
         '<header class="page-heading">'
-        f'<div class="page-eyebrow">{escape(eyebrow)}</div>'
-        f'<h1>{escape(title)}</h1><p>{escape(description)}</p></header>'
+        f"{eyebrow_html}<h1>{escape(title)}</h1>{description_html}</header>"
     )
 
 
@@ -196,111 +202,116 @@ def show_tags(values):
     st.html('<div class="tag-list">' + ''.join(f'<span>{escape(str(value))}</span>' for value in values) + '</div>')
 
 
-def show_match_report(report: dict[str, Any], *, actions=None, menu=None) -> None:
-    if menu:
-        heading, options = st.columns([8, 1], vertical_alignment="center")
-        heading.subheader("匹配结论")
-        with options:
-            menu()
+def show_match_report(report: dict[str, Any], *, actions=None, menu=None, on_rematch=None) -> None:
+    """One overview card holds everything that describes the result.
+
+    Score, dimensions, strengths, gaps and next steps belong together — split
+    across separate cards they read as unrelated blocks. Corrections sit after
+    the card because they describe how the report was produced, not the verdict.
+    """
+    slots_count = int(bool(on_rematch)) + int(bool(menu))
+    if slots_count:
+        heading, action_area = st.columns([7, 3], vertical_alignment="center")
     else:
-        st.subheader("匹配结论")
+        heading, action_area = st.container(), None
+    heading.subheader("匹配结论")
+    if action_area is not None:
+        with action_area:
+            # Buttons share the card's right edge, so the row aligns with the block below.
+            slots = st.columns(slots_count, vertical_alignment="center")
+            index = 0
+            if on_rematch:
+                with slots[index]:
+                    on_rematch()
+                index += 1
+            if menu:
+                with slots[index]:
+                    menu()
     if report.get("assessment_date"):
         st.caption(f"评估日期：{report['assessment_date']}")
 
-    with st.container(key="match_report_summary"):
+    with st.container(key="match_report_overview"):
         st.caption(role_title((report.get("job_analysis") or {}).get("job_title")))
-        score_column, level_column = st.columns(2)
-        with score_column:
-            st.metric("综合加权匹配分", f"{float(report.get('total_score', 0)):.1f} 分")
-        with level_column:
-            st.metric("匹配等级", report.get("match_level", "未知"))
+        score_value = float(report.get("total_score", 0))
+        level_value = str(report.get("match_level", "未知"))
+        st.html(
+            '<div class="match-score">'
+            f'<div class="match-score-main"><strong>{score_value:.1f}</strong><span>分</span></div>'
+            '<div class="match-score-side">'
+            '<span class="match-score-label">综合加权匹配分</span>'
+            f'<span class="match-level">{escape(level_value)}</span>'
+            '</div></div>'
+        )
 
-    verification = report.get("verification")
-    if isinstance(verification, dict):
+        verification = report.get("verification")
+        verification = verification if isinstance(verification, dict) else {}
         status = verification.get("status")
-        summary = verification.get("summary") or "请核对当前报告。"
-        if status == "correction_unverified":
-            summary = "已生成修正版，但自动校验请求已用完，最新修正版尚未完成复核。"
-        if verification.get("nonblocking"):
-            st.info("报告已生成，自动校验未完成，结果暂未经完整复核。")
-        elif status == "passed":
-            st.caption(f"校验完成 · {summary}")
-        elif status == "manual_accepted":
-            st.caption(f"人工确认 · {summary}")
-        else:
-            st.warning(summary)
-        if verification.get("nonblocking") and verification.get("correction_applied"):
-            st.caption("已处理下列修正事项。")
-        elif verification.get("correction_applied") and status not in ("passed", "manual_accepted"):
-            st.caption("已生成修正版，最新版本尚未通过校验；下列问题来自修正前的报告。")
-        issues = verification.get("issues") or []
-        corrections = verification.get("corrections") or []
-        if issues or corrections:
-            label = "查看修正前的问题与修正记录" if verification.get("correction_applied") else "查看具体问题与修正记录"
-            with st.expander(label):
-                for issue in issues[:3]:
-                    if not isinstance(issue, dict):
-                        continue
-                    st.markdown(f"**{issue.get('field', '报告内容')}：{issue.get('problem', '')}**")
-                    st.write("报告原句：", issue.get("claim", ""))
-                    source = "简历" if issue.get("source") == "resume" else "岗位要求"
-                    st.write(f"{source}依据：", issue.get("evidence") or "原文未找到支持该断言的依据")
-                    st.write("修正建议：", issue.get("suggested_fix", ""))
-                show_string_list("本次修正记录", corrections[:6])
+        if verification:
+            summary = verification.get("summary") or "请核对当前报告。"
+            if status == "correction_unverified":
+                summary = "已生成修正版，但自动校验请求已用完，最新修正版尚未完成复核。"
+            if verification.get("nonblocking"):
+                tone, glyph, summary = "warn", "!", "报告已生成，自动校验未完成，结果暂未经完整复核。"
+            elif status == "passed":
+                tone, glyph = "ok", "✓"
+            elif status == "manual_accepted":
+                tone, glyph, summary = "ok", "✓", f"人工确认 · {summary}"
+            else:
+                tone, glyph = "warn", "!"
+            st.html(f'<div class="match-check is-{tone}"><span aria-hidden="true">{glyph}</span>'
+                    f'<span>{escape(summary)}</span></div>')
 
-    strengths, gaps = st.columns(2)
-    with strengths:
-        with st.container(border=True):
-            show_string_list("你的优势", (report.get("strengths") or report.get("matched_skills") or [])[:3])
-    with gaps:
-        with st.container(border=True):
-            st.markdown("#### 需要补齐")
-            show_tags((report.get("missing_skills") or [])[:6])
-            if not report.get("missing_skills"):
-                st.caption("暂无明确技能缺口")
-    risks = [value for value in (report.get("risks") or [])
-             if not str(value).startswith(("需人工复核：", "自动校验提示（人工已确认）："))]
-    if risks:
-        show_string_list("需要核对", risks[:2])
-    show_string_list("下一步建议", (report.get("suggestions") or [])[:3])
-    if actions:
-        actions()
-    with st.expander("完整分析与维度评分"):
-        scores = report.get("scores", {})
-        st.markdown("#### 维度分项明细")
-
-        score_items = [
-            ("技能匹配", "skill"),
-            ("经历匹配", "experience"),
-            ("职责匹配", "responsibility"),
-            ("教育背景", "education"),
-            ("加分项", "bonus"),
-        ]
+        scores = report.get("scores", {}) or {}
+        st.markdown("#### 维度评分")
+        score_items = [("技能匹配", "skill"), ("经历匹配", "experience"),
+                       ("职责匹配", "responsibility"), ("教育背景", "education"), ("加分项", "bonus")]
         for column, (label, key) in zip(st.columns(5), score_items, strict=True):
             column.metric(label, f"{float(scores.get(key, 0)):.0f} 分")
 
         left_column, right_column = st.columns(2)
         with left_column:
-            show_string_list("已匹配技能", report.get("matched_skills"))
-            show_string_list("候选人核心优势", report.get("strengths"))
-
+            show_string_list("你的优势", (report.get("strengths") or report.get("matched_skills") or [])[:3])
         with right_column:
-            show_string_list("缺失/待补足技能", report.get("missing_skills"))
-            risks = report.get("risks") or []
-            business_risks = [
-                item for item in risks
-                if not str(item).startswith(("需人工复核：", "自动校验提示（人工已确认）："))
-            ]
-            show_string_list("潜在风险点", business_risks)
-            if len(business_risks) != len(risks):
-                st.caption("此历史报告含旧版校验记录，已与求职风险分开；可重新评估获取结构化校验结果。")
+            st.markdown("#### 需要补齐")
+            show_tags((report.get("missing_skills") or [])[:6])
+            if not report.get("missing_skills"):
+                st.caption("暂无明确技能缺口")
 
+        risks = [value for value in (report.get("risks") or [])
+                 if not str(value).startswith(("需人工复核：", "自动校验提示（人工已确认）："))]
+        if risks:
+            show_string_list("需要核对", risks[:2])
+        show_string_list("下一步建议", (report.get("suggestions") or [])[:3])
 
-    with st.expander("简历分析依据"):
-        st.json(report.get("resume_analysis", {}))
+    if actions:
+        actions()
 
-    with st.expander("岗位要求依据"):
-        st.json(report.get("job_analysis", {}))
+    # Corrections describe how the report was produced; they belong after it.
+    issues = [item for item in (verification.get("issues") or []) if isinstance(item, dict)]
+    corrections = verification.get("corrections") or []
+    if issues or corrections:
+        with st.container(key="match_report_issues"):
+            st.markdown("#### 修正记录")
+            if verification.get("correction_applied"):
+                st.caption("已按下列修正事项更新报告。" if verification.get("nonblocking")
+                           or status in ("passed", "manual_accepted")
+                           else "已生成修正版，最新版本尚未通过校验；下列问题来自修正前的报告。")
+            for issue in issues[:3]:
+                st.markdown(f"**{issue.get('field', '报告内容')}：{issue.get('problem', '')}**")
+                st.write("报告原句：", issue.get("claim", ""))
+                source = "简历" if issue.get("source") == "resume" else "岗位要求"
+                st.write(f"{source}依据：", issue.get("evidence") or "原文未找到支持该断言的依据")
+                st.write("修正建议：", issue.get("suggested_fix", ""))
+            if corrections:
+                show_string_list("本次修正记录", corrections[:6])
+
+    # Raw payloads: the only thing worth collapsing.
+    with st.expander("原始解析数据（技术细节）"):
+        resume_tab, job_tab = st.tabs(["简历解析", "岗位解析"])
+        with resume_tab:
+            st.json(report.get("resume_analysis", {}))
+        with job_tab:
+            st.json(report.get("job_analysis", {}))
 
 
 def match_progress_updates(status_box, *, resuming: bool = False):
@@ -369,6 +380,109 @@ def show_interview_plan(plan: dict[str, Any]) -> None:
             show_string_list("回答要点", question.get("answer_points"))
 
 
+def _common_substring(a: str, b: str) -> int:
+    """Length of the longest substring shared by a and b (both are short)."""
+    previous = [0] * (len(b) + 1)
+    best = 0
+    for char_a in a:
+        current = [0] * (len(b) + 1)
+        for column, char_b in enumerate(b, start=1):
+            if char_a == char_b:
+                current[column] = previous[column - 1] + 1
+                if current[column] > best:
+                    best = current[column]
+        previous = current
+    return best
+
+
+def _week_plan_ref(week: str, items: list[dict[str, Any]]) -> str:
+    """Best-effort link from a weekly sentence back to the plan item it names.
+
+    weekly_plan is prose and items are structured tasks, so the data carries no
+    explicit join. Wording usually still overlaps (the week summarises the
+    skill), so take the item sharing the longest run of characters — four
+    characters is specific enough for these Chinese skill names.
+    """
+    best_index, best_score = 0, 0
+    for index, item in enumerate(items, start=1):
+        skill = (item.get("skill") or "").strip()
+        if not skill:
+            continue
+        if skill in week:
+            return f"计划 {index:02d}"
+        score = _common_substring(skill, week)
+        if score > best_score:
+            best_index, best_score = index, score
+    return f"计划 {best_index:02d}" if best_score >= 4 else ""
+
+
+def _weekly_timeline(weeks: list[str], items: list[dict[str, Any]]) -> None:
+    """One compact row per week; four rows beat a pager holding one line each."""
+    rows = []
+    for index, week in enumerate(weeks, start=1):
+        ref = _week_plan_ref(week, items)
+        badge = f'<span class="weekly-ref">{escape(ref)}</span>' if ref else ""
+        rows.append(
+            f'<div class="weekly-row"><span class="weekly-index">第 {index} 周</span>'
+            f'<span class="weekly-body">{escape(week)}</span>{badge}</div>')
+    st.html(f'<div class="weekly-timeline">{"".join(rows)}</div>')
+
+
+def _plan_card_body(item: dict[str, Any], index: int) -> None:
+    priority = item.get("priority", "medium")
+    priority_name = {"high": "高", "medium": "中", "low": "低"}.get(priority, priority)
+    skill = item.get("skill", f"学习任务 {index}")
+    st.caption(f"计划 {index:02d} · {priority_name}优先级 · 约 {item.get('estimated_days', 0)} 天")
+    st.subheader(skill)
+    st.caption(item.get('reason', ''))
+    show_string_list("具体行动", item.get("tasks"))
+
+
+@st.fragment
+def _plan_pager(items: list[dict[str, Any]]) -> None:
+    """One plan card per page; the pager lives inside the card, as in the
+    interview review, so the buttons share the card surface instead of
+    floating as separate blocks on the page background."""
+    key = "learning_item_page"
+    total = len(items)
+    current = min(max(int(st.session_state.get(key, 0)), 0), total - 1)
+    st.session_state[key] = current
+    with st.container(border=True, key=f"learning_item_{current + 1}"):
+        _plan_card_body(items[current], current + 1)
+        with st.container(key="learning_item_pager"):
+            left, dots, right = st.columns([2, 3, 2], vertical_alignment="center")
+            if left.button("上一项", icon=":material/chevron_left:", type="secondary",
+                           use_container_width=True, disabled=current == 0, key="learning_item_prev"):
+                st.session_state[key] = current - 1
+                st.rerun(scope="fragment")
+            dots.html(dots_html(total, current, noun="项"))
+            if right.button("下一项", icon=":material/chevron_right:", type="secondary",
+                            use_container_width=True, disabled=current >= total - 1, key="learning_item_next"):
+                st.session_state[key] = current + 1
+                st.rerun(scope="fragment")
+
+
+@st.fragment
+def _weekly_pager(weeks: list[str]) -> None:
+    """One week per page, same control as the interview review."""
+    key = "learning_weekly_page"
+    total = len(weeks)
+    current = min(max(int(st.session_state.get(key, 0)), 0), total - 1)
+    st.session_state[key] = current
+    with st.container(key="learning_weekly_pager"):
+        left, dots, right = st.columns([2, 3, 2], vertical_alignment="center")
+        if left.button("上一周", icon=":material/chevron_left:", type="secondary",
+                       use_container_width=True, disabled=current == 0, key="learning_week_prev"):
+            st.session_state[key] = current - 1
+            st.rerun(scope="fragment")
+        dots.html(dots_html(total, current, noun="周"))
+        if right.button("下一周", icon=":material/chevron_right:", type="secondary",
+                        use_container_width=True, disabled=current >= total - 1, key="learning_week_next"):
+            st.session_state[key] = current + 1
+            st.rerun(scope="fragment")
+    st.markdown(weeks[current])
+
+
 def show_learning_plan(plan: dict[str, Any]) -> None:
     st.subheader(role_title(plan.get("target_role")))
     summary = plan.get("summary", "")
@@ -376,21 +490,20 @@ def show_learning_plan(plan: dict[str, Any]) -> None:
         with st.container(border=True):
             st.write(summary)
 
-    for index, item in enumerate(plan.get("items", []), start=1):
-        priority = item.get("priority", "medium")
-        priority_name = {"high": "高", "medium": "中", "low": "低"}.get(
-            priority, priority
-        )
-        skill = item.get("skill", f"学习任务 {index}")
+    # Weekly schedule first: it answers "what do I do next".
+    weeks = [str(week) for week in (plan.get("weekly_plan") or []) if str(week).strip()]
+    plan_items = plan.get("items", []) or []
+    if weeks:
+        with st.container(border=True, key="learning_weekly"):
+            st.markdown("#### 每周安排")
+            if len(weeks) <= 4:
+                _weekly_timeline(weeks, plan_items)
+            else:
+                _weekly_pager(weeks)
 
-        with st.container(border=True, key=f"learning_item_{index}"):
-            st.caption(f"计划 {index:02d} · {priority_name}优先级 · 约 {item.get('estimated_days', 0)} 天")
-            st.subheader(skill)
-            st.caption(item.get('reason', ''))
-            show_string_list("具体行动", item.get("tasks"))
-
-    with st.container(border=True):
-        show_string_list("每周安排", plan.get("weekly_plan"))
+    # One card at a time, paged the same way as the interview review.
+    if plan_items:
+        _plan_pager(plan_items)
 
 
 def get_search_score_display(
@@ -406,7 +519,7 @@ def get_search_score_display(
     if source == "hybrid_reranked":
         return (
             "相关性",
-            "Milvus + BM25 + RRF + BGE",
+            "Milvus + BM25 + RRF + " + ("Qwen" if result.get('reranker') == 'qwen' else "BGE"),
             float(result.get("rerank_score", result.get("score", 0.0))),
         )
     if source == "hybrid":
@@ -490,7 +603,8 @@ def show_search_results(
             if rrf_score is not None:
                 st.caption(f"RRF 分数：{float(rrf_score):.8f}")
             if rerank_score is not None:
-                st.caption("评分方式：BGE 语义相关性重排")
+                model_name = 'Qwen' if result.get('reranker') == 'qwen' else 'BGE'
+                st.caption(f"评分方式：{model_name} 语义相关性重排")
 
             document_type = result.get("document_type", "")
             st.caption(

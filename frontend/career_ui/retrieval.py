@@ -12,7 +12,7 @@ def uses_ima(user):
 def knowledge_strategy(user):
     if uses_ima(user):
         return "基础检索：ima 知识库 + 本地文件关键词检索"
-    return "增强检索：Milvus 语义检索 + BM25 → RRF 融合 → BGE 重排序｜公共资料 + 我的私有文件"
+    return "增强检索：Milvus 语义检索 + BM25 → RRF 融合 → 本地模型重排序｜公共资料 + 我的私有文件"
 
 
 def render_match_strategy(user):
@@ -31,7 +31,7 @@ def render_provider_choice(user):
         with st.form("knowledge_provider_form", border=False):
             selected = st.segmented_control("知识库检索方式", options, default="ima" if uses_ima(user) else "milvus",
                                              format_func=lambda value: "ima + 本地关键词" if value == "ima" else "混合检索 + 重排序")
-            st.caption("两种方式均可选择。切换到混合检索后会准备本账号文件索引，Embedding 用量会扣积分；"
+            st.caption("两种方式均可选择。切换到混合检索后会准备本账号文件索引；"
                        "ima 与本地文档分别保存，不会自动互相同步。")
             submitted = st.form_submit_button("应用检索方式", disabled=selected is None)
         if submitted and selected is not None:

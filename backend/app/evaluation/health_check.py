@@ -189,8 +189,13 @@ async def main(owner_id: str):
     print()
 
     # 3. 测试评测流程
-    flow_ok = await test_evaluation_flow(owner_id)
-    await evaluation_llm.close()
+    from app.services.local_models import close_local_models
+
+    try:
+        flow_ok = await test_evaluation_flow(owner_id)
+    finally:
+        await close_local_models()
+        await evaluation_llm.close()
 
     if not flow_ok:
         logger.error("\n❌ 评测流程测试失败")

@@ -14,7 +14,7 @@ KIND_NAMES = {"initial": "初始赠送", "checkin": "每日签到", "usage": "�
 STATUS_NAMES = {"pending": "预留中", "settled": "已结算", "released": "已退回预留"}
 OPERATIONS = {"/api/chat/completions": "智能对话（含摘要与意图识别）", "knowledge_index": "文件索引",
               "/api/documents/upload": "文档识别", "/api/match": "岗位匹配",
-              "/api/interview": "面试准备", "/api/learning-plan": "学习计划",
+              "/api/interview": "面试准备", "/api/interview-sessions": "模拟面试", "/api/learning-plan": "学习计划",
               "evaluation": "评测", "admin_grant": "管理员发放"}
 
 
@@ -23,7 +23,7 @@ def operation_name(value):
         return "—"
     if value in OPERATIONS:
         return OPERATIONS[value]
-    for fragment, label in (("/match", "岗位匹配"), ("/interview", "面试准备"),
+    for fragment, label in (("/match", "岗位匹配"), ("/interview-sessions", "模拟面试"), ("/interview", "面试准备"),
                              ("/learning-plan", "学习计划"), ("/search", "知识库检索"),
                              ("/documents", "文档处理"), ("/evaluation", "评测")):
         if fragment in value:
@@ -91,7 +91,7 @@ def render_credits_page():
     with st.container(key="credits_page_header"):
         heading, rules_link = st.columns([4, 1.2], vertical_alignment="top")
         with heading:
-            page_header("我的", "你的求职准备，都在这里。", eyebrow="你的账户")
+            page_header("我的", eyebrow="你的账户")
         rules_link.link_button("积分规则", pricing_page_url(), icon=":material/info:", type="secondary",
                                key="credits_rules_link", use_container_width=True)
     try:
@@ -99,7 +99,7 @@ def render_credits_page():
             account_identity(st.session_state.auth_user)
         info = request_api("GET", "/api/credits/me")
         rules = info["rules"]
-        with st.container(key="credits_overview", border=True):
+        with st.container(key="credits_overview"):
             balance, checkin = st.columns([2, 1], gap="large", vertical_alignment="center")
             with balance:
                 st.metric("可用积分", points(info["available"]))
@@ -130,41 +130,41 @@ def render_credits_page():
                                       key="credit_filter_status", on_change=_reset_ledger_page)
             if refresh.button("刷新", key="credits_refresh", icon=":material/refresh:", type="tertiary"):
                 _reset_ledger_page()
-        offset = st.session_state.credit_entries_offset
-        params = {"offset": offset, "limit": 20}
-        if kind != "all":
-            params["kind"] = kind
-        if status != "all":
-            params["status"] = status
-        ledger = request_api("GET", "/api/credits/entries", params=params)
-        entries = ledger["items"]
-        if entries:
-            overview = [{"时间": datetime.fromisoformat(row["created_at"]).astimezone(LOCAL_TZ).strftime("%m-%d %H:%M"),
-                         "用途": operation_name(row.get("operation")) if row.get("operation")
-                         else KIND_NAMES.get(row["kind"], row["kind"]),
-                         "积分变化": f"{row['points']:+.3f}", "状态": STATUS_NAMES.get(row["status"], row["status"])}
-                        for row in entries]
-            selection = st.dataframe(overview, hide_index=True, width="stretch", on_select="rerun",
-                                     selection_mode="single-row", key=f"ledger_{offset}_{kind}_{status}")
-            selected = selection.selection.rows
-            selected_id = entries[selected[0]]["id"] if selected and 0 <= selected[0] < len(entries) else None
-            if selected_id != st.session_state.get("credit_receipt_selection"):
-                st.session_state["credit_receipt_selection"] = selected_id
-                if selected_id:
-                    show_credit_receipt(entries[selected[0]])
-            st.caption("选择一条记录，查看模型与用量详情。")
-        elif kind != "all" or status != "all":
-            st.caption("没有符合当前条件的记录。")
-        else:
-            empty_state("每一分，都有记录", "签到与模型调用的积分变化会显示在这里。")
-        previous, page, next_page = st.columns([1, 4, 1], vertical_alignment="center")
-        page.caption(f"第 {offset // 20 + 1} 页")
-        if previous.button("上一页", disabled=offset == 0, key="credits_previous", use_container_width=True, type="tertiary"):
-            st.session_state.credit_entries_offset = max(0, offset - 20)
-            st.rerun(scope="fragment")
-        if next_page.button("下一页", disabled=not ledger["has_more"], key="credits_next", use_container_width=True, type="tertiary"):
-            st.session_state.credit_entries_offset = offset + 20
-            st.rerun(scope="fragment")
+            offset = st.session_state.credit_entries_offset
+            params = {"offset": offset, "limit": 20}
+            if kind != "all":
+                params["kind"] = kind
+            if status != "all":
+                params["status"] = status
+            ledger = request_api("GET", "/api/credits/entries", params=params)
+            entries = ledger["items"]
+            if entries:
+                overview = [{"时间": datetime.fromisoformat(row["created_at"]).astimezone(LOCAL_TZ).strftime("%m-%d %H:%M"),
+                             "用途": operation_name(row.get("operation")) if row.get("operation")
+                             else KIND_NAMES.get(row["kind"], row["kind"]),
+                             "积分变化": f"{row['points']:+.3f}", "状态": STATUS_NAMES.get(row["status"], row["status"])}
+                            for row in entries]
+                selection = st.dataframe(overview, hide_index=True, width="stretch", on_select="rerun",
+                                         selection_mode="single-row", key=f"ledger_{offset}_{kind}_{status}")
+                selected = selection.selection.rows
+                selected_id = entries[selected[0]]["id"] if selected and 0 <= selected[0] < len(entries) else None
+                if selected_id != st.session_state.get("credit_receipt_selection"):
+                    st.session_state["credit_receipt_selection"] = selected_id
+                    if selected_id:
+                        show_credit_receipt(entries[selected[0]])
+                st.caption("选择一条记录，查看模型与用量详情。")
+            elif kind != "all" or status != "all":
+                st.caption("没有符合当前条件的记录。")
+            else:
+                empty_state("每一分，都有记录", "签到与模型调用的积分变化会显示在这里。")
+            previous, page, next_page = st.columns([1, 4, 1], vertical_alignment="center")
+            page.caption(f"第 {offset // 20 + 1} 页")
+            if previous.button("上一页", disabled=offset == 0, key="credits_previous", use_container_width=True, type="tertiary"):
+                st.session_state.credit_entries_offset = max(0, offset - 20)
+                st.rerun(scope="fragment")
+            if next_page.button("下一页", disabled=not ledger["has_more"], key="credits_next", use_container_width=True, type="tertiary"):
+                st.session_state.credit_entries_offset = offset + 20
+                st.rerun(scope="fragment")
         with st.expander("积分规则与结算说明"):
             st.write("输入与输出 Token 合计计费。对话、摘要、意图识别、岗位分析、OCR 与 Embedding 按模型用量结算；"
                      "本地解析、BM25、重排序以及命中缓存的模型步骤不扣积分。管理员也按用量扣分。")
@@ -192,8 +192,11 @@ def _render_credit_admin():
     if notice:
         st.success(notice)
     with st.form("credit_admin_search"):
-        query = st.text_input("查找账号", max_chars=32, placeholder="输入用户名", key="credit_admin_query").strip()
-        refresh = st.form_submit_button("查找 / 刷新账号")
+        # Short field: keep it from stretching across the whole page.
+        query_col, search_col = st.columns([3, 1], vertical_alignment="bottom")
+        query = query_col.text_input("查找账号", max_chars=32, placeholder="输入用户名",
+                                     key="credit_admin_query").strip()
+        refresh = search_col.form_submit_button("查找 / 刷新账号", use_container_width=True)
     cache = st.session_state.get("credit_admin_users")
     try:
         if refresh or cache is None or cache["owner"] != owner:
@@ -208,14 +211,18 @@ def _render_credit_admin():
             st.caption("仅显示前 100 个账号，请输入更具体的用户名查找。")
         if st.session_state.get("credit_admin_target") not in users:
             st.session_state.pop("credit_admin_target", None)
-        selected = st.selectbox("发放给", list(users), format_func=lambda value: users[value]["username"],
-                                key="credit_admin_target")
+        target_col, _ = st.columns([3, 2])
+        with target_col:
+            selected = st.selectbox("发放给", list(users), format_func=lambda value: users[value]["username"],
+                                    key="credit_admin_target")
         target = users[selected]
         st.caption(f"{target['username']} · 当前可用 {points(target['available'])} 分 · "
                    f"预留 {points(target['reserved'])} 分" + (" · 账号已停用" if not target["is_active"] else ""))
         with st.form(f"credit_admin_grant_{owner}_{selected}"):
-            amount = st.number_input("增加积分", min_value=0.001, max_value=100000.0, value=100.0,
-                                     step=10.0, format="%.3f")
+            amount_col, _ = st.columns([1, 2])
+            with amount_col:
+                amount = st.number_input("增加积分", min_value=0.001, max_value=100000.0, value=100.0,
+                                         step=10.0, format="%.3f")
             reason = st.text_input("发放原因", max_chars=200, placeholder="例如：内测体验奖励、客服补偿")
             submitted = st.form_submit_button("确认发放", type="primary", disabled=not target["is_active"])
         if submitted:

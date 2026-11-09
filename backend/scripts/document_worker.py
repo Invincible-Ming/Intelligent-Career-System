@@ -19,6 +19,7 @@ from app.core.logging_setup import configure_logging
 from app.core.models import DocumentJob
 from app.services.bailian import bailian_service
 from app.services.document_jobs import document_jobs, worker_concurrency
+from app.services.local_models import close_local_models
 from app.services.redis_pool import close_pool
 
 logger = logging.getLogger("document_worker")
@@ -76,6 +77,7 @@ async def run(kind, ready_file=None):
             task.cancel()
         await asyncio.gather(*active, return_exceptions=True)
         await document_jobs.broker.close()
+        await close_local_models()
         await bailian_service.close()
         await close_pool()
         await engine.dispose()

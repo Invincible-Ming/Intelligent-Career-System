@@ -1,4 +1,4 @@
-import { errorMessage, notifyError, request } from '../../services/api'
+import { errorMessage, notifyError, request, uuid } from '../../services/api'
 import { requireSession, session } from '../../services/session'
 import { markdown } from '../../services/markdown'
 import { streamChat } from '../../services/stream'
@@ -11,7 +11,7 @@ let alive = false
 let visible = false
 let generation = 0
 function renderMessages(messages: Message[]): Message[] {
-  return messages.map(message => ({ ...message, html: message.role === 'assistant' ? markdown(message.content,(message.sources||[]).map(s=>s.citation_id)) : '',
+  return messages.map(message => ({ ...message, id: message.id || uuid(), html: message.role === 'assistant' ? markdown(message.content,(message.sources||[]).map(s=>s.citation_id)) : '',
     statsText:replyStatsLabel(message.reply_stats),
     knowledgeNotice:message.knowledge_search?.paused?'本轮资料库检索超时，相关信息未能通过这次检索核实。':'',
     research_plan:message.research_plan?{...message.research_plan,
@@ -31,7 +31,8 @@ function renderMessages(messages: Message[]): Message[] {
 Page({
   _historyRequest: 0,
   _pendingPrompt: '',
-  data: { username:'', draft:'', messages:[] as Message[], conversations:[] as Conversation[], conversationId:'', sending:false, webSearch:false, historyOpen:false, error:'', scrollTo:'', maxChars:4000, chatTimeoutSeconds:90, historyOffset:0, canLoadMore:false, loadingHistory:false },
+  _flushTimer: undefined as ReturnType<typeof setTimeout> | undefined,
+  data: { username:'', draft:'', quickPrompts:['帮我改简历','模拟面试','拆解岗位 JD'], messages:[] as Message[], conversations:[] as Conversation[], conversationId:'', sending:false, webSearch:false, historyOpen:false, error:'', scrollTo:'', maxChars:4000, chatTimeoutSeconds:90, historyOffset:0, canLoadMore:false, loadingHistory:false },
   onLoad() { alive = true },
   async onShow() {
     alive = visible = true
@@ -48,6 +49,10 @@ Page({
   onHide() { visible = false; this.stop() },
   onUnload() { alive = visible = false; this.stop() },
   input(e: WechatMiniprogram.Input) { this.setData({ draft:e.detail.value }) },
+  useQuickPrompt(e: WechatMiniprogram.TouchEvent) {
+    const text = String(e.currentTarget.dataset.text || '')
+    if (text && !this.data.sending) this.setData({ draft:text })
+  },
   toggleWebSearch() { if(!this.data.sending)this.setData({webSearch:!this.data.webSearch}) },
   toggleTools(e:WechatMiniprogram.TouchEvent) {
     const index=Number(e.currentTarget.dataset.index),message=this.data.messages[index]
@@ -59,7 +64,7 @@ Page({
   },
   openSource(e:WechatMiniprogram.TouchEvent) {
     const id=String(e.currentTarget.dataset.id||'')
-    if(/^[0-9a-f-]{36}$/.test(id))wx.navigateTo({url:'/pages/document/index?id='+encodeURIComponent(id)})
+    if(/^[0-9a-f-]{36}$/.test(id))wx.navigateTo({url:'/pkg-flow/pages/document/index?id='+encodeURIComponent(id)})
   },
   copyWebLink(e:WechatMiniprogram.TouchEvent) {
     const url=String(e.currentTarget.dataset.url||'')
@@ -100,7 +105,10 @@ Page({
     try {
       const messages = renderMessages(await request<Message[]>('/chat/conversations/' + id + '/messages?limit=' + PAGE_SIZE + '&offset=' + offset))
       if (!alive || !visible || sequence !== this._historyRequest || id !== this.data.conversationId) return
-      this.setData({ messages:messages.concat(this.data.messages), historyOffset:offset + messages.length, canLoadMore:messages.length === PAGE_SIZE })
+      const MAX_HISTORY = 200
+      const merged = messages.concat(this.data.messages)
+      const trimmed = merged.length > MAX_HISTORY ? merged.slice(0, MAX_HISTORY) : merged
+      this.setData({ messages:trimmed, historyOffset:offset + messages.length, canLoadMore:messages.length === PAGE_SIZE && trimmed.length < MAX_HISTORY })
     } catch (error) { if (visible) notifyError(error) }
     finally { if (alive && sequence === this._historyRequest) this.setData({ loadingHistory:false }) }
   },
@@ -136,6 +144,7 @@ Page({
     wx.nextTick(() => { if (alive && visible) this.setData({ scrollTo:'chat-bottom' }) })
   },
   stop() {
+    if (this._flushTimer) { clearTimeout(this._flushTimer); this._flushTimer = undefined }
     const stream = active, id = this.data.conversationId
     generation++
     this._historyRequest++
@@ -174,17 +183,40 @@ Page({
       }
       if (!alive || !visible || epoch !== generation) return
       this._pendingPrompt = ''
-      const messages = this.data.messages.concat([{ role:'user', content:prompt }, { role:'assistant', content:'', progress:{stage:'preparing',label:'我在准备回复…'} }])
+      const messages = this.data.messages.concat([
+        { id: uuid(), role:'user', content:prompt },
+        { id: uuid(), role:'assistant', content:'', progress:{stage:'preparing',label:'我在准备回复…'} },
+      ])
       this.setData({ messages }); this.toBottom()
       const index = messages.length - 1
+      // 流式 delta 节流：50ms 合并窗口，避免每个 SSE chunk 都 setData + 全量 markdown
+      let pendingContent = ''
+      const flush = (): void => {
+        this._flushTimer = undefined
+        if (!alive || !visible || epoch !== generation || !pendingContent) return
+        messages[index].content += pendingContent
+        pendingContent = ''
+        this.setData({
+          ['messages[' + index + '].content']: messages[index].content,
+          ['messages[' + index + '].html']: markdown(messages[index].content, (messages[index].sources || []).map(s => s.citation_id)),
+        })
+        this.toBottom()
+      }
+      const scheduleFlush = (): void => {
+        if (this._flushTimer) return
+        this._flushTimer = setTimeout(flush, 50)
+      }
       const stream = streamChat({ conversation_id:id, message:prompt, stream:true, web_search:webSearch }, event => {
         if (!alive || !visible || epoch !== generation) return
         const delta = event.choices?.[0]?.delta?.content || event.content || ''
         const updates: Record<string,unknown> = {}
-        if (delta || event.event === 'answer_replace') {
-          messages[index].content = event.event === 'answer_replace' ? event.content || '' : messages[index].content + delta
+        if (event.event === 'answer_replace') {
+          messages[index].content = event.content || ''
           updates['messages[' + index + '].content'] = messages[index].content
-          updates['messages[' + index + '].html'] = markdown(messages[index].content,(messages[index].sources||[]).map(s=>s.citation_id))
+          updates['messages[' + index + '].html'] = markdown(messages[index].content, (messages[index].sources || []).map(s => s.citation_id))
+        } else if (delta) {
+          pendingContent += delta
+          scheduleFlush()
         }
         if(event.progress){messages[index].progress=event.progress;updates['messages['+index+'].progress']=event.progress}
         if(event.processing_steps)messages[index].processing_steps=event.processing_steps
@@ -197,6 +229,7 @@ Page({
         if(event.knowledge_search)messages[index].knowledge_search=event.knowledge_search
         if(event.choices?.[0]?.finish_reason)messages[index].finish_reason=event.choices[0].finish_reason
         if(event.sources||event.tool_calls||event.research_plan||event.tool_execution||event.reply_stats||event.knowledge_search||event.choices?.[0]?.finish_reason){
+          if (pendingContent) flush()
           const rendered=renderMessages([messages[index]])[0]
           updates['messages['+index+'].html']=rendered.html
           updates['messages['+index+'].sources']=rendered.sources
@@ -209,16 +242,19 @@ Page({
           updates['messages['+index+'].knowledge_search']=rendered.knowledge_search
           updates['messages['+index+'].knowledgeNotice']=rendered.knowledgeNotice
         }
-        if (Object.keys(updates).length) this.setData(updates)
-        this.toBottom()
+        if (Object.keys(updates).length) { this.setData(updates); this.toBottom() }
       }, this.data.chatTimeoutSeconds)
       active = stream
       await stream.done
+      if (this._flushTimer) { clearTimeout(this._flushTimer); this._flushTimer = undefined }
+      flush()
       if (alive && visible && epoch === generation) {
         await this.loadLatest(id)
         await this.loadConversations()
       }
     } catch (error) {
+      // 流中断时不在此处 flush：未完成的内容以服务端记录为准，后续 loadLatest 会拉回
+      if (this._flushTimer) { clearTimeout(this._flushTimer); this._flushTimer = undefined }
       if (alive && visible && epoch === generation) {
         this.setData({ error:errorMessage(error), ...(this._pendingPrompt ? { draft:this._pendingPrompt } : {}) })
       }

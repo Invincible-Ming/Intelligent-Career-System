@@ -1,39 +1,11 @@
 name: career-milvus
 
 services:
-  etcd:
-    image: quay.io/coreos/etcd:v3.5.18
-    platform: linux/amd64
-    container_name: career-milvus-etcd
-    restart: unless-stopped
-    environment:
-      ETCD_AUTO_COMPACTION_MODE: revision
-      ETCD_AUTO_COMPACTION_RETENTION: "1000"
-      ETCD_QUOTA_BACKEND_BYTES: "4294967296"
-      ETCD_SNAPSHOT_COUNT: "50000"
-    command:
-      - etcd
-      - --advertise-client-urls=http://127.0.0.1:2379
-      - --listen-client-urls=http://0.0.0.0:2379
-      - --data-dir=/etcd
-    volumes:
-      - milvus_etcd_data:/etcd
-
-  minio:
-    image: minio/minio:RELEASE.2024-05-28T17-19-04Z
-    container_name: career-milvus-minio
-    restart: unless-stopped
-    environment:
-      MINIO_ROOT_USER: minioadmin
-      MINIO_ROOT_PASSWORD: minioadmin
-    command: server /data
-    volumes:
-      - milvus_minio_data:/data
-
-  standalone:
+  embedded:
     image: milvusdb/milvus:v2.5.14
+    # 保留已验证的版本和架构；ARM64 切换应另做数据/运行验证。
     platform: linux/amd64
-    container_name: milvus-standalone
+    container_name: career-milvus
     restart: unless-stopped
     security_opt:
       - seccomp:unconfined
@@ -42,22 +14,21 @@ services:
       - run
       - standalone
     environment:
-      ETCD_ENDPOINTS: etcd:2379
-      MINIO_ADDRESS: minio:9000
-      MINIO_ACCESS_KEY_ID: minioadmin
-      MINIO_SECRET_ACCESS_KEY: minioadmin
+      ETCD_USE_EMBED: "true"
+      ETCD_DATA_DIR: /var/lib/milvus/etcd
+      ETCD_CONFIG_PATH: /milvus/configs/embedEtcd.yaml
+      COMMON_STORAGETYPE: local
       MQ_TYPE: rocksmq
     volumes:
-      - milvus_data:/var/lib/milvus
+      # 新卷独立于原来的三容器数据卷，禁止直接混用旧卷。
+      - milvus_embedded_data:/var/lib/milvus
+      - ./milvus/embedEtcd.yaml:/milvus/configs/embedEtcd.yaml:ro
     # 只发布到回环地址。Milvus 默认 authorizationEnabled=false，一旦绑定 0.0.0.0，
     # 同网段任何主机都能绕过 FastAPI 的登录与 owner_id 过滤，直接读写含正文和归属的向量集合。
     # 后端在本机运行时直接连 127.0.0.1；与后端同网部署时删除 ports 段，走 compose 内部网络。
     ports:
       - "127.0.0.1:19530:19530"
       - "127.0.0.1:9091:9091"
-    depends_on:
-      - etcd
-      - minio
     healthcheck:
       test:
         - CMD
@@ -70,9 +41,5 @@ services:
       start_period: 30s
 
 volumes:
-  milvus_etcd_data:
-    name: career_milvus_etcd_data
-  milvus_minio_data:
-    name: career_milvus_minio_data
-  milvus_data:
-    name: career_milvus_data
+  milvus_embedded_data:
+    name: career_milvus_embedded_data

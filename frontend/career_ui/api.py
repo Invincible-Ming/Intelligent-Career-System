@@ -77,6 +77,13 @@ def operation_read_timeout(path: str) -> int:
 
     path = urlsplit(path).path
     limits = _security_options
+    if path.startswith("/api/interview-sessions/") and path.endswith("/speech"):
+        # 600s synthesis + configurable shared queue/handoff/cleanup budgets.
+        return 810
+    if path.startswith("/api/interview-sessions/") and path.endswith("/transcribe"):
+        return 510
+    if path.startswith("/api/interview-sessions"):
+        return 160
     if "/chat/completions" in path:
         return limits["chat_total_timeout"] + 10
     if path in ("/api/documents/upload", "/api/documents/job-description") or (path.startswith("/api/documents/") and path.endswith(("/retry", "/content"))):

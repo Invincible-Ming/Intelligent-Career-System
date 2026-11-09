@@ -13,6 +13,13 @@
 .message.user { padding:22rpx 28rpx; background:var(--soft); border-radius:24rpx; margin-left:84rpx; }
 .message-name { font-size:22rpx; color:var(--muted); margin-bottom:12rpx; }
 .reply-summary { font-size:22rpx; line-height:1.5; color:var(--muted); margin-top:20rpx; }
+.quick-prompts { display:flex; align-items:center; gap:12rpx; flex:none;
+  padding:10rpx 24rpx 2rpx; overflow-x:auto; white-space:nowrap; }
+.quick-label { flex:none; font-size:22rpx; color:var(--muted); margin-right:2rpx; }
+button.quick-prompt { flex:none; width:auto; min-height:44px; margin:0; padding:12rpx 22rpx;
+  border:1rpx solid var(--line); border-radius:999rpx; background:var(--surface);
+  color:var(--text); font-size:24rpx; font-weight:400; line-height:1.3; }
+button.quick-prompt::after { border:0; }
 .composer-wrap { padding:12px 12px calc(10px + env(safe-area-inset-bottom)); background:var(--bg); flex:none; }
 .composer { display:flex; flex-direction:column; padding:10px 10px 6px 14px;
   border:1px solid var(--line); border-radius:22px; background:var(--surface); box-shadow:0 2px 8px rgba(0,0,0,.025); }

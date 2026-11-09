@@ -1,0 +1,3 @@
+# ASR 与本地 Qwen3-TTS 共用这个环境。mlx-audio 0.6.4 的 [stt] extra 已包含
+# mlx_audio.tts 所需的 mlx / soundfile / numpy，实测无需额外装 tts extra。
+mlx-audio[stt]==0.6.4

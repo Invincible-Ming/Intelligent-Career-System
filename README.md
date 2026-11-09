@@ -188,6 +188,14 @@ docker compose -f deploy/docker-compose.milvus.yml up -d
 docker compose -f deploy/docker-compose.redis.yml up -d
 ```
 
+Milvus 现在使用单容器 `career-milvus`：内嵌 etcd、RocksMQ 与本地文件存储，
+向量和元数据统一持久化在 `career_milvus_embedded_data` 卷，仍通过
+`http://127.0.0.1:19530` 访问。业务文件的 `career-minio` 继续保留。
+这是单机部署，不提供高可用；不要执行 `down -v` 删除正式数据卷。
+原三容器部署必须先导出/迁移向量，不能直接将原 MinIO 或 etcd 卷挂到新容器。
+本机 2026-11-04 的迁移备份与校验报告位于
+`deploy/.local/milvus_migration/20261104_single/`，旧三份卷保留用于回退。
+
 ### 2. 配置后端
 
 ```bash
