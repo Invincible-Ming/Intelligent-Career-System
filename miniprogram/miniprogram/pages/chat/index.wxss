@@ -13,13 +13,28 @@
 .message.user { padding:22rpx 28rpx; background:var(--soft); border-radius:24rpx; margin-left:84rpx; }
 .message-name { font-size:22rpx; color:var(--muted); margin-bottom:12rpx; }
 .reply-summary { font-size:22rpx; line-height:1.5; color:var(--muted); margin-top:20rpx; }
-.quick-prompts { display:flex; align-items:center; gap:12rpx; flex:none;
-  padding:10rpx 24rpx 2rpx; overflow-x:auto; white-space:nowrap; }
-.quick-label { flex:none; font-size:22rpx; color:var(--muted); margin-right:2rpx; }
-button.quick-prompt { flex:none; width:auto; min-height:44px; margin:0; padding:12rpx 22rpx;
-  border:1rpx solid var(--line); border-radius:999rpx; background:var(--surface);
-  color:var(--text); font-size:24rpx; font-weight:400; line-height:1.3; }
+.quick-prompts { display:flex; align-items:center; gap:10rpx; flex:none;
+  padding:8rpx 24rpx 4rpx; overflow-x:auto; white-space:nowrap;
+  -webkit-overflow-scrolling:touch; }
+.quick-prompts::-webkit-scrollbar { width:0; height:0; display:none; }
+.quick-label { flex:none; font-size:22rpx; color:var(--muted); letter-spacing:.4rpx; margin-right:6rpx; }
+/* Suggestion chips: solid surface + soft shadow instead of the old hairline
+   outline, which read as an empty input box on the grey page background.
+   Height lands at ~34px so the pill hugs its label instead of floating in
+   a 44px capsule. */
+button.quick-prompt { display:inline-flex; align-items:center; flex:none; width:auto;
+  min-height:68rpx; margin:0; padding:0 26rpx;
+  border:0; border-radius:999rpx; background:var(--surface); color:var(--text);
+  font-size:25rpx; font-weight:500; line-height:1.2;
+  box-shadow:0 2rpx 8rpx rgba(25,32,42,.05);
+  transition:background-color .16s ease, color .16s ease, transform .16s ease; }
 button.quick-prompt::after { border:0; }
+button.quick-prompt.tap { opacity:1; background:var(--accent-soft); color:var(--accent);
+  box-shadow:none; transform:scale(.96); }
+@media (prefers-color-scheme:dark) {
+  /* A drop shadow disappears on the dark surface, so keep a hairline instead. */
+  button.quick-prompt { box-shadow:0 0 0 1rpx var(--line); }
+}
 .composer-wrap { padding:12px 12px calc(10px + env(safe-area-inset-bottom)); background:var(--bg); flex:none; }
 .composer { display:flex; flex-direction:column; padding:10px 10px 6px 14px;
   border:1px solid var(--line); border-radius:22px; background:var(--surface); box-shadow:0 2px 8px rgba(0,0,0,.025); }
@@ -70,3 +85,55 @@ button.chat-detail-toggle::after { border:0; }
 .source-excerpt { display:block; margin-top:10rpx; font-size:24rpx; white-space:pre-wrap; word-break:break-word; line-height:1.7; }
 button.source-open { text-align:left; width:auto; padding:14rpx 0 0; min-height:44px; }
 .chat-progress-line { display:flex; align-items:center; gap:12rpx; margin:12rpx 0 18rpx; font-size:23rpx; color:var(--muted); }
+.chat-progress-line .grow { flex:1; min-width:0; }
+button.chat-progress-stop { flex:none; min-height:0; padding:8rpx 18rpx; font-size:22rpx; color:var(--accent); background:transparent; }
+button.chat-progress-stop::after { border:0; }
+.incomplete-label { margin:10rpx 0 4rpx; }
+.notice-bar { display:flex; align-items:center; gap:16rpx; margin:18rpx 30rpx; padding:18rpx 22rpx;
+  border:1rpx solid var(--line); border-radius:18rpx; background:var(--surface); }
+.notice-bar .grow { flex:1; min-width:0; }
+.notice-bar button { flex:none; min-height:0; padding:10rpx 20rpx; font-size:24rpx; color:var(--accent); }
+.notice-bar button::after { border:0; }
+
+/* ── UI align with web: chat message visual polish ── */
+
+/* User bubble: align with web's right-side rounded bubble */
+.message.user {
+  align-self: flex-end;
+  border-bottom-right-radius: 6rpx;
+  line-height: 1.65;
+}
+
+/* Assistant message: subtle left accent line */
+.message.assistant {
+  border-left: 3rpx solid var(--line);
+  padding-left: 20rpx;
+  margin-left: 24rpx;
+}
+
+/* Notice bar polish: match web's amber/muted tint */
+.notice-bar {
+  background: var(--warning-bg, #fdf6e8);
+  color: var(--warning, #a07a3c);
+  border-radius: 18rpx;
+}
+@media (prefers-color-scheme: dark) {
+  .notice-bar { background: rgba(160,122,60,.12); }
+}
+
+/* Finish-reason length warning */
+.length-hint { font-size: 23rpx; color: var(--muted); margin-top: 12rpx; line-height: 1.6; }
+
+/* History panel row polish */
+.history-row { border-radius: 0; }
+button.history-title {
+  flex: 1; min-width: 0; text-align: left; background: transparent;
+  font-size: 27rpx; font-weight: 500; line-height: 1.6; min-height: 0;
+  padding: 18rpx 0; white-space: normal; word-break: break-word;
+}
+button.history-title::after { border: 0; }
+button.history-manage {
+  flex: none; color: var(--muted); font-size: 24rpx;
+  min-height: 0; padding: 10rpx 14rpx; background: transparent;
+}
+button.history-manage::after { border: 0; }

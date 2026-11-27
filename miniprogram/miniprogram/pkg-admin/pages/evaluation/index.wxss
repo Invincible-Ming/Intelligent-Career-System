@@ -1,0 +1,17 @@
+.scope-note { color: var(--muted); font-size: 25rpx; line-height: 1.75; }
+.notice { color: var(--success); font-size: 27rpx; }
+.exp-name { font-size: 29rpx; font-weight: 600; }
+.exp-error { margin-top: 16rpx; color: var(--danger); font-size: 24rpx; }
+.exp-report { width: 100%; margin-top: 20rpx; }
+button.exp-report { width: 100%; max-width: none; margin-left: 0; margin-right: 0; }
+.running-hint { margin: 12rpx 0 24rpx; }
+.report-note { color: var(--muted); font-size: 24rpx; line-height: 1.7; }
+.empty-note { color: var(--warning); font-size: 26rpx; line-height: 1.7; }
+.dataset-desc { margin-top: 14rpx; }
+.range-heading { margin: 28rpx 0 16rpx; font-size: 28rpx; }
+.range-value { font-size: 29rpx; font-weight: 600; font-variant-numeric: tabular-nums; }
+.toggle-row { margin: 20rpx 0 4rpx; font-size: 27rpx; }
+.config-title { font-size: 29rpx; font-weight: 600; }
+.config-card { margin: 8rpx 0 24rpx; }
+.start-button { width: 100%; margin-top: 32rpx; }
+button.start-button { width: 100%; max-width: none; margin-left: 0; margin-right: 0; }

@@ -63,14 +63,16 @@
         "pages/job-description/index",
         "pages/task/index",
         "pages/plan/index",
-        "pages/document/index"
+        "pages/document/index",
+        "pages/mock-interview/index"
       ]
     },
     {
       "root": "pkg-admin",
       "name": "pkg-admin",
       "pages": [
-        "pages/credit-admin/index"
+        "pages/credit-admin/index",
+        "pages/evaluation/index"
       ]
     }
   ],

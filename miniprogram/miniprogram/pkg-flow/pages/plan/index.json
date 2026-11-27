@@ -1,1 +1,5 @@
-{"usingComponents":{}}
+{
+  "usingComponents": {},
+  "navigationBarTitleText": "准备方案",
+  "enablePullDownRefresh": true
+}

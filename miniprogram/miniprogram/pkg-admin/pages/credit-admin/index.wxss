@@ -1,3 +1,6 @@
-.search-row{display:flex;align-items:center;gap:16rpx}.search-row .input{flex:1;min-width:0}.search-row button{flex:none;width:auto;min-width:88rpx;margin:0;padding:16rpx}
+.search-row{display:flex;align-items:center;gap:16rpx}.search-row .field{flex:1;min-width:0}.search-row button{flex:none;width:auto;min-width:88rpx;margin:0;padding:16rpx}
 .balance-note{margin-top:18rpx}.grant-reason{height:180rpx;min-height:180rpx}button.grant-submit{width:100%;margin-top:26rpx}
 .grant-note{margin-top:20rpx;line-height:1.7}.positive,.notice{color:var(--accent)}.history-note{margin:12rpx 0;line-height:1.65;overflow-wrap:break-word}
+.scope-hint{margin-top:16rpx;line-height:1.7}
+.search-hint{text-align:center;margin-top:8rpx;line-height:1.7}
+.history-empty .state{padding:24rpx 0}

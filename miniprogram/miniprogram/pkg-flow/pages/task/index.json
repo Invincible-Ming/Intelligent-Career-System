@@ -1,1 +1,5 @@
-{"usingComponents":{}}
+{
+  "usingComponents": {},
+  "navigationBarTitleText": "任务进度",
+  "enablePullDownRefresh": true
+}

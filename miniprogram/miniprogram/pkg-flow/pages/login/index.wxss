@@ -4,3 +4,9 @@
 .login-card .section-title{font-size:34rpx;margin-top:30rpx}.login-card .subtitle{font-size:26rpx;margin-bottom:28rpx}
 .login-card .brand-lockup{max-width:100%}.login-footer{font-size:23rpx}
 button.submit{width:100%;max-width:none;margin-left:0;margin-right:0}
+
+.login-eyebrow{text-align:center;margin-bottom:10rpx}
+.login-tagline{text-align:center;color:var(--muted);font-size:26rpx;line-height:1.65;margin:0 0 28rpx}
+.login-hint{margin-top:20rpx;line-height:1.7}
+.registration-hint{text-align:center;margin-top:12rpx;line-height:1.7}
+.login-card .retry-bar{margin:0}

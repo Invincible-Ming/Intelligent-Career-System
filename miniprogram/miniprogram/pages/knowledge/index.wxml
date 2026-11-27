@@ -1,93 +1,268 @@
+<import src="../../templates/state.wxml"/>
 <view class="page library-page">
   <view class="page-header">
+    <view class="eyebrow">你的求职资料</view>
     <view class="row between header-row">
       <view class="title">资料库</view>
-      <button class="primary upload-button" bindtap="chooseUpload" loading="{{uploading}}" disabled="{{uploading}}" hover-class="tap">{{uploading?'处理中':'上传文件'}}</button>
+      <view class="row header-actions">
+        <button class="quiet small" bindtap="toggleAdd" hover-class="tap">添加资料</button>
+      </view>
     </view>
     <view class="subtitle">存好每份资料，用好每一次机会。</view>
   </view>
-  <view class="segmented">
-    <button class="segment {{tab==='files'?'active':''}}" data-tab="files" bindtap="tabChange" hover-class="tap">我的文件</button>
-    <button class="segment {{tab==='public'?'active':''}}" data-tab="public" bindtap="tabChange" hover-class="tap">公共资料</button>
-    <button class="segment {{tab==='search'?'active':''}}" data-tab="search" bindtap="tabChange" hover-class="tap">知识检索</button>
+
+  <view wx:if="{{addOpen}}" class="sub-card add-panel">
+    <button class="primary" bindtap="chooseUpload" loading="{{uploading}}" disabled="{{uploading}}" hover-class="tap">{{uploading ? '处理中' : '上传文件'}}</button>
+    <view class="muted small add-hint">已有简历、岗位描述或资料文件</view>
+    <button class="quiet" bindtap="pasteJob" hover-class="tap">粘贴岗位</button>
+    <view class="muted small add-hint">复制招聘信息，无需先创建文件</view>
+    <button wx:if="{{isAdmin}}" class="quiet" bindtap="batchUpload" disabled="{{uploading}}" hover-class="tap">批量上传公共资料</button>
   </view>
-  <view wx:if="{{error}}" class="error">{{error}}</view>
-  <block wx:if="{{tab==='files'}}">
-    <view class="row between paste-job-entry"><text class="muted small">没有文件？直接保存招聘信息</text><button class="quiet small" bindtap="pasteJob" hover-class="tap">粘贴岗位</button></view>
+
+  <view class="segmented">
+    <button class="segment {{tab === 'files' ? 'active' : ''}}" data-tab="files" bindtap="tabChange" hover-class="tap">我的文件</button>
+    <button class="segment {{tab === 'public' ? 'active' : ''}}" data-tab="public" bindtap="tabChange" hover-class="tap">公共资料</button>
+    <button class="segment {{tab === 'search' ? 'active' : ''}}" data-tab="search" bindtap="tabChange" hover-class="tap">知识检索</button>
+  </view>
+
+  <view wx:if="{{accountError}}" class="error">{{accountError}}</view>
+
+  <block wx:if="{{tab === 'files'}}">
+    <view class="row between paste-job-entry">
+      <text class="muted small">没有文件？直接保存招聘信息</text>
+      <button class="quiet small" bindtap="pasteJob" hover-class="tap">粘贴岗位</button>
+    </view>
     <view class="upload-note">从微信聊天选择文件 · 单文件最大 {{maxMb}} MB</view>
+
     <view class="file-filters">
-      <button wx:for="{{filters}}" wx:key="id" class="filter-button {{filter===item.id?'selected':''}}" data-id="{{item.id}}" bindtap="filterChange" hover-class="tap">{{item.label}}</button>
+      <button
+        wx:for="{{filters}}"
+        wx:key="id"
+        class="filter-button {{filter === item.id ? 'selected' : ''}}"
+        data-id="{{item.id}}"
+        bindtap="filterChange"
+        hover-class="tap"
+      >{{item.label}}</button>
     </view>
+
+    <view class="label">查找文件</view>
+    <input class="field" value="{{fileQuery}}" bindinput="fileQueryInput" placeholder="搜索文件名…" maxlength="200"/>
+
     <view class="section-heading">
-      <view class="file-count">共 {{fileTotal}} 份文件<text class="muted"> · 最近上传</text></view>
-      <button class="quiet small refresh-button" bindtap="refreshFiles" loading="{{loading}}" disabled="{{loading}}">刷新</button>
+      <view class="section-title">文件列表</view>
+      <view class="row heading-actions">
+        <button class="quiet small" bindtap="toggleBulk" hover-class="tap">{{bulkMode ? '完成管理' : '批量管理'}}</button>
+        <button class="quiet small refresh-button" bindtap="refreshFiles" loading="{{loading}}" disabled="{{loading}}">刷新</button>
+      </view>
     </view>
-    <view wx:if="{{loading&&!documents.length}}" class="empty"><view class="loading-dot"/>正在整理你的文件</view>
-    <view wx:elif="{{!loading&&!error&&!visibleDocuments.length}}" class="card empty">
-      <view class="empty-symbol">＋</view>
-      <view class="empty-title">{{filter!=='all'?'这里还没有这一类资料':'先存好第一份资料'}}</view>
-      <view>{{filter!=='all'?'切换类型查看其他文件，或上传一份新资料。':'简历、岗位描述、学习资料，都可以放在这里。'}}</view>
-      <button class="empty-upload" bindtap="chooseUpload" hover-class="tap">上传文件</button>
+    <view class="file-count">{{fileTotal}} 份文件 · 最近上传优先</view>
+
+    <view wx:if="{{bulkMode}}" class="sub-card bulk-bar">
+      <view class="row between">
+        <button class="quiet small" bindtap="selectAll" hover-class="tap">全选本页</button>
+        <button class="quiet small" bindtap="clearSelection" hover-class="tap">清空</button>
+        <button class="small danger bulk-delete" bindtap="deleteSelected" disabled="{{!selectedCount || deleting}}" hover-class="tap">删除所选（{{selectedCount}}）</button>
+      </view>
     </view>
-    <view wx:for="{{visibleDocuments}}" wx:key="id" class="card file-card">
-      <view class="file-info row">
-        <view class="file-type {{item.typeClass}}">{{item.extension}}</view>
-        <view class="grow">
-          <view class="file-name">{{item.filename}}</view>
-          <view class="file-meta"><text>{{item.label}}</text><text>{{item.visibility==='public'?'公共':'私有'}}</text><text class="file-status {{item.status}}">{{item.statusLabel}}</text></view>
-          <view wx:if="{{item.timeText}}" class="file-time">{{item.timeText}}</view>
+
+    <view wx:if="{{error && visibleDocuments.length}}" class="error">{{error}}</view>
+    <block wx:if="{{loading && !documents.length}}">
+      <template is="state-loading" data="{{text: stateCopy.loadingFiles}}"/>
+    </block>
+    <block wx:elif="{{error && !visibleDocuments.length}}">
+      <template is="state-error" data="{{text: error, hint: stateCopy.errorRetryHint}}"/>
+      <view class="retry-bar">
+        <button class="primary" bindtap="retry" hover-class="tap">{{actionCopy.retry}}</button>
+      </view>
+    </block>
+    <block wx:elif="{{!visibleDocuments.length && filesFiltered}}">
+      <template is="state-empty" data="{{title: emptyDocumentsFiltered.title, desc: emptyDocumentsFiltered.desc}}"/>
+    </block>
+    <block wx:elif="{{!visibleDocuments.length}}">
+      <template is="state-empty" data="{{title: emptyDocuments.title, desc: emptyDocuments.desc}}"/>
+      <view class="retry-bar">
+        <button class="primary" bindtap="chooseUpload" hover-class="tap">上传文件</button>
+      </view>
+    </block>
+    <block wx:else>
+      <view wx:for="{{visibleDocuments}}" wx:key="id" class="card file-card">
+        <view class="file-info row">
+          <view
+            wx:if="{{bulkMode}}"
+            class="file-check {{item.status === 'processing' ? 'is-disabled' : ''}}"
+            data-id="{{item.id}}"
+            bindtap="toggleSelect"
+          >
+            <view class="checkbox {{item.selected ? 'is-checked' : ''}}">{{item.selected ? '✓' : ''}}</view>
+          </view>
+          <view class="file-type {{item.typeClass}}">{{item.extension}}</view>
+          <view class="grow">
+            <view class="file-name">{{item.filename}}</view>
+            <view class="file-meta">
+              <text>{{item.label}}</text>
+              <text wx:if="{{item.visibility === 'public'}}">公共</text>
+              <text class="status-chip {{item.statusClass}}">{{item.statusLabel}}</text>
+            </view>
+            <view wx:if="{{item.timeText}}" class="file-time">{{item.timeText}}</view>
+          </view>
+        </view>
+
+        <view class="file-actions">
+          <button class="file-action" data-id="{{item.id}}" bindtap="preview" disabled="{{item.status !== 'ready'}}" hover-class="tap" aria-label="预览 {{item.filename}}">预览</button>
+          <button class="file-action" data-id="{{item.id}}" data-action="download" bindtap="fileAction" loading="{{busyFileId === item.id && busyAction === 'download'}}" disabled="{{!!busyFileId}}" hover-class="tap" aria-label="下载 {{item.filename}}">下载</button>
+          <button class="file-action {{expandedId === item.id ? 'is-open' : ''}}" data-id="{{item.id}}" bindtap="manage" hover-class="tap" aria-label="管理 {{item.filename}}">{{expandedId === item.id ? '收起管理' : '管理'}}</button>
+        </view>
+
+        <view wx:if="{{item.status === 'failed' && expandedId !== item.id}}" class="file-failure">
+          <text>解析未完成</text>
+          <button class="quiet small" data-id="{{item.id}}" data-action="retry" bindtap="fileAction" disabled="{{!!busyFileId}}">重试处理</button>
+        </view>
+
+        <view wx:if="{{expandedId === item.id}}" class="file-management">
+          <button wx:if="{{isAdmin && item.document_type === 'knowledge'}}" class="management-action" data-id="{{item.id}}" data-action="publication" bindtap="fileAction" disabled="{{!!busyFileId || item.status !== 'ready'}}">{{item.visibility === 'public' ? '取消公共发布' : '发布为公共资料'}}</button>
+          <button wx:if="{{item.document_type === 'job_description'}}" class="management-action" data-id="{{item.id}}" bindtap="editJob" disabled="{{item.status !== 'ready'}}" hover-class="tap">编辑岗位信息</button>
+          <button class="management-action" data-id="{{item.id}}" bindtap="viewDetails" hover-class="tap">查看详情</button>
+          <button class="management-action" data-id="{{item.id}}" data-action="rename" bindtap="fileAction" disabled="{{!!busyFileId}}" hover-class="tap">重命名</button>
+          <button wx:if="{{item.status === 'failed'}}" class="management-action" data-id="{{item.id}}" data-action="retry" bindtap="fileAction" disabled="{{!!busyFileId}}" hover-class="tap">重试处理</button>
+          <button class="management-action danger" data-id="{{item.id}}" data-action="delete" bindtap="fileAction" disabled="{{!!busyFileId}}" hover-class="tap">删除文件</button>
+        </view>
+
+        <view wx:if="{{detailId === item.id}}" class="file-detail sub-card">
+          <view wx:if="{{detailLoadingId === item.id}}" class="muted small detail-loading">
+            <view class="loading-dot"/>正在读取文件详情…
+          </view>
+          <view wx:elif="{{detailError}}" class="error">{{detailError}}</view>
+          <block wx:else>
+            <view wx:for="{{detailRows}}" wx:for-item="detail" wx:key="key" class="detail-row">
+              <view class="detail-key">{{detail.key}}</view>
+              <view class="detail-value">{{detail.value}}</view>
+            </view>
+          </block>
+          <button wx:if="{{detailError}}" class="quiet small" data-id="{{item.id}}" bindtap="viewDetails" hover-class="tap">{{actionCopy.retry}}</button>
         </view>
       </view>
-      <view class="file-actions">
-        <button class="file-action" data-id="{{item.id}}" bindtap="preview" disabled="{{item.status!=='ready'}}" hover-class="tap" aria-label="预览 {{item.filename}}">预览</button>
-        <button class="file-action" data-id="{{item.id}}" data-action="download" bindtap="fileAction" loading="{{busyFileId===item.id&&busyAction==='download'}}" disabled="{{!!busyFileId}}" hover-class="tap" aria-label="下载 {{item.filename}}">下载</button>
-        <button class="file-action {{expandedId===item.id?'is-open':''}}" data-id="{{item.id}}" bindtap="manage" hover-class="tap" aria-label="管理 {{item.filename}}">{{expandedId===item.id?'收起管理':'管理'}}</button>
-      </view>
-      <view wx:if="{{item.status==='failed'&&expandedId!==item.id}}" class="file-failure"><text>解析未完成</text><button class="quiet small" data-id="{{item.id}}" data-action="retry" bindtap="fileAction" disabled="{{!!busyFileId}}">重新处理</button></view>
-      <view wx:if="{{expandedId===item.id}}" class="file-management">
-        <button wx:if="{{isAdmin&&item.document_type==='knowledge'}}" class="management-action" data-id="{{item.id}}" data-action="publication" bindtap="fileAction" disabled="{{!!busyFileId||item.status!=='ready'}}">{{item.visibility==='public'?'取消公共发布':'发布为公共资料'}}</button>
-        <button class="management-action" data-id="{{item.id}}" data-action="rename" bindtap="fileAction" disabled="{{!!busyFileId}}" hover-class="tap">重命名</button>
-        <button wx:if="{{item.status==='failed'}}" class="management-action" data-id="{{item.id}}" data-action="retry" bindtap="fileAction" disabled="{{!!busyFileId}}" hover-class="tap">重新处理</button>
-        <button class="management-action danger" data-id="{{item.id}}" data-action="delete" bindtap="fileAction" disabled="{{!!busyFileId}}" hover-class="tap">删除文件</button>
-      </view>
-    </view>
-    <view wx:if="{{filePages>1}}" class="pagination">
-      <button class="page-button" data-delta="-1" bindtap="turnPage" disabled="{{loading||filePage<=1}}" hover-class="tap" aria-label="上一页文件">上一页</button>
+    </block>
+
+    <view wx:if="{{filePages > 1}}" class="pagination">
+      <button class="page-button" data-delta="-1" bindtap="turnPage" disabled="{{loading || filePage <= 1}}" hover-class="tap" aria-label="上一页文件">上一页</button>
       <text class="page-number">{{filePage}} / {{filePages}}</text>
-      <button class="page-button" data-delta="1" bindtap="turnPage" disabled="{{loading||filePage>=filePages}}" hover-class="tap" aria-label="下一页文件">下一页</button>
+      <button class="page-button" data-delta="1" bindtap="turnPage" disabled="{{loading || filePage >= filePages}}" hover-class="tap" aria-label="下一页文件">下一页</button>
     </view>
   </block>
-  <block wx:elif="{{tab==='public'}}">
+
+  <block wx:elif="{{tab === 'public'}}">
     <view class="upload-note">管理员发布，所有账号可检索。你的私有文件不会出现在这里。</view>
-    <view class="section-heading"><view class="file-count">共 {{publicTotal}} 份资料</view><button class="quiet small refresh-button" bindtap="refreshPublic" loading="{{publicLoading}}" disabled="{{publicLoading}}">刷新</button></view>
-    <view wx:if="{{publicLoading&&!publicDocuments.length}}" class="empty"><view class="loading-dot"/>正在查找公共资料</view>
-    <view wx:elif="{{!publicLoading&&!error&&!publicDocuments.length}}" class="card empty">管理员暂未发布公共资料</view>
-    <view wx:for="{{publicDocuments}}" wx:key="id" class="card file-card">
-      <view class="file-info row"><view class="file-type {{item.typeClass}}">{{item.extension}}</view><view class="grow"><view class="file-name">{{item.filename}}</view><view class="file-meta">公共资料</view></view></view>
-      <view class="file-actions"><button class="file-action" data-id="{{item.id}}" bindtap="preview">预览</button><button class="file-action" data-id="{{item.id}}" bindtap="downloadPublic">下载</button></view>
+    <view class="label">查找文件</view>
+    <input class="field" value="{{publicQuery}}" bindinput="publicQueryInput" placeholder="搜索文件名…" maxlength="200"/>
+    <view class="section-heading">
+      <view class="section-title">文件列表</view>
+      <button class="quiet small refresh-button" bindtap="refreshPublic" loading="{{publicLoading}}" disabled="{{publicLoading}}">刷新</button>
     </view>
-    <view wx:if="{{publicPages>1}}" class="pagination">
-      <button class="page-button" data-delta="-1" bindtap="turnPage" disabled="{{publicLoading||publicPage<=1}}" hover-class="tap" aria-label="上一页公共资料">上一页</button>
+    <view class="file-count">共 {{publicTotal}} 份资料</view>
+
+    <view wx:if="{{error && publicDocuments.length}}" class="error">{{error}}</view>
+    <block wx:if="{{publicLoading && !publicDocuments.length}}">
+      <template is="state-loading" data="{{text: stateCopy.loadingPublic}}"/>
+    </block>
+    <block wx:elif="{{error && !publicDocuments.length}}">
+      <template is="state-error" data="{{text: error, hint: stateCopy.errorRetryHint}}"/>
+      <view class="retry-bar">
+        <button class="primary" bindtap="retry" hover-class="tap">{{actionCopy.retry}}</button>
+      </view>
+    </block>
+    <block wx:elif="{{!publicDocuments.length && publicFiltered}}">
+      <template is="state-empty" data="{{title: emptyPublicFiltered.title, desc: emptyPublicFiltered.desc}}"/>
+    </block>
+    <block wx:elif="{{!publicDocuments.length}}">
+      <template is="state-empty" data="{{title: emptyPublic.title, desc: emptyPublic.desc}}"/>
+    </block>
+    <block wx:else>
+      <view wx:for="{{publicDocuments}}" wx:key="id" class="card file-card">
+        <view class="file-info row">
+          <view class="file-type {{item.typeClass}}">{{item.extension}}</view>
+          <view class="grow">
+            <view class="file-name">{{item.filename}}</view>
+            <view class="file-meta">
+              <text>公共资料</text>
+              <text>{{item.label}}</text>
+              <text class="status-chip {{item.statusClass}}">{{item.statusLabel}}</text>
+            </view>
+            <view wx:if="{{item.timeText}}" class="file-time">{{item.timeText}}</view>
+          </view>
+        </view>
+        <view class="file-actions">
+          <button class="file-action" data-id="{{item.id}}" bindtap="preview" disabled="{{item.status !== 'ready'}}" hover-class="tap">预览</button>
+          <button class="file-action" data-id="{{item.id}}" bindtap="downloadPublic" hover-class="tap">下载</button>
+        </view>
+      </view>
+    </block>
+
+    <view wx:if="{{publicPages > 1}}" class="pagination">
+      <button class="page-button" data-delta="-1" bindtap="turnPage" disabled="{{publicLoading || publicPage <= 1}}" hover-class="tap" aria-label="上一页公共资料">上一页</button>
       <text class="page-number">{{publicPage}} / {{publicPages}}</text>
-      <button class="page-button" data-delta="1" bindtap="turnPage" disabled="{{publicLoading||publicPage>=publicPages}}" hover-class="tap" aria-label="下一页公共资料">下一页</button>
+      <button class="page-button" data-delta="1" bindtap="turnPage" disabled="{{publicLoading || publicPage >= publicPages}}" hover-class="tap" aria-label="下一页公共资料">下一页</button>
     </view>
   </block>
+
   <block wx:else>
     <view class="card search-card">
       <view class="section-title">想从资料里找到什么？</view>
-      <textarea class="textarea search-input" value="{{query}}" bindinput="input" placeholder="例如：文档里介绍了哪些面试准备方法？" maxlength="2000"/>
-      <button class="primary search-button" bindtap="search" loading="{{searching}}" disabled="{{searching||!query}}" hover-class="tap">{{searching?'正在检索':'检索资料'}}</button>
+      <view class="label">检索问题</view>
+      <textarea class="textarea search-input" value="{{query}}" bindinput="input" placeholder="请输入检索问题" maxlength="2000"/>
+      <view class="row search-options">
+        <view class="grow">
+          <view class="label">检索策略</view>
+          <view class="picker"><text>{{searchModeName}}</text></view>
+        </view>
+        <view class="grow">
+          <view class="label">结果数量</view>
+          <picker range="{{topKLabels}}" value="{{topKIndex}}" bindchange="topKChange">
+            <view class="picker row between">
+              <text>{{topKLabels[topKIndex]}}</text>
+              <view class="chevron down"/>
+            </view>
+          </picker>
+        </view>
+      </view>
+      <button class="primary search-button" bindtap="search" loading="{{searching}}" disabled="{{searching}}" hover-class="tap">{{searching ? '正在检索' : '执行检索'}}</button>
+      <view wx:if="{{!query && !searched}}" class="muted small search-hint">请输入检索问题</view>
     </view>
+
     <view class="card retrieval-card">
       <view class="muted small">当前检索方式</view>
-      <picker wx:if="{{canChoose}}" range="{{providerLabels}}" value="{{providerIndex}}" bindchange="providerChange">
-        <view class="row between retrieval-picker"><view class="grow retrieval-name">{{providerLabels[providerIndex]}}</view><view class="row switch-label"><text>切换</text><view class="chevron"/></view></view>
-      </picker>
-      <view wx:else class="retrieval-name">{{providerLabels[providerIndex]}}</view>
-      <view class="muted small">{{provider==='ima'?'检索共享知识库，同时查找你的个人本地文件。':'公共资料 + 我的私有文件；结合语义与关键词召回，并进行重排。'}}</view>
+      <view class="retrieval-name">混合检索 + 重排序</view>
+      <view class="muted small">公共资料 + 我的私有文件；结合语义与关键词召回，并进行重排。</view>
     </view>
-    <view wx:if="{{searched}}" class="section-heading"><view class="section-title">检索结果 <text class="result-count">{{results.length}}</text></view></view>
-    <view wx:if="{{searched&&!results.length}}" class="card empty"><view class="empty-title">暂时没有找到相关内容</view><view>换一个关键词试试，或先上传相关资料。</view></view>
-    <view wx:for="{{results}}" wx:key="index" class="card result-card"><view class="result-source">{{item.chunk_metadata.visibility==='public'?'公共资料':'我的文件'}} · {{item.chunk_metadata.title||item.source}}</view><text class="text-content" selectable>{{item.content}}</text><button class="quiet result-link" data-id="{{item.document_id}}" bindtap="preview">查看来源内容 <text>›</text></button></view>
+
+    <view wx:if="{{error && results.length}}" class="error">{{error}}</view>
+    <block wx:if="{{searching}}">
+      <template is="state-loading" data="{{text: searchLoadingText}}"/>
+    </block>
+    <block wx:elif="{{error && !results.length}}">
+      <template is="state-error" data="{{text: error, hint: stateCopy.errorRetryHint}}"/>
+      <view class="retry-bar">
+        <button class="primary" bindtap="retry" hover-class="tap">{{actionCopy.retry}}</button>
+      </view>
+    </block>
+    <block wx:elif="{{searched}}">
+      <view class="section-heading">
+        <view class="section-title">检索结果 <text class="result-count">{{results.length}}</text></view>
+      </view>
+      <block wx:if="{{results.length}}">
+        <view wx:for="{{results}}" wx:key="index" class="card result-card">
+          <view class="row between result-header">
+            <view class="result-source grow">{{item.chunk_metadata.visibility === 'public' ? '公共资料' : '我的文件'}} · {{item.chunk_metadata.title || item.source}}</view>
+            <text wx:if="{{item.scoreText}}" class="muted small result-score">相关度 {{item.scoreText}}</text>
+          </view>
+          <text class="text-content" selectable>{{item.content}}</text>
+          <button class="quiet result-link" data-id="{{item.document_id}}" bindtap="preview" hover-class="tap">查看来源原文 <text>›</text></button>
+        </view>
+      </block>
+      <block wx:else>
+        <template is="state-empty" data="{{title: emptySearch.title, desc: emptySearch.desc}}"/>
+      </block>
+    </block>
   </block>
+
+  <view class="pull-hint">{{stateCopy.pullHint}}</view>
 </view>

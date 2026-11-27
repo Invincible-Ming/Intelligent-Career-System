@@ -58,7 +58,11 @@ button.danger { color:var(--danger); }
 .textarea { width:100%; min-height:260rpx; height:300rpx; padding:22rpx 24rpx; border-radius:18rpx;
   background:var(--soft); color:var(--text); font-size:28rpx; line-height:1.7; }
 .picker { display:flex; align-items:center; justify-content:space-between; gap:16rpx; padding:22rpx 24rpx;
-  background:var(--soft); border-radius:18rpx; min-height:92rpx; word-break:break-word; }
+  background:var(--surface); border:1rpx solid var(--line); border-radius:var(--radius-control);
+  min-height:92rpx; color:var(--text); word-break:break-word; }
+.picker > text { min-width:0; }
+picker .picker:active { background:var(--accent-soft); border-color:var(--accent); }
+picker .picker:active .chevron { border-color:var(--accent); }
 .chevron { flex:none; width:13rpx; height:13rpx; border-top:2rpx solid var(--muted); border-right:2rpx solid var(--muted); transform:rotate(45deg); margin-right:5rpx; }
 .chevron.down { transform:rotate(135deg); margin-top:-7rpx; }
 .small { font-size:24rpx; }
@@ -91,3 +95,134 @@ button.danger { color:var(--danger); }
 button,.pill,.segment{min-height:44px}
 .section-heading button{width:auto;margin:0}
 .actions button{width:0}
+/* A button is a full-width block by default; inside a horizontal `.row` that
+   pushes siblings out of the screen, so let those shrink to their label. */
+.row button{width:auto}
+.retry-bar button{width:auto;margin:0 8rpx}
+
+/* ==========================================================================
+   Design tokens. Mirrors the web app's styles.css so radius, type scale and
+   motion stay consistent across both clients.
+   ========================================================================== */
+page {
+  --accent-soft:#edf4ef; --warning:#93651c; --warning-bg:#fff5e4;
+  --danger-bg:#fceeed; --success:#31594c; --success-bg:#edf4ef;
+  --radius-card:26rpx; --radius-control:18rpx; --radius-chip:12rpx; --radius-pill:999rpx;
+  --motion-fast:160ms; --motion-base:220ms; --motion-slow:600ms;
+  --motion-ease:cubic-bezier(.22,.61,.36,1);
+  --fs-h1:44rpx; --fs-h2:34rpx; --fs-h3:31rpx; --fs-body:28rpx;
+  --fs-label:26rpx; --fs-meta:24rpx; --fs-micro:22rpx;
+}
+@media (prefers-color-scheme:dark) {
+  page { --accent-soft:#293a2f; --warning:#edc67f; --warning-bg:#3d3322;
+    --danger-bg:#412a29; --success:#a3c8b3; --success-bg:#293a2f; }
+}
+
+/* Shared loading / empty / error states, used by templates/state.wxml. */
+.state { padding:56rpx 28rpx; text-align:center; color:var(--muted); }
+.state-title { color:var(--text); font-size:31rpx; font-weight:600; margin-bottom:12rpx; }
+.state-desc { font-size:26rpx; line-height:1.7; }
+.state-hint { display:flex; align-items:center; justify-content:center;
+  font-size:24rpx; color:var(--muted); margin-top:24rpx; }
+.state-symbol { width:88rpx; height:88rpx; display:flex; align-items:center; justify-content:center;
+  margin:0 auto 24rpx; border-radius:24rpx; background:var(--soft);
+  color:var(--muted); font-size:38rpx; font-weight:500; }
+.state-error .state-symbol { background:var(--danger-bg); color:var(--danger); }
+.state-loading { padding:24rpx 0 40rpx; text-align:left; }
+.skeleton-card { background:var(--surface); border:1rpx solid var(--line);
+  border-radius:var(--radius-card); padding:28rpx; margin-bottom:20rpx; }
+.skeleton-line { height:24rpx; border-radius:8rpx; background:var(--soft);
+  margin:18rpx 0; animation:skeleton-pulse 1.6s var(--motion-ease) infinite; }
+.skeleton-line.w-40 { width:40%; } .skeleton-line.w-45 { width:45%; }
+.skeleton-line.w-55 { width:55%; } .skeleton-line.w-65 { width:65%; }
+.skeleton-line.w-85 { width:85%; } .skeleton-line.w-90 { width:90%; }
+@keyframes skeleton-pulse { 50% { opacity:.45; } }
+.state-inline-error { padding:18rpx 22rpx; border-radius:var(--radius-control);
+  background:var(--danger-bg); color:var(--danger); font-size:24rpx; margin:16rpx 0; }
+.retry-bar { display:flex; justify-content:center; margin:8rpx 0 28rpx; }
+.retry-bar button { min-width:220rpx; }
+.pull-hint { text-align:center; color:var(--muted); font-size:22rpx; padding:12rpx 0; }
+
+/* Detail rows, status chips, nested cards, step bars and filters. */
+.detail-row { display:flex; align-items:flex-start; gap:20rpx;
+  padding:16rpx 0; border-bottom:1rpx solid var(--line); font-size:26rpx; }
+.detail-row:last-child { border-bottom:0; }
+.detail-key { flex:none; width:180rpx; color:var(--muted); }
+.detail-value { flex:1; min-width:0; word-break:break-word; }
+.sub-card { background:var(--soft); border-radius:var(--radius-control);
+  padding:22rpx 24rpx; margin:16rpx 0; }
+.divider { height:1rpx; background:var(--line); margin:24rpx 0; }
+.status-chip { display:inline-block; padding:6rpx 16rpx; border-radius:var(--radius-pill);
+  background:var(--soft); color:var(--muted); font-size:22rpx; line-height:1.6; }
+.status-chip.is-ok { background:var(--success-bg); color:var(--success); }
+.status-chip.is-warn { background:var(--warning-bg); color:var(--warning); }
+.status-chip.is-bad { background:var(--danger-bg); color:var(--danger); }
+.chip { display:inline-block; padding:10rpx 22rpx; margin:8rpx 12rpx 0 0;
+  border-radius:var(--radius-pill); background:var(--soft);
+  color:var(--muted); font-size:24rpx; }
+.chip.is-active { background:var(--accent-soft); color:var(--accent); font-weight:500; }
+.filter-row { display:flex; flex-wrap:wrap; gap:8rpx; margin:16rpx 0; }
+.step-bar { display:flex; align-items:center; gap:12rpx; margin:8rpx 0 28rpx; }
+.step-item { flex:1; min-width:0; text-align:center; padding:16rpx 8rpx;
+  border-radius:var(--radius-chip); background:var(--soft);
+  color:var(--muted); font-size:24rpx; }
+.step-item.is-active { background:var(--accent-soft); color:var(--accent); font-weight:500; }
+.step-item.is-done { color:var(--text); }
+.badge-soft { background:var(--accent-soft); color:var(--accent);
+  border-radius:var(--radius-chip); padding:6rpx 14rpx; font-size:22rpx; }
+.meta-line { color:var(--muted); font-size:24rpx; line-height:1.7; }
+.entry-row { padding:22rpx 0; border-bottom:1rpx solid var(--line); }
+.entry-row:last-child { border-bottom:0; }
+.score-bar { height:10rpx; border-radius:var(--radius-pill);
+  background:var(--soft); overflow:hidden; margin:10rpx 0 20rpx; }
+.score-bar-fill { height:100%; background:var(--accent); border-radius:var(--radius-pill); }
+@media (prefers-reduced-motion:reduce) {
+  .skeleton-line { animation:none; }
+}
+
+/* ============================================================
+   UI Enhancement — align with web frontend visual polish
+   ============================================================ */
+
+/* Score-bar color tiers (used by wxml class bindings) */
+.score-bar-fill.is-high { background: #438165; }
+.score-bar-fill.is-mid  { background: #a07a3c; }
+.score-bar-fill.is-low  { background: #b34740; }
+
+/* Large score number color tiers */
+.score-num.is-high { color: #438165; }
+.score-num.is-mid  { color: #a07a3c; }
+.score-num.is-low  { color: #b34740; }
+
+/* Smooth card shadow on interaction */
+.card { transition: box-shadow .15s ease; }
+
+/* Entry CTA row transitions */
+.entry-cta { transition: background .15s ease; }
+
+/* Wallet card — gradient hero */
+.wallet {
+  background: linear-gradient(135deg, var(--accent) 0%, #438165 100%);
+  color: var(--on-accent);
+}
+.wallet .wallet-label,
+.wallet .balance-caption,
+.wallet .checkin-note,
+.wallet .wallet-note { color: rgba(255,255,255,0.72); }
+.wallet .balance text { color: rgba(255,255,255,0.65); }
+button.wallet-primary,
+.wallet button.primary {
+  background: rgba(255,255,255,0.18);
+  color: #fff;
+  border: none;
+}
+.wallet button.checked-in[disabled] {
+  background: rgba(255,255,255,0.10);
+  color: rgba(255,255,255,0.55);
+  opacity: 1;
+}
+
+/* Dark-mode wallet stays readable */
+@media (prefers-color-scheme: dark) {
+  .wallet { background: linear-gradient(135deg, #2a4a3c 0%, #1e3a2c 100%); }
+}

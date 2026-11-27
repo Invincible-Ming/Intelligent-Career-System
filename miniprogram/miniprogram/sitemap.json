@@ -1,7 +1,53 @@
 {
   "desc": "关于本文件的更多信息，请参考文档 https://developers.weixin.qq.com/miniprogram/dev/framework/sitemap.html",
-  "rules": [{
-  "action": "allow",
-  "page": "*"
-  }]
+  "rules": [
+    {
+      "action": "allow",
+      "page": "pages/chat/index"
+    },
+    {
+      "action": "allow",
+      "page": "pages/knowledge/index"
+    },
+    {
+      "action": "allow",
+      "page": "pages/match/index"
+    },
+    {
+      "action": "disallow",
+      "page": "pages/account/index"
+    },
+    {
+      "action": "disallow",
+      "page": "pkg-flow/pages/login/index"
+    },
+    {
+      "action": "disallow",
+      "page": "pkg-flow/pages/job-description/index"
+    },
+    {
+      "action": "disallow",
+      "page": "pkg-flow/pages/task/index"
+    },
+    {
+      "action": "disallow",
+      "page": "pkg-flow/pages/plan/index"
+    },
+    {
+      "action": "disallow",
+      "page": "pkg-flow/pages/document/index"
+    },
+    {
+      "action": "disallow",
+      "page": "pkg-flow/pages/mock-interview/index"
+    },
+    {
+      "action": "disallow",
+      "page": "pkg-admin/pages/credit-admin/index"
+    },
+    {
+      "action": "disallow",
+      "page": "pkg-admin/pages/evaluation/index"
+    }
+  ]
 }

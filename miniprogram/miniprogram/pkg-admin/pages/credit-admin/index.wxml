@@ -1,29 +1,75 @@
+<import src="../../templates/state.wxml"/>
+
 <view class="page credit-admin-page">
-  <view class="eyebrow">管理员</view><view class="title">积分管理</view>
-  <view class="subtitle">为用户补充积分，每次发放都有记录。</view>
-  <view wx:if="{{error}}" class="error">{{error}}</view>
-  <view wx:if="{{notice}}" class="card notice">{{notice}}</view>
-  <view class="card">
-    <view class="section-title">查找账号</view>
-    <view class="search-row"><input class="input" value="{{query}}" bindinput="queryInput" bindconfirm="search" maxlength="32" placeholder="输入用户名" confirm-type="search" disabled="{{submitting}}"/><button class="quiet small" bindtap="search" loading="{{loading}}" disabled="{{submitting}}">查找</button></view>
-    <block wx:if="{{authorized&&users.length}}">
-      <view class="label">发放给</view>
-      <picker range="{{users}}" range-key="username" value="{{userIndex}}" bindchange="userChange" disabled="{{submitting}}"><view class="picker row between"><text>{{users[userIndex].username}}</text><view class="chevron down"/></view></picker>
-      <view class="muted small balance-note">当前可用 {{users[userIndex].balanceText}} 分{{users[userIndex].is_active?'':' · 账号已停用'}}</view>
-      <button wx:if="{{hasMore}}" class="quiet small" bindtap="moreUsers" disabled="{{submitting}}">加载更多账号</button>
-    </block>
-    <view wx:elif="{{authorized&&!loading}}" class="muted small">没有找到账号，请换个关键词。</view>
+  <view class="page-header">
+    <view class="eyebrow">管理员工作台</view>
+    <view class="title">积分管理</view>
+    <view class="subtitle">为用户发放积分，查看余额与发放记录。</view>
   </view>
-  <view wx:if="{{authorized&&users.length}}" class="card">
-    <view class="section-title">发放积分</view>
-    <view class="label">增加积分</view><input class="input" type="digit" value="{{amount}}" bindinput="amountInput" maxlength="10" placeholder="例如 100" disabled="{{submitting}}"/>
-    <view class="label">发放原因</view><textarea class="textarea grant-reason" value="{{reason}}" bindinput="reasonInput" maxlength="200" placeholder="例如：内测体验奖励、客服补偿" disabled="{{submitting}}"/>
-    <button class="primary grant-submit" bindtap="submit" loading="{{submitting}}" disabled="{{submitting||!users[userIndex].is_active}}" hover-class="tap">确认发放</button>
-    <view class="muted small grant-note">积分会计入用户明细，并记录操作管理员与发放原因。</view>
-  </view>
-  <view wx:if="{{authorized&&users.length}}" class="card">
-    <view class="section-title">最近发放记录</view>
-    <view wx:for="{{history}}" wx:key="id" class="list-row"><view class="row between"><text>{{item.actor_username||'管理员'}}</text><text class="positive">{{item.pointsText}}</text></view><view class="history-note">{{item.note}}</view><view class="muted small">{{item.timeText}}</view></view>
-    <view wx:if="{{!history.length}}" class="muted small">该账号暂无管理员发放记录。</view>
-  </view>
+
+  <!-- 首次加载失败：整页异常态 + 重试 -->
+  <block wx:if="{{error && !authorized}}">
+    <template is="state-error" data="{{text: error, hint: stateCopy.errorRetryHint}}"/>
+    <view class="retry-bar">
+      <button class="primary" bindtap="retry" hover-class="tap">{{actionCopy.retry}}</button>
+    </view>
+  </block>
+
+  <!-- 首次载入骨架屏 -->
+  <block wx:elif="{{loading && !authorized}}">
+    <template is="state-loading" data="{{text: stateCopy.loading}}"/>
+  </block>
+
+  <block wx:else>
+    <view wx:if="{{error}}" class="error">{{error}}</view>
+    <view wx:if="{{notice}}" class="card notice">{{notice}}</view>
+
+    <view class="card">
+      <view class="section-title">查找账号</view>
+      <view class="search-row">
+        <input class="field" value="{{query}}" bindinput="queryInput" bindconfirm="search" maxlength="32" placeholder="输入用户名" confirm-type="search" disabled="{{submitting}}"/>
+        <button class="quiet small" bindtap="search" loading="{{loading}}" disabled="{{submitting}}">查找 / 刷新账号</button>
+      </view>
+
+      <block wx:if="{{authorized && users.length}}">
+        <view class="label">发放给</view>
+        <picker range="{{users}}" range-key="username" value="{{userIndex}}" bindchange="userChange" disabled="{{submitting}}">
+          <view class="picker row between"><text>{{users[userIndex].username}}</text><view class="chevron down"/></view>
+        </picker>
+        <view class="muted small balance-note">当前可用 {{users[userIndex].balanceText}} 分{{users[userIndex].is_active ? '' : ' · 账号已停用'}}</view>
+        <view wx:if="{{hasMore}}" class="muted small scope-hint">仅显示前 100 个账号，请输入更具体的用户名查找。</view>
+        <button wx:if="{{hasMore}}" class="quiet small" bindtap="moreUsers" disabled="{{submitting}}">加载更多账号</button>
+      </block>
+
+      <block wx:elif="{{authorized && !loading && !users.length}}">
+        <template is="state-empty" data="{{title: emptyAdminUsers.title, desc: emptyAdminUsers.desc}}"/>
+        <view class="muted small search-hint">没有找到账号，请换个关键词查找。</view>
+      </block>
+    </view>
+
+    <view wx:if="{{authorized && users.length}}" class="card">
+      <view class="section-title">发放积分</view>
+      <view class="label">增加积分</view>
+      <input class="field" type="digit" value="{{amount}}" bindinput="amountInput" maxlength="10" placeholder="例如 100" disabled="{{submitting}}"/>
+      <view class="label">发放原因</view>
+      <textarea class="textarea grant-reason" value="{{reason}}" bindinput="reasonInput" maxlength="200" placeholder="例如：内测体验奖励、客服补偿" disabled="{{submitting}}"/>
+      <button class="primary grant-submit" bindtap="submit" loading="{{submitting}}" disabled="{{submitting || !users[userIndex].is_active}}" hover-class="tap">确认发放</button>
+      <view class="muted small grant-note">积分会计入用户明细，并记录操作管理员与发放原因。</view>
+    </view>
+
+    <view wx:if="{{authorized && users.length}}" class="card">
+      <view class="section-title">最近发放记录</view>
+      <view wx:for="{{history}}" wx:key="id" class="list-row">
+        <view class="row between"><text>{{item.actor_username || '管理员'}}</text><text class="positive">{{item.pointsText}}</text></view>
+        <view class="history-note">{{item.note}}</view>
+        <view class="muted small">{{item.timeText}}</view>
+      </view>
+      <!-- 空态文案：该账号暂无管理员发放记录。 -->
+      <view wx:if="{{!history.length}}" class="history-empty">
+        <template is="state-empty" data="{{title: emptyAdminGrants.title, desc: emptyAdminGrants.desc}}"/>
+      </view>
+    </view>
+
+    <view class="pull-hint">{{stateCopy.pullHint}}</view>
+  </block>
 </view>

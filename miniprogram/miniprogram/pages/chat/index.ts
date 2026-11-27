@@ -1,4 +1,5 @@
 import { errorMessage, notifyError, request, uuid } from '../../services/api'
+import { ACTION_COPY, EMPTY_COPY, STATE_COPY } from '../../services/constants'
 import { requireSession, session } from '../../services/session'
 import { markdown } from '../../services/markdown'
 import { streamChat } from '../../services/stream'
@@ -24,15 +25,21 @@ function renderMessages(messages: Message[]): Message[] {
       const text = status === 'completed' && typeof call.result_count === 'number' ? (call.name==='search_web'?'返回 '+call.result_count+' 条候选':'找到 '+call.result_count+' 条结果') : labels[status] || '已返回'
       return {...call,statusText:text+(call.reused?' · 复用已有返回':'')+(typeof call.duration_ms === 'number'?' · '+(call.duration_ms/1000).toFixed(1)+' 秒':'')}
     }),
-    sources:(message.sources || []).map(source => ({...source,display_id:source.citation_id.replace(/^S/,''),location:(source.source==='web'?'公开网页':source.source==='ima'?'ima 知识库':source.visibility==='public'?'公共资料':'我的文件')
+    sources:(message.sources || []).map(source => ({...source,display_id:source.citation_id.replace(/^S/,''),location:(source.source==='web'?'公开网页':source.visibility==='public'?'公共资料':'我的文件')
       +(source.page_start?' · 第 '+source.page_start+(source.page_end&&source.page_end!==source.page_start?'–'+source.page_end:'')+' 页':'')
       +(source.section?' · '+source.section:'')})) }))
 }
 Page({
   _historyRequest: 0,
   _pendingPrompt: '',
+  _lastPrompt: '',
   _flushTimer: undefined as ReturnType<typeof setTimeout> | undefined,
-  data: { username:'', draft:'', quickPrompts:['帮我改简历','模拟面试','拆解岗位 JD'], messages:[] as Message[], conversations:[] as Conversation[], conversationId:'', sending:false, webSearch:false, historyOpen:false, error:'', scrollTo:'', maxChars:4000, chatTimeoutSeconds:90, historyOffset:0, canLoadMore:false, loadingHistory:false },
+  data: {
+    username:'', draft:'', quickPrompts:['帮我改简历','模拟面试','拆解岗位 JD'], messages:[] as Message[], conversations:[] as Conversation[], conversationId:'', sending:false, webSearch:false, historyOpen:false, error:'', scrollTo:'', maxChars:4000, chatTimeoutSeconds:90, historyOffset:0, canLoadMore:false, loadingHistory:false,
+    conversationsEmpty: EMPTY_COPY.conversations, stateCopy: STATE_COPY, actionCopy: ACTION_COPY,
+    errorHint:'历史记录会保存已接收的内容，请先核对再发起下一次提问。',
+    stoppedNotice:'', retryPrompt:'',
+  },
   onLoad() { alive = true },
   async onShow() {
     alive = visible = true
@@ -48,6 +55,12 @@ Page({
   },
   onHide() { visible = false; this.stop() },
   onUnload() { alive = visible = false; this.stop() },
+  async onPullDownRefresh() {
+    // 只刷新会话列表，绝不打断或重跑正在进行的流式任务。
+    try { await this.loadConversations() }
+    catch (error) { if (visible) notifyError(error) }
+    finally { wx.stopPullDownRefresh() }
+  },
   input(e: WechatMiniprogram.Input) { this.setData({ draft:e.detail.value }) },
   useQuickPrompt(e: WechatMiniprogram.TouchEvent) {
     const text = String(e.currentTarget.dataset.text || '')
@@ -95,7 +108,7 @@ Page({
   async openConversation(e: WechatMiniprogram.TouchEvent) {
     if (this.data.sending) return
     const id = String(e.currentTarget.dataset.id)
-    this.setData({ conversationId:id, messages:[], historyOpen:false, error:'', canLoadMore:false, historyOffset:0 })
+    this.setData({ conversationId:id, messages:[], historyOpen:false, error:'', stoppedNotice:'', retryPrompt:'', canLoadMore:false, historyOffset:0 })
     try { await this.loadLatest(id) } catch (error) { notifyError(error) }
   },
   async loadMore() {
@@ -115,28 +128,31 @@ Page({
   newChat() {
     if (this.data.sending) return
     this._historyRequest++
-    this.setData({ conversationId:'', messages:[], draft:'', error:'', historyOpen:false, canLoadMore:false, historyOffset:0, loadingHistory:false })
+    this.setData({ conversationId:'', messages:[], draft:'', error:'', stoppedNotice:'', retryPrompt:'', historyOpen:false, canLoadMore:false, historyOffset:0, loadingHistory:false })
   },
   async manageConversation(e: WechatMiniprogram.TouchEvent) {
     const id = String(e.currentTarget.dataset.id), conv = this.data.conversations.find(item => item.id === id)
     if (!conv) return
-    const choice = await wx.showActionSheet({ itemList:['重命名', conv.pinned ? '取消置顶' : '置顶', '删除对话'] }).catch(() => null)
+    const choice = await wx.showActionSheet({ itemList:['重命名', conv.pinned ? '取消置顶' : '置顶', '删除'] }).catch(() => null)
     if (!choice) return
     try {
       if (choice.tapIndex === 2) {
-        const confirmation = await wx.showModal({ title:'删除这段对话？', content:'删除后无法恢复。', confirmText:'删除', confirmColor:'#b4453d' })
+        const confirmation = await wx.showModal({ title:'删除这段对话？', content:'删除后无法恢复。', confirmText:'确认删除', confirmColor:'#b4453d' })
         if (!confirmation.confirm) return
         await request('/chat/conversations/' + id, 'DELETE')
         if (this.data.conversationId === id) this.newChat()
+        wx.showToast({ title:'对话已删除', icon:'none' })
       } else if (choice.tapIndex === 1) {
         await request('/chat/conversations/' + id + '/update?pinned=' + !conv.pinned, 'POST')
+        wx.showToast({ title: conv.pinned ? '已取消置顶' : '已置顶', icon:'none' })
       } else {
-        const result = await wx.showModal({ title:'重命名对话', editable:true, placeholderText:conv.title })
+        const result = await wx.showModal({ title:'重命名对话', editable:true, placeholderText:conv.title, confirmText:'保存', cancelText:'取消' })
         if (!result.confirm || !result.content?.trim()) return
         await request('/chat/conversations/' + id + '/update?title=' + encodeURIComponent(result.content.trim()), 'POST')
+        wx.showToast({ title:'已重命名', icon:'none' })
       }
       await this.loadConversations()
-    } catch (error) { notifyError(error) }
+    } catch (error) { wx.showToast({ title:'操作失败：' + errorMessage(error), icon:'none', duration:3000 }) }
   },
   toBottom() {
     if (!alive || !visible) return
@@ -152,7 +168,10 @@ Page({
     stream?.stop()
     if (alive) {
       // Cancelling during conversation creation restores the unsent question.
-      this.setData({ sending:false, loadingHistory:false, ...(this._pendingPrompt ? { draft:this._pendingPrompt } : {}) })
+      // onHide/onUnload already set visible=false, so only a user-initiated
+      // Stop shows the "已停止生成" notice.
+      this.setData({ sending:false, loadingHistory:false, ...(this._pendingPrompt ? { draft:this._pendingPrompt } : {}),
+        ...(stream && visible ? { stoppedNotice:'已停止生成，已产生的用量仍会结算。', retryPrompt:this._lastPrompt } : {}) })
     }
     this._pendingPrompt = ''
     if (stream && alive && visible && id) {
@@ -165,12 +184,20 @@ Page({
       })
     }
   },
+  retryGeneration() {
+    const prompt = this.data.retryPrompt
+    if (!prompt || this.data.sending || this.data.loadingHistory || !visible) return
+    this.setData({ error:'', stoppedNotice:'', retryPrompt:'', draft:prompt })
+    void this.send()
+  },
   async send() {
     const prompt = this.data.draft.trim()
-    if (!prompt || this.data.sending || this.data.loadingHistory || !visible) return
+    if (!prompt) { wx.showToast({ title:'请输入一个具体问题', icon:'none' }); return }
+    if (this.data.sending || this.data.loadingHistory || !visible) return
     const epoch = ++generation, webSearch = this.data.webSearch
     this._pendingPrompt = prompt
-    this.setData({ sending:true, error:'', draft:'', historyOpen:false })
+    this._lastPrompt = prompt
+    this.setData({ sending:true, error:'', draft:'', historyOpen:false, stoppedNotice:'', retryPrompt:'' })
     try {
       let id = this.data.conversationId
       if (!id) {
@@ -185,7 +212,7 @@ Page({
       this._pendingPrompt = ''
       const messages = this.data.messages.concat([
         { id: uuid(), role:'user', content:prompt },
-        { id: uuid(), role:'assistant', content:'', progress:{stage:'preparing',label:'我在准备回复…'} },
+        { id: uuid(), role:'assistant', content:'', progress:{stage:'preparing',label:'正在生成回复…'} },
       ])
       this.setData({ messages }); this.toBottom()
       const index = messages.length - 1
@@ -249,6 +276,7 @@ Page({
       if (this._flushTimer) { clearTimeout(this._flushTimer); this._flushTimer = undefined }
       flush()
       if (alive && visible && epoch === generation) {
+        this.setData({ retryPrompt:'', stoppedNotice:'' })
         await this.loadLatest(id)
         await this.loadConversations()
       }
@@ -256,7 +284,7 @@ Page({
       // 流中断时不在此处 flush：未完成的内容以服务端记录为准，后续 loadLatest 会拉回
       if (this._flushTimer) { clearTimeout(this._flushTimer); this._flushTimer = undefined }
       if (alive && visible && epoch === generation) {
-        this.setData({ error:errorMessage(error), ...(this._pendingPrompt ? { draft:this._pendingPrompt } : {}) })
+        this.setData({ error:errorMessage(error), retryPrompt:this._lastPrompt, stoppedNotice:'', ...(this._pendingPrompt ? { draft:this._pendingPrompt } : {}) })
       }
     } finally {
       if (alive && epoch === generation) {

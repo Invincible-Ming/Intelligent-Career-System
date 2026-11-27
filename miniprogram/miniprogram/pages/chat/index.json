@@ -1,1 +1,5 @@
-{"usingComponents":{}}
+{
+  "usingComponents": {},
+  "navigationBarTitleText": "对话",
+  "enablePullDownRefresh": true
+}

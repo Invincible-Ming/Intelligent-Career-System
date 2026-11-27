@@ -1,0 +1,44 @@
+<!-- Shared loading / empty / error states.
+     Import from /templates/state.wxml and render with the template tag.
+     Templates deliberately carry no buttons: each page binds its own retry
+     handler next to the template, which keeps event binding static. -->
+<template name="state-loading">
+  <view class="state state-loading" aria-role="status">
+    <view class="skeleton-card">
+      <view class="skeleton-line w-40"></view>
+      <view class="skeleton-line w-85"></view>
+      <view class="skeleton-line w-65"></view>
+    </view>
+    <view class="skeleton-card">
+      <view class="skeleton-line w-55"></view>
+      <view class="skeleton-line w-90"></view>
+      <view class="skeleton-line w-45"></view>
+    </view>
+    <view class="state-hint">
+      <view class="loading-dot"></view>{{text || '正在加载…'}}
+    </view>
+  </view>
+</template>
+
+<template name="state-empty">
+  <view class="state state-empty">
+    <view class="state-symbol">▤</view>
+    <view class="state-title">{{title || '暂无内容'}}</view>
+    <view wx:if="{{desc}}" class="state-desc">{{desc}}</view>
+  </view>
+</template>
+
+<template name="state-error">
+  <view class="state state-error">
+    <view class="state-symbol">!</view>
+    <view class="state-title">出了点问题</view>
+    <view class="state-desc">{{text || '服务暂不可用，请稍后重试'}}</view>
+    <view wx:if="{{hint}}" class="state-hint small">{{hint}}</view>
+  </view>
+</template>
+
+<template name="state-inline-error">
+  <view class="state-inline-error">
+    <text>{{text || '服务暂不可用，请稍后重试'}}</text>
+  </view>
+</template>

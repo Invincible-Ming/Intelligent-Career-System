@@ -1,0 +1,200 @@
+<import src="../../templates/state.wxml"/>
+
+<!-- 单题反馈：练习中展示最新一题，报告里逐题复用同一段结构。 -->
+<template name="turn-feedback">
+  <view class="card fb-card">
+    <view class="fb-total">
+      <text class="fb-score score-num {{fb.feedback.score>=80?'is-high':fb.feedback.score>=60?'is-mid':'is-low'}}">{{fb.feedback.score}}</text>
+      <text class="fb-outof">/ 100</text>
+      <text class="muted small fb-caption">本题评分</text>
+    </view>
+    <view class="fb-dim">
+      <text class="fb-dim-name">内容准确性</text>
+      <view class="score-bar"><view class="score-bar-fill {{fb.feedback.accuracy>=80?'is-high':fb.feedback.accuracy>=60?'is-mid':'is-low'}}" style="width:{{fb.feedback.accuracy}}%"></view></view>
+      <text class="fb-dim-value">{{fb.feedback.accuracy}}</text>
+    </view>
+    <view class="fb-dim">
+      <text class="fb-dim-name">表达清晰度</text>
+      <view class="score-bar"><view class="score-bar-fill {{fb.feedback.clarity>=80?'is-high':fb.feedback.clarity>=60?'is-mid':'is-low'}}" style="width:{{fb.feedback.clarity}}%"></view></view>
+      <text class="fb-dim-value">{{fb.feedback.clarity}}</text>
+    </view>
+    <view class="fb-dim">
+      <text class="fb-dim-name">逻辑结构</text>
+      <view class="score-bar"><view class="score-bar-fill {{fb.feedback.structure>=80?'is-high':fb.feedback.structure>=60?'is-mid':'is-low'}}" style="width:{{fb.feedback.structure}}%"></view></view>
+      <text class="fb-dim-value">{{fb.feedback.structure}}</text>
+    </view>
+    <view wx:if="{{fb.feedback.comment}}" class="text-content fb-comment">{{fb.feedback.comment}}</view>
+    <view class="divider"></view>
+    <view class="fb-label">做得好的地方</view>
+    <view wx:for="{{fb.feedback.strengths}}" wx:key="*this" class="text-content fb-point">· {{item}}</view>
+    <view class="fb-label">下次可以这样改进</view>
+    <view wx:for="{{fb.feedback.improvements}}" wx:key="*this" class="text-content fb-point">· {{item}}</view>
+    <view class="fb-label">参考表达</view>
+    <view class="sub-card text-content">{{fb.feedback.example_answer}}</view>
+    <view class="muted small">参考表达需要结合你的真实经历调整。</view>
+  </view>
+</template>
+
+<view class="page mock-page">
+  <!-- 首页：开始练习入口 + 我的练习 -->
+  <block wx:if="{{view==='home'}}">
+    <view class="page-header">
+      <view class="eyebrow">模拟面试 · 文字练习</view>
+      <view class="title">模拟面试</view>
+      <view class="subtitle">逐题作答，提交后查看评分与改进建议。</view>
+    </view>
+
+    <block wx:if="{{loading}}">
+      <template is="state-loading" data="{{text:'正在读取练习记录…'}}"/>
+    </block>
+
+    <block wx:elif="{{error}}">
+      <template is="state-error" data="{{text:error,hint:'可以点击重试；已保存的内容不会丢失。'}}"/>
+      <view class="retry-bar"><button class="quiet small" bindtap="refresh">重试</button></view>
+    </block>
+
+    <block wx:else>
+      <view class="card">
+        <view class="section-title">开始一场模拟面试</view>
+        <block wx:if="{{banks.length}}">
+          <view class="label">选择面试题库</view>
+          <picker range="{{banks}}" range-key="title" value="{{bankIndex}}" bindchange="bankChange" disabled="{{creating}}">
+            <view class="picker row between">
+              <text>{{banks[bankIndex].title}}</text>
+              <view class="chevron down"/>
+            </view>
+          </picker>
+          <view class="row between range-heading">
+            <view>本次面试题数</view>
+            <text class="range-value">{{questionCount}} 题</text>
+          </view>
+          <slider min="1" max="{{maxQuestionCount}}" value="{{questionCount}}" bindchange="countChange" activeColor="#59816c" block-size="22" disabled="{{creating}}"/>
+          <view class="muted small">题库共 {{banks[bankIndex].count}} 题</view>
+          <button class="primary entry-button" bindtap="startPractice" loading="{{creating}}" disabled="{{creating}}" hover-class="tap">进入文字面试</button>
+        </block>
+        <block wx:else>
+          <view class="empty-note">先在「面试题库」中选择岗位匹配报告并生成题目，再回来开始模拟面试。</view>
+          <button class="quiet small go-plan" bindtap="goPlan">去生成面试题库</button>
+        </block>
+        <view class="muted small entry-note">语音面试暂仅在网页端提供</view>
+      </view>
+
+      <view class="section-heading">
+        <view class="section-title">我的练习</view>
+        <button class="quiet small" bindtap="refresh">刷新</button>
+      </view>
+
+      <block wx:if="{{history.length}}">
+        <view wx:for="{{history}}" wx:key="id" class="card list-row history-row">
+          <view class="history-title">{{item.title}}</view>
+          <view class="history-meta">
+            <text class="status-chip {{item.active?'is-warn':''}}">{{item.statusText}}</text>
+            <text>{{item.answered_count}} / {{item.question_count}} 题 · {{item.timeText}}</text>
+          </view>
+          <button class="quiet small history-action" data-id="{{item.id}}" bindtap="openHistory" hover-class="tap">{{item.active?'继续练习':'查看报告'}}</button>
+        </view>
+      </block>
+      <block wx:else>
+        <template is="state-empty" data="{{title:'还没有练习记录',desc:'选择上面的方式开始。'}}"/>
+      </block>
+    </block>
+  </block>
+
+  <!-- 练习视图：进度 / 作答 / 反馈 / 报告 -->
+  <block wx:if="{{view==='session'}}">
+    <view class="row between session-bar">
+      <button class="quiet small" bindtap="goHome">返回</button>
+      <view class="grow session-title">{{title}}</view>
+      <button class="quiet small" bindtap="refresh">刷新</button>
+      <button wx:if="{{!terminal}}" class="quiet small" bindtap="finishPractice" disabled="{{submitting}}">结束练习</button>
+    </view>
+
+    <block wx:if="{{sessionLoading}}">
+      <template is="state-loading" data="{{text:'正在载入本次练习…'}}"/>
+    </block>
+
+    <block wx:elif="{{error}}">
+      <template is="state-error" data="{{text:error,hint:'可点击刷新核对进度后继续；同一编号重复提交会复用已保存的点评。'}}"/>
+      <view class="retry-bar">
+        <button class="quiet small" bindtap="refresh">刷新进度</button>
+        <button wx:if="{{answer && !terminal}}" class="quiet small" bindtap="submitAnswer">重试提交</button>
+      </view>
+    </block>
+
+    <block wx:else>
+      <view class="card">
+        <view class="row between progress-head">
+          <text class="badge-soft">{{progressText}}</text>
+          <text wx:if="{{question}}" class="muted small">{{question.type}}</text>
+        </view>
+        <view class="score-bar"><view class="score-bar-fill" style="width:{{progressPct}}%"></view></view>
+        <view wx:if="{{question}}" class="question-text">{{question.text}}</view>
+        <view wx:else class="question-text">本次练习已完成</view>
+      </view>
+
+      <block wx:if="{{!terminal}}">
+        <view class="card">
+          <view class="label">你的回答</view>
+          <textarea class="textarea answer-input" value="{{answer}}" bindinput="answerInput" maxlength="4000" placeholder="结合真实经历，讲清背景、你的做法和结果…" disabled="{{submitting}}"/>
+          <view class="muted small">最多 4000 字</view>
+          <view wx:if="{{answerError}}" class="error">{{answerError}}</view>
+          <button class="primary submit-button" bindtap="submitAnswer" loading="{{submitting}}" disabled="{{submitting}}" hover-class="tap">提交回答</button>
+        </view>
+
+        <block wx:if="{{feedbackTurn}}">
+          <view class="section-heading">
+            <view class="section-title">本题反馈</view>
+            <text class="badge-soft">第 {{feedbackTurn.number}} 题</text>
+          </view>
+          <template is="turn-feedback" data="{{fb:feedbackTurn}}"/>
+        </block>
+      </block>
+
+      <block wx:else>
+        <block wx:if="{{report}}">
+          <view class="card">
+            <view class="section-title">练习报告</view>
+            <view class="report-grid">
+              <view class="report-cell">
+                <view class="muted small">本次练习均分</view>
+                <view class="report-value">{{reportScoreText}}</view>
+              </view>
+              <view class="report-cell">
+                <view class="muted small">完成题目</view>
+                <view class="report-value">{{report.answered}} / {{report.total}}</view>
+              </view>
+              <view class="report-cell">
+                <view class="muted small">练习用时</view>
+                <view class="report-value">{{reportDuration}}</view>
+              </view>
+            </view>
+            <block wx:if="{{report.improvements.length}}">
+              <view class="divider"></view>
+              <view class="section-title">下次练习，优先改进这些地方</view>
+              <view wx:for="{{report.improvements}}" wx:key="*this" class="list-row text-content">· {{item}}</view>
+            </block>
+          </view>
+        </block>
+
+        <block wx:if="{{turns.length}}">
+          <view class="section-heading">
+            <view class="section-title">逐题反馈</view>
+            <text class="badge-soft">{{turns.length}} 题</text>
+          </view>
+          <view wx:for="{{turns}}" wx:key="number" class="card">
+            <view class="sub-card">
+              <view class="label">第 {{item.number}} 题</view>
+              <view class="text-content">{{item.question}}</view>
+              <view class="divider"></view>
+              <view class="muted small">你的回答</view>
+              <view class="text-content">{{item.answer}}</view>
+            </view>
+            <template is="turn-feedback" data="{{fb:item}}"/>
+          </view>
+        </block>
+      </block>
+
+      <view class="retry-bar"><button class="quiet small" bindtap="goHome">返回</button></view>
+    </block>
+  </block>
+</view>

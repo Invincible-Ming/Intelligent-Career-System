@@ -19,3 +19,27 @@
 .history-bottom { margin-top:22rpx; color:var(--muted); font-size:23rpx; }
 .history-link { gap:12rpx; font-size:23rpx; }
 button.match-submit{width:100%;max-width:none;margin:0}
+.l2-nav { margin:0 0 28rpx; }
+.l2-nav .segment { font-size:26rpx; }
+.page-header-sub { margin:-8rpx 0 20rpx; }
+.page-header-sub .subtitle { margin:0; }
+.resume-picker-row { gap:16rpx; }
+.resume-picker-row .grow { min-width:0; }
+button.view-action { flex:none; padding:18rpx 20rpx; }
+.job-actions { gap:12rpx; margin-top:18rpx; }
+.job-actions button { flex:1; min-width:0; }
+.job-hint { margin:18rpx 0 8rpx; }
+.entry-card { padding:30rpx; }
+.entry-title { font-size:31rpx; font-weight:600; }
+.entry-desc { margin:12rpx 0 26rpx; line-height:1.7; }
+.entry-cta { display:flex; align-items:center; justify-content:space-between; padding:18rpx 22rpx;
+  border-radius:var(--radius-control); background:var(--accent-soft); color:var(--accent);
+  font-size:26rpx; font-weight:500; }
+.entry-cta .chevron { border-color:var(--accent); }
+.learning-card { padding:44rpx 30rpx; text-align:center; }
+.learning-desc { margin:14rpx 0 34rpx; line-height:1.7; }
+.learning-cta { width:100%; }
+
+/* ── UI align with web ── */
+.entry-cta { transition: background .15s ease; }
+.history-card { border-left: 3rpx solid var(--line); transition: border-color .15s ease; }

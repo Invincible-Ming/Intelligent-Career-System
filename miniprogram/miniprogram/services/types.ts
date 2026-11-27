@@ -1,4 +1,4 @@
-export interface User { id: string; username: string; is_admin: boolean; knowledge_provider: 'ima' | 'milvus' }
+export interface User { id: string; username: string; is_admin: boolean; knowledge_provider: 'milvus' | string }
 export interface Auth { access_token: string; expires_at: string; user: User }
 export interface Options { registration_enabled: boolean; chat_max_input_chars: number; chat_total_timeout?: number; jd_max_input_chars: number; max_upload_size_mb: number; knowledge_provider: string }
 export interface Conversation { id: string; title: string; pinned: boolean; message_count: number }

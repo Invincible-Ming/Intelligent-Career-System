@@ -1,5 +1,16 @@
+<import src="../../templates/state.wxml"/>
+
 <view class="page jd-editor-page">
-  <view class="page-header"><view class="title">粘贴岗位描述</view><view class="subtitle">不用先创建文件，直接存好招聘信息。</view></view>
+  <view class="page-header">
+    <view class="title">粘贴岗位描述</view>
+    <view class="subtitle">不用先创建文件，直接存好招聘信息。</view>
+  </view>
+
+  <view wx:if="{{draftRestored}}" class="sub-card draft-hint">
+    <text class="badge-soft">草稿已恢复</text>
+    <text class="muted small">已恢复上次编辑的草稿，可继续修改或直接保存。</text>
+  </view>
+
   <view class="card jd-editor">
     <label class="label">公司名称 <text class="muted small">选填</text></label>
     <input class="field" value="{{company_name}}" data-field="company_name" bindinput="input" maxlength="100" disabled="{{saving}}" placeholder="例如：某某科技"/>
@@ -9,6 +20,16 @@
     <textarea class="textarea jd-content" value="{{content}}" data-field="content" bindinput="input" maxlength="{{maxChars}}" disabled="{{saving}}" cursor-spacing="80" placeholder="粘贴岗位职责、任职要求、加分项等，保留原有换行…"/>
     <view class="muted small jd-limit">最多 {{maxChars}} 字符</view>
   </view>
-  <view wx:if="{{error}}" class="error">{{error}}</view>
-  <view class="jd-save"><button class="primary" bindtap="submit" loading="{{saving}}" disabled="{{saving||!content}}" hover-class="tap">{{saving?'正在保存':'保存到资料库'}}</button><view class="muted small">保存后可在资料库查看，并用于岗位匹配。</view></view>
+
+  <block wx:if="{{error}}">
+    <view class="error">{{error}}</view>
+    <view wx:if="{{canRetry}}" class="retry-bar">
+      <button class="quiet small" bindtap="retry" hover-class="tap">{{actionCopy.retry}}</button>
+    </view>
+  </block>
+
+  <view class="jd-save">
+    <button class="primary" bindtap="submit" loading="{{saving}}" disabled="{{saving || !content}}" hover-class="tap">{{saving ? '提交中…' : '保存到资料库'}}</button>
+    <view class="muted small">保存后可在资料库查看，并用于岗位匹配。</view>
+  </view>
 </view>

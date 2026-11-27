@@ -1,0 +1,163 @@
+<import src="../../templates/state.wxml"/>
+
+<!-- 基线与对比变体共用同一份配置表单，idx 为 configs 下标。 -->
+<template name="config-form">
+  <view class="sub-card config-card">
+    <view class="label">配置名称</view>
+    <input class="field" value="{{cfg.name}}" bindinput="configNameInput" data-index="{{idx}}" maxlength="32" placeholder="配置名称" disabled="{{busy}}"/>
+
+    <view class="label">检索策略</view>
+    <picker range="{{modes}}" value="{{cfg.searchModeIndex}}" bindchange="configModeChange" data-index="{{idx}}">
+      <view class="picker row between">
+        <text>{{modes[cfg.searchModeIndex]}}</text>
+        <view class="chevron down"/>
+      </view>
+    </picker>
+
+    <view class="row between range-heading">
+      <view>检索返回数 Top-K</view>
+      <text class="range-value">{{cfg.search.top_k}}</text>
+    </view>
+    <slider min="1" max="20" value="{{cfg.search.top_k}}" bindchange="configSlider" data-index="{{idx}}" data-field="top_k" activeColor="#59816c" block-size="22" disabled="{{busy}}"/>
+
+    <view class="row between toggle-row">
+      <text>启用重排序</text>
+      <switch checked="{{cfg.search.enable_reranker}}" bindchange="configSwitch" data-index="{{idx}}" data-field="enable_reranker" color="#31594c" disabled="{{busy}}"/>
+    </view>
+    <view class="row between range-heading">
+      <view>重排序返回数</view>
+      <text class="range-value">{{cfg.search.reranker_top_k}}</text>
+    </view>
+    <slider min="1" max="10" value="{{cfg.search.reranker_top_k}}" bindchange="configSlider" data-index="{{idx}}" data-field="reranker_top_k" disabled="{{busy || !cfg.search.enable_reranker}}" activeColor="#59816c" block-size="22"/>
+
+    <view class="row between toggle-row">
+      <text>启用反思修正</text>
+      <switch checked="{{cfg.reflection.enable_reflection}}" bindchange="configSwitch" data-index="{{idx}}" data-field="enable_reflection" color="#31594c" disabled="{{busy}}"/>
+    </view>
+    <view class="row between range-heading">
+      <view>反思轮数</view>
+      <text class="range-value">{{cfg.reflection.max_iterations}}</text>
+    </view>
+    <slider min="1" max="5" value="{{cfg.reflection.max_iterations}}" bindchange="configSlider" data-index="{{idx}}" data-field="max_iterations" disabled="{{busy || !cfg.reflection.enable_reflection}}" activeColor="#59816c" block-size="22"/>
+  </view>
+</template>
+
+<view class="page evaluation-page">
+  <view class="page-header">
+    <view class="eyebrow">管理员工作台</view>
+    <view class="title">检索评测</view>
+  </view>
+
+  <view class="card">
+    <view class="section-title">评测范围与运行说明</view>
+    <view class="scope-note">仅检索当前账号的就绪文档；各配置复用同一批文档和现有切块，切块参数变化需先建立对应索引。</view>
+  </view>
+
+  <block wx:if="{{loading}}">
+    <template is="state-loading" data="{{text:'正在读取评测实验…'}}"/>
+  </block>
+
+  <block wx:elif="{{error}}">
+    <template is="state-error" data="{{text:error,hint:'可以点击重试；已保存的内容不会丢失。'}}"/>
+    <view class="retry-bar"><button class="quiet small" bindtap="retry">重试</button></view>
+  </block>
+
+  <block wx:elif="{{!authorized}}">
+    <template is="state-empty" data="{{title:'仅管理员可使用检索评测',desc:'请使用管理员账号登录后访问。'}}"/>
+  </block>
+
+  <block wx:else>
+    <view wx:if="{{notice}}" class="card notice">{{notice}}</view>
+
+    <view class="section-heading">
+      <view class="section-title">实验列表</view>
+      <button class="quiet small" bindtap="refresh">刷新状态</button>
+    </view>
+
+    <block wx:if="{{experiments.length}}">
+      <view wx:for="{{experiments}}" wx:key="experiment_id" class="card">
+        <view class="row between">
+          <view class="grow">
+            <view class="exp-name">{{item.name}}</view>
+            <view class="muted small">实验 ID：{{item.shortId}}…</view>
+          </view>
+          <view class="status-chip {{item.statusClass}}">{{item.statusText}}</view>
+        </view>
+        <block wx:if="{{item.running}}">
+          <view class="score-bar"><view class="score-bar-fill" style="width:{{item.progressPct}}%"></view></view>
+          <view class="muted small">进行中 · {{item.progressPct}}%</view>
+        </block>
+        <view wx:if="{{item.error}}" class="exp-error">失败原因：{{item.error}}</view>
+        <button wx:if="{{item.completed && item.report_path}}" class="quiet small exp-report" data-path="{{item.report_path}}" data-id="{{item.experiment_id}}" bindtap="openReport" hover-class="tap">查看报告</button>
+      </view>
+      <view wx:if="{{runningAny}}" class="muted small running-hint">有实验正在运行，点击「刷新状态」更新进度。</view>
+    </block>
+    <block wx:else>
+      <template is="state-empty" data="{{title:emptyEvaluation.title,desc:emptyEvaluation.desc}}"/>
+    </block>
+
+    <!-- 小程序不支持 iframe，也不直接渲染接口返回的 HTML 报告：这里降级为
+         展示报告信息 + 复制报告链接，由管理员在浏览器中打开查看 / 下载报告 HTML。 -->
+    <block wx:if="{{reportOpen}}">
+      <view class="divider"></view>
+      <view class="section-heading">
+        <view class="section-title">报告预览</view>
+        <button class="quiet small" bindtap="closeReport">关闭报告</button>
+      </view>
+      <view class="card">
+        <view class="detail-row"><view class="detail-key">报告文件</view><view class="detail-value">{{reportName}}</view></view>
+        <view class="detail-row"><view class="detail-key">所属实验</view><view class="detail-value">{{reportExperimentName}}</view></view>
+        <view class="detail-row"><view class="detail-key">报告大小</view><view class="detail-value">{{reportLoading?'正在读取…':reportSize}}</view></view>
+        <view wx:if="{{reportError}}" class="error">{{reportError}}</view>
+        <view class="sub-card report-note">小程序内无法直接渲染 HTML 报告，请在浏览器中打开报告链接查看或下载。</view>
+        <view class="actions">
+          <button class="primary" bindtap="copyReportLink" hover-class="tap">复制报告链接</button>
+          <button class="quiet" bindtap="downloadReportHtml" hover-class="tap">下载报告 HTML</button>
+        </view>
+      </view>
+    </block>
+
+    <view class="section-heading"><view class="section-title">新建实验</view></view>
+    <block wx:if="{{!datasets.length}}">
+      <view class="card empty-note">评测目录（backend/app/evaluation/）下暂无可用数据集，请先放置 JSON 数据集</view>
+    </block>
+    <block wx:else>
+      <view class="card">
+        <view class="label">测试数据集</view>
+        <picker range="{{datasets}}" range-key="label" value="{{datasetIndex}}" bindchange="datasetChange">
+          <view class="picker row between">
+            <text>{{datasets[datasetIndex].label}}</text>
+            <view class="chevron down"/>
+          </view>
+        </picker>
+        <view wx:if="{{datasets[datasetIndex].description}}" class="muted small dataset-desc">{{datasets[datasetIndex].description}}</view>
+
+        <view class="label">实验名称</view>
+        <input class="field" value="{{experimentName}}" bindinput="nameInput" maxlength="64" placeholder="例如 exp_1111_1010" disabled="{{submitting}}"/>
+
+        <view class="row between range-heading"><view>并发数</view><text class="range-value">{{maxConcurrency}}</text></view>
+        <slider min="1" max="20" value="{{maxConcurrency}}" bindchange="concurrencyChange" activeColor="#59816c" block-size="22" disabled="{{submitting}}"/>
+
+        <view class="row between range-heading"><view>单查询超时（秒）</view><text class="range-value">{{timeoutSeconds}} 秒</text></view>
+        <slider min="10" max="600" step="10" value="{{timeoutSeconds}}" bindchange="timeoutChange" activeColor="#59816c" block-size="22" disabled="{{submitting}}"/>
+
+        <view class="divider"></view>
+        <view class="section-heading"><view class="config-title">基线配置</view></view>
+        <template is="config-form" data="{{cfg:configs[0], idx:0, modes:searchModeLabels, busy:submitting}}"/>
+
+        <view class="row between range-heading"><view>对比变体数量（不含基线）</view><text class="range-value">{{variantCount}}</text></view>
+        <slider min="0" max="3" value="{{variantCount}}" bindchange="variantCountChange" activeColor="#59816c" block-size="22" disabled="{{submitting}}"/>
+
+        <block wx:for="{{configs}}" wx:key="defaultName">
+          <block wx:if="{{index>0}}">
+            <view class="section-heading"><view class="config-title">对比变体 {{index}}</view></view>
+            <template is="config-form" data="{{cfg:item, idx:index, modes:searchModeLabels, busy:submitting}}"/>
+          </block>
+        </block>
+
+        <view wx:if="{{submitError}}" class="error">{{submitError}}</view>
+        <button class="primary start-button" bindtap="startExperiment" loading="{{submitting}}" disabled="{{submitting}}" hover-class="tap">启动评测实验</button>
+      </view>
+    </block>
+  </block>
+</view>

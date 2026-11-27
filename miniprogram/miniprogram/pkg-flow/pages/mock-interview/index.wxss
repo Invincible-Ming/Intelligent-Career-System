@@ -1,0 +1,41 @@
+.entry-button { width: 100%; margin-top: 32rpx; }
+button.entry-button { width: 100%; max-width: none; margin-left: 0; margin-right: 0; }
+.entry-note { margin-top: 20rpx; text-align: center; }
+.go-plan { width: 100%; }
+.empty-note { color: var(--muted); font-size: 26rpx; line-height: 1.7; margin: 8rpx 0 12rpx; }
+.range-heading { margin: 28rpx 0 16rpx; font-size: 28rpx; }
+.range-value { font-size: 29rpx; font-weight: 600; font-variant-numeric: tabular-nums; }
+.history-row { padding: 24rpx 28rpx; }
+.history-title { font-size: 29rpx; font-weight: 550; }
+.history-meta { display: flex; align-items: center; gap: 14rpx; margin-top: 14rpx; color: var(--muted); font-size: 24rpx; }
+.history-action { width: 100%; margin-top: 18rpx; }
+button.history-action { width: 100%; max-width: none; margin-left: 0; margin-right: 0; }
+.session-bar { gap: 8rpx; margin-bottom: 24rpx; }
+/* WeChat buttons default to a full-width block; inside this flex row that
+   pushes the title out and wraps the labels, so pin them to their content. */
+.session-bar button { flex: none; width: auto; min-height: 0; padding: 14rpx 18rpx; font-size: 24rpx; }
+.session-title { flex: 1; min-width: 0; text-align: center; font-size: 27rpx; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.progress-head { margin-bottom: 16rpx; }
+.question-text { font-size: 31rpx; line-height: 1.8; white-space: pre-wrap; }
+.answer-input { min-height: 280rpx; }
+.submit-button { width: 100%; margin-top: 24rpx; }
+button.submit-button { width: 100%; max-width: none; margin-left: 0; margin-right: 0; }
+/* Skyline has no grid support, so keep this a plain flex row. */
+.report-grid { display: flex; gap: 16rpx; margin-top: 24rpx; }
+.report-cell { flex: 1; min-width: 0; text-align: center; }
+.report-value { font-size: 38rpx; font-weight: 650; margin-top: 12rpx; word-break: break-word; }
+.fb-total { display: flex; align-items: baseline; gap: 8rpx; margin-bottom: 24rpx; }
+.fb-score { font-size: 76rpx; font-weight: 650; line-height: 1.2; }
+.fb-outof { color: var(--muted); font-size: 28rpx; }
+.fb-caption { margin-left: auto; }
+.fb-dim { display: flex; align-items: center; gap: 16rpx; margin: 16rpx 0; }
+.fb-dim-name { flex: none; width: 170rpx; font-size: 25rpx; }
+.fb-dim .score-bar { flex: 1; margin: 0; }
+.fb-dim-value { flex: none; width: 60rpx; text-align: right; font-size: 25rpx; font-variant-numeric: tabular-nums; }
+.fb-comment { margin-top: 16rpx; }
+.fb-label { font-size: 27rpx; font-weight: 600; margin: 24rpx 0 8rpx; }
+.fb-point { font-size: 26rpx; margin: 6rpx 0; }
+
+/* ── UI align with web ── */
+.fb-card { border-left: 4rpx solid var(--accent); }
+.fb-score { transition: color .2s ease; }

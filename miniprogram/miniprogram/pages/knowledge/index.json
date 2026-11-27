@@ -1,1 +1,5 @@
-{"usingComponents":{}}
+{
+  "usingComponents": {},
+  "navigationBarTitleText": "资料库",
+  "enablePullDownRefresh": true
+}

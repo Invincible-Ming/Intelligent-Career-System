@@ -4,3 +4,6 @@
 .jd-save { position:sticky; bottom:0; background:var(--bg); padding:20rpx 0 calc(16rpx + env(safe-area-inset-bottom)); }
 .jd-save button { width:100%; }
 .jd-save>view { text-align:center; margin-top:16rpx; }
+
+.draft-hint { display:flex; align-items:center; gap:16rpx; margin-bottom:24rpx; }
+.jd-editor-page .retry-bar { margin:0 0 20rpx; }

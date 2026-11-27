@@ -1,8 +1,38 @@
+<import src="../../templates/state.wxml"/>
+
 <view class="page document-page">
-  <view class="page-header"><view class="eyebrow">文件预览</view><view class="title document-title">{{filename||'正在打开文件'}}</view><view class="subtitle">文本可长按选择与复制</view></view>
-  <view wx:if="{{loading}}" class="card empty"><view class="loading-dot"/>正在载入原文</view>
-  <view wx:if="{{error}}" class="error">{{error}}</view>
-  <view wx:if="{{content}}" class="card document-content"><text class="text-content" selectable>{{content}}</text></view>
-  <view wx:if="{{truncated}}" class="muted small truncation-note">当前为部分预览，完整内容请查看原文件。</view>
-  <view class="document-footer"><button class="primary" bindtap="download" disabled="{{loading}}" hover-class="tap">下载原文件</button></view>
+  <view class="page-header">
+    <view class="eyebrow">文件预览</view>
+    <view class="title document-title">{{filename || '正在打开文件'}}</view>
+    <view wx:if="{{documentType || createdAt}}" class="meta-line document-meta">
+      <text wx:if="{{documentType}}" class="badge-soft">{{documentType}}</text>
+      <text wx:if="{{createdAt}}">上传时间 {{createdAt}}</text>
+    </view>
+    <view class="subtitle">文本可长按选择与复制</view>
+  </view>
+
+  <block wx:if="{{loading}}">
+    <template is="state-loading" data="{{text: stateCopy.loading}}"/>
+  </block>
+
+  <block wx:elif="{{error}}">
+    <template is="state-error" data="{{text: error, hint: stateCopy.errorRetryHint}}"/>
+    <view class="retry-bar">
+      <button class="primary" bindtap="retry" hover-class="tap">重试</button>
+    </view>
+  </block>
+
+  <block wx:else>
+    <block wx:if="{{content}}">
+      <view class="card document-content"><text class="text-content" selectable>{{content}}</text></view>
+      <view wx:if="{{truncated}}" class="muted small truncation-note">当前为部分预览，完整内容请查看原文件。</view>
+    </block>
+    <block wx:else>
+      <template is="state-empty" data="{{title: '文件正文暂时为空', desc: '可以下载原文件查看完整内容。'}}"/>
+    </block>
+  </block>
+
+  <view class="document-footer">
+    <button class="primary" bindtap="download" disabled="{{loading}}" hover-class="tap">下载原文件</button>
+  </view>
 </view>
