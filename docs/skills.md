@@ -42,8 +42,10 @@ backend/app/
 ├── services/tool_gateway.py 权限白名单、技能工具子集、调用预算和审计
 └── agents/workflow.py       原有 LangGraph 匹配与任务编排
 frontend/src/
-├── views/CareerView.vue    求职业务入口与技能跳转
-└── views/ChatView.vue      技能选择、对话提交、流式展示与重试
+├── views/CareerView.vue           求职业务入口与技能跳转
+├── views/ChatView.vue             技能选择、对话提交、流式展示与重试
+├── components/ChatContextCard.vue 匹配/面试关联上下文预览卡片
+└── lib/chat_skills.ts             技能图标、初始提示词与上下文解析逻辑
 ```
 
 技能内容使用标准 `SKILL.md` 结构，必填 `name`、`description`，项目补充 `metadata.title/version/context/knowledge/web-recommended`；元数据值使用字符串。`allowed-tools` 是工具名称的空格分隔字符串。加载器只读取项目固定目录，不接收客户端文件路径，不执行技能目录中的任意脚本。修改技能说明后重启后端以刷新目录缓存。

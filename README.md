@@ -59,8 +59,9 @@ FastAPI 后端 :8000 ──── Redis（分析缓存）
         ├── PostgreSQL      业务数据、会话、LangGraph 检查点
         ├── MinIO           原始文档存储
         ├── Milvus + BM25   向量 + 倒排双索引
-        ├── 阿里云百炼       对话 / 向量化
-        ├── 小米 MiMo       文档 OCR（独立接口与凭证）
+        ├── 阿里云百炼       对话与摘要（当前默认 deepseek-v4.1-flash；可选云端向量）
+        ├── 本机推理服务     Ollama 向量化 / Qwen 重排 / MLX 本地 OCR、ASR 与 TTS
+        ├── 小米 MiMo       离线 RAG 评测（及可选备用 OCR 接口）
         └── 百度地图 MCP     定位 / POI / 路线 / 天气（远程 Streamable HTTP）
 
 安全沙箱：沙箱 Runner（持有 Docker 权限，Unix socket 通信）
@@ -325,6 +326,8 @@ BM25 使用独立的写入锁和快照锁：写入锁覆盖读取当前语料、
 - 敏感文件（`.env`、`.local/`）已在 `.gitignore` 中排除
 
 ## 切换 Embedding 模型
+
+当前本机默认使用 `EMBEDDING_PROVIDER=ollama`（`OLLAMA_EMBEDDING_MODEL=qwen3-embedding:0.6b`，1024 维）；如需切换为阿里云百炼云端向量模型，可在 `backend/.env` 设置 `EMBEDDING_PROVIDER=bailian` 并配置：
 
 ```bash
 # backend/.env

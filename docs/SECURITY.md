@@ -3,7 +3,7 @@
 运行环境：Python 3.11+、FastAPI 与 Vue 3。后端依赖安装 `backend/requirements.txt`；
 前端依赖在 `frontend` 执行 `npm ci`。后端读取 `backend/.env`，Vue 通过同域 `/web-api/` 访问业务接口。
 
-当前百炼模型配置：对话模型 `qwen3.8-flash`，上下文摘要模型 `deepseek-v4-flash-0731`。两个模型需要在百炼控制台开启并确认额度有效。
+当前默认百炼模型配置：对话与上下文摘要均使用 `deepseek-v4.1-flash`（亦支持在 `backend/.env` 中按需配置 Qwen / GLM 等百炼兼容模型）。模型需要在百炼控制台开启并确认额度有效。
 
 ## 登录与归属
 
@@ -222,7 +222,7 @@ python -m unittest discover -s tests -v
 
 认证集成测试会创建/删除专用临时 PostgreSQL 数据库，要求本地数据库运行且测试账号具有
 CREATEDB。测试不会读写真实用户记录或调用收费云模型。覆盖双账号越权、搜索过滤、按用户去重、任务线程绑定与重放、并发原子限流、对话锁、并行模型调用预算、输入/输出预算、SSE
-超时清理、文档解析与 MCP 隔离，以及实际 Streamlit 登录/退出页面。
+超时清理、文档解析与 MCP 隔离，以及实际浏览器 Cookie 登录/退出链路。
 
 ## 本次真实服务检查
 
