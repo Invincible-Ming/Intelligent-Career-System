@@ -6,16 +6,12 @@
 按 0.001 分累计。调用前预留，结束后按用量结算；缓存命中的步骤不重复扣分。
 积分余额、签到和流水由后端 PostgreSQL 校验，管理员同样扣分。
 
-默认 `KNOWLEDGE_PROVIDER=milvus`，检索管理员发布的公共知识资料与当前用户的私有文件，详见 [公共知识库说明](docs/public_knowledge.md)。
-
-兼容模式 `KNOWLEDGE_PROVIDER=credits` 时，用户可自行选择 ima 与本地关键词检索，或
-Milvus + BM25 + RRF + BGE 重排，不再依赖订阅等级。默认使用 ima；切换混合检索后
-旧文件会后台建立索引，Embedding 用量计入文件所有者积分。
-规则与部署见 [积分和检索配置](docs/subscriptions.md)，ima 配置见 [ima 接入说明](docs/ima.md)。
+默认启用本地 `KNOWLEDGE_PROVIDER=milvus`（Milvus + BM25 + RRF + BGE/Qwen 重排），检索管理员发布的公共知识资料与当前用户的私有文件，详见 [公共知识库说明](docs/public_knowledge.md)，积分规则见 [积分与用量说明](docs/subscriptions.md)。
 cpolar 内网穿透与公网登录见 [同域网关启动说明](deploy/gateway/README.md)。
-也支持固定 `milvus` / `ima` 部署模式；历史订阅记录保留用于审计，主应用不再开放订阅修改接口。
 
 ## 功能总览
+
+对话支持 7 个可选求职 Skill：岗位定向简历优化、项目深挖面试、面试复盘与补强、企业与岗位调研、技术知识核查、简历经历证据检查、行为面试故事整理。七项均有服务端验收合同。 原始草稿验收的样本、人工复核与误判统计见 [Skill 质量对照](docs/skill-quality.md)。入口、执行边界和目录职责见 [Skills 与代码组织](docs/skills.md)。
 
 本机已有 `career-agent` 环境和项目 Docker 容器时，可以在项目根目录执行：
 
@@ -28,14 +24,24 @@ cpolar 内网穿透与公网登录见 [同域网关启动说明](deploy/gateway/
 查看状态用 `./start.sh status`，停止脚本管理的服务用 `./start.sh stop`。
 完整选项、日志和首次准备要求见 [一键启动说明](deploy/LOCAL_START.md)。
 
+数据库结构变更由独立管理进程执行，API 和 Worker 使用受限业务账号；存储端口只绑定本机。
+现有部署的加固迁移、凭证保管、注册及积分预算限制见 [部署安全加固说明](docs/security-hardening.md)。
+后台任务的全局／个人限额、跨 Worker 文档并发和共用容器队列见 [并发配置说明](docs/background-concurrency.md)。
+
 文档上传通过 RabbitMQ 独立 Worker 异步解析和索引，上传后可关闭页面；任务状态持久化，异常自动重试。部署、配置和验证见 [文档后台队列](docs/document_queue.md)。
 
 聊天与岗位调研支持有界计划、失败重试与替代来源，并通过统一工具执行层进行权限、持久化预算和审计检查，见 [调研与工具执行说明](docs/tool_research.md)。
 
+Web 的“我的账户 → 执行记录”集中查看匹配、题库、学习计划与模拟面试，关联投递、恢复和工具审计；这是一层只读视图，说明与边界见 [统一执行记录](docs/execution-center.md)。
+
+“求职 → 一站式准备”按固定阶段安排岗位匹配、面试题库与学习计划；聊天目标独立于上下文摘要保存。运行快照、版本采用、调用用量与 CI 验证见 [Harness 实施说明](docs/harness-runtime.md)。
+
+岗位匹配、题库和学习计划通过独立 `task_worker` 执行；任务目标、约束、人工确认与节点结果持久化，API 重载不结束后台执行。已完成节点在恢复时复用；调用结果不明时要求确认可能重复计费后再继续。聊天历史摘要继续独立控制上下文长度。
+
 | 页面 | 说明 |
 |------|------|
 | 智能对话 | 工具增强型 ReAct Agent：受限联网搜索 + 百度地图（定位 / POI 检索 / 路线规划 / 天气 / 通勤矩阵），流式回答并展示工具调用进度 |
-| 知识库 | 文档上传（PDF / DOCX / XLSX / TXT / MD）、沙箱解析、切块、向量化入库；用户自行选择检索方式 |
+| 知识库 | 文档上传（PDF / DOCX / XLSX / TXT / MD）、沙箱解析、切块、向量化入库与本地混合检索 |
 | 岗位匹配 | 并发分析简历和 JD，五维加权打分；校验异常时标注未复核并继续展示，已确认未解决的问题转人工；支持删除历史记录 |
 | 面试准备 | 基于匹配任务的岗位要求与能力缺口，生成专属面试预测题与要点 |
 | 学习计划 | 基于匹配任务中的缺失技能，定制分周学习路径 |
@@ -45,7 +51,7 @@ cpolar 内网穿透与公网登录见 [同域网关启动说明](deploy/gateway/
 ## 系统架构
 
 ```
-浏览器（Streamlit :8501）
+浏览器（Vue Web :8501）
         │ cookie 会话 + REST / SSE
         ▼
 FastAPI 后端 :8000 ──── Redis（分析缓存）
@@ -146,15 +152,13 @@ backend/
 │   └── evaluation/          # 评测模块（数据集 / 运行器 / 报告）
 └── scripts/                 # 启动依赖、管理员维护和 RAGAS 评测脚本
 frontend/
-├── app.py                   # 页面编排（只做布局与状态协调）
-├── career_ui/               # 前端可复用模块
-│   ├── config.py            # 配置常量
-│   ├── api.py               # 后端客户端（鉴权 / 超时 / SSE）
-│   ├── session.py           # 会话状态与浏览器登录桥接
-│   ├── endpoints.py         # 业务接口薄封装
-│   └── render.py            # 视图展示组件
-├── styles.css
-└── auth_browser/            # 登录 iframe 静态资源
+├── src/views/              # Vue 业务页面
+├── src/components/         # 通用视图与报告、引用组件
+├── src/composables/        # 登录状态和持久化任务交互
+├── src/lib/                # API、SSE、音频和类型
+├── src/style.css           # 统一主题与响应式样式
+├── public/brand/           # 品牌素材
+└── tests/                  # Vue 回归测试
 deploy/
 ├── sandbox/                 # 文档解析沙箱（Runner / Worker / 审计）
 └── docker-compose.*.yml     # Milvus / Redis / MCP 中间件编排
@@ -227,7 +231,8 @@ python ../deploy/sandbox/start.py
 uvicorn app.main:app --reload
 
 # 前端（frontend/ 目录下）
-streamlit run app.py
+npm ci
+npm run dev
 ```
 
 访问 `http://localhost:8501`，API 文档见 `http://localhost:8000/docs`。
@@ -272,7 +277,7 @@ MiMo OCR 关闭深度思考，并继续受全局模型输出、调用次数及�
 
 ## 缓存与状态存储
 
-BGE 重排默认按需加载，避免在 8GB Mac 等资源紧张环境中提前占用统一内存。内存充足时可设置 `RERANKER_PRELOAD_ON_STARTUP=true`，在后端启动时加载并执行一次本地推理，完成后才开放 API；启动预热上限由 `RERANKER_STARTUP_TIMEOUT` 控制，默认 120 秒。开启后预热失败会停止启动；仅 ima 模式或关闭重排时跳过。模型按后端进程各持有一份，现有单进程启动方式会在请求间复用。
+BGE 重排默认按需加载，避免在 8GB Mac 等资源紧张环境中提前占用统一内存。内存充足时可设置 `RERANKER_PRELOAD_ON_STARTUP=true`，在后端启动时加载并执行一次本地推理，完成后才开放 API；启动预热上限由 `RERANKER_STARTUP_TIMEOUT` 控制，默认 120 秒。开启后预热失败会停止启动；关闭重排时跳过。模型按后端进程各持有一份，现有单进程启动方式会在请求间复用。
 
 本地重排同一时刻只允许一次推理，其余请求按先到先服务排队。每个后端进程默认最多等待 8 个请求（`RERANKER_MAX_WAITERS`，范围 0～64，0 表示不排队），排队上限 10 秒（`RERANKER_QUEUE_TIMEOUT`，范围大于 0 且不超过 60 秒）；队列满或等待超时明确报错，不伪装成零命中。入队发生在懒加载前，冷启动同样受限。排队时取消会移除请求；正在计算时取消不会中断 PyTorch 原生计算，执行位置保留到计算结束，防止推理叠加。关闭服务时拒绝新请求并清退等待者，等正在加载或计算的任务结束后释放模型。每次计算结束释放空闲 MPS 缓冲区，工具层不立即重试本地检索超时。排队耗时仍计入工具和请求总耗时预算，没有额外延长外层超时。
 
@@ -378,3 +383,9 @@ python scripts/reindex_local_documents.py --execute
 2026-11-03 按当前使用需求移除了代码测试与一次性实验脚本。CI 保留语法和静态检查，
 小程序可以运行 `npm run check` 检查类型；RAGAS 业务评测、数据集与文档重建功能保留。
 保留脚本的用途见 [脚本说明](backend/scripts/README.md)。
+
+### Vue Web 前端（当前默认）
+
+Web 已迁移至 `frontend/src`（Vue 3 + TypeScript）。一键启动仍使用 `./start.sh`，访问 8080 统一入口；前端独立开发在 `frontend` 运行 `npm ci && npm run dev`。详见 [Vue 前端说明](frontend/README.md)。旧 Streamlit 源码已移除，默认启动 Vue。
+
+本轮代码分层与兼容入口见 [模块整理说明](docs/code-structure.md)。

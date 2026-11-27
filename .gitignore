@@ -31,6 +31,17 @@ backend/models/
 *.sock
 backend/evaluation_reports/
 
+# 编辑器及临时人工备份
+*.bak
+*.orig
+*.rej
+.voice-interviewer-backup-*/
+
 # 本地知识库素材（体积大，不入库）
 knowledge_packs/
 knowledge_packs_drafts/
+
+# Vue 构建输出与依赖（源码及 package-lock.json 保留）
+frontend/node_modules/
+frontend/dist/
+frontend/coverage/

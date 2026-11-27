@@ -1,0 +1,8 @@
+# OCR worker 与 ASR / TTS 共用同一套 MLX 环境（deploy/.local/asr/venv），
+# 不必再建新 venv。只需在该环境补装 mlx-vlm，它会带上 Pillow。
+#
+#   uv pip install --python deploy/.local/asr/venv/bin/python -r deploy/ocr/requirements.txt
+#
+# 装完后把 .env 的 OCR_PROVIDER 设为 local，并把 OCR_MODEL_PATH 指向
+# 本地 MLX 模型目录（例如 ~/.lmstudio/models/dicksondickson/Xiaomi-OCR-0-oQ8e-mtp-bf16-MLX）。
+mlx-vlm>=0.4,<1.0

@@ -36,7 +36,7 @@
     }
   },
   "web_integration": {
-    "runtime_assets": "frontend/assets/brand",
+    "runtime_assets": "frontend/public/brand",
     "name": "简面职说",
     "descriptor": "大学生的 AI 求职搭子",
     "tagline": "简历怎么写，面试怎么说。",

@@ -2,13 +2,10 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
-from datetime import datetime, timezone
 import fcntl
 import http.client
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import signal
@@ -17,20 +14,44 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
+from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from dotenv import dotenv_values
-from deploy.gateway.configure_origin import allow_origin, normalize_origin
+from deploy.gateway.configure_origin import allow_origin, normalize_origin  # noqa: E402
+from dotenv import dotenv_values  # noqa: E402 -- bootstrap the repository import path
 
 LOCAL = ROOT / "deploy/.local/launcher"
 PUBLIC_URL = re.compile(r"https://(?:[a-z0-9-]+\.)+cpolar\.(?:top|cn|io|com)\b")
-CONTAINERS = ("career-web-gateway", "milvus-standalone", "career-milvus-minio", "career-milvus-etcd",
+CONTAINERS = ("career-web-gateway", "career-milvus", "milvus-standalone", "career-milvus-minio", "career-milvus-etcd",
               "career-mcp-search-broker-1", "career-rabbitmq", "career-redis", "career-minio", "career-postgres")
+SERVICES = ("sandbox", "backend", "task_worker", "document_parse_worker", "document_index_worker",
+            "frontend", "tunnel", "asr_worker", "tts_worker", "ocr_worker", "qwen_reranker", "ollama")
+DOCKER_LOGS = {"mcp": "career-mcp-search-broker-1", "gateway": "career-web-gateway",
+               **{name: 'career-' + name for name in ("postgres", "minio", "redis", "rabbitmq", "milvus")}}
 HTTP = build_opener(ProxyHandler({}))  # Local checks must not go through shell proxy variables.
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
+def display_log_time(line):
+    """Render timezone-aware timestamps in the terminal without changing stored logs."""
+    try:
+        record = json.loads(line)
+        timestamp = record.get("ts") if isinstance(record, dict) else None
+        if isinstance(timestamp, str):
+            parsed = datetime.fromisoformat(timestamp)
+            if parsed.tzinfo is not None:
+                record["ts"] = parsed.astimezone(SHANGHAI).strftime("%Y-%m-%d %H:%M:%S")
+                return json.dumps(record, ensure_ascii=False) + "\n"
+    except (ValueError, OverflowError):
+        pass
+    return line
 
 
 def sync_miniprogram_origin(origin):
@@ -69,8 +90,12 @@ def normalized_identity(identity):
     # cpolar intentionally replaces argv with "cpolar: master process" after
     # connecting. Preserve birth time while normalizing just its known titles.
     # This also recognizes records created before the title changed.
-    return re.sub(r"(?<=\d{4} )(?:\S*/)?cpolar(?:\s+http\b.*|: (?:master|worker|single) process.*)$",
-                  "cpolar", identity or "")
+    identity = re.sub(r"(?<=\d{4} )(?:\S*/)?cpolar(?:\s+http\b.*|: (?:master|worker|single) process.*)$",
+                      "cpolar", identity or "")
+    # npm rewrites its process title after launch. Keep PID, birth time and
+    # process-group validation while normalizing only this known transition.
+    return re.sub(r"(?<=\d{4} )(?:/usr/bin/env node \S*/npm|(?:\S*/)?npm) run (dev|preview)\s*$",
+                  r"npm run \1", identity)
 
 
 def process_identity(pid):
@@ -120,7 +145,7 @@ def fetch(url, *, data=None, headers=None):
         return 0, b""
 
 
-def ready_http(url, *, json_status=False):
+def ready_http(url, *, json_status=False, expected_body=b"ok"):
     status, body = fetch(url)
     if status != 200:
         return False
@@ -129,7 +154,7 @@ def ready_http(url, *, json_status=False):
             return json.loads(body).get("status") == "ok"
         except (ValueError, AttributeError):
             return False
-    return body.strip() == b"ok"
+    return expected_body is None or body.strip() == expected_body
 
 
 def runner_connected(path):
@@ -140,6 +165,38 @@ def runner_connected(path):
         return True
     except OSError:
         return False
+
+
+def worker_status(path):
+    try:
+        with socket.socket(socket.AF_UNIX) as stream:
+            stream.settimeout(2)
+            stream.connect(str(path))
+            stream.sendall(b'{"cmd":"status"}\n')
+            data = b''
+            while b'\n' not in data and len(data) < 2048:
+                part = stream.recv(2048)
+                if not part:
+                    return {}
+                data += part
+            status = json.loads(data)
+            return status if isinstance(status, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def asr_worker_ready(path):
+    return worker_status(path).get('service') == 'career-asr-v1'
+
+
+def tts_worker_ready(path):
+    status = worker_status(path)
+    return (status.get('ok') is True and status.get('ready') is True
+            and status.get('sample_rate') == 24000)
+
+
+def ocr_worker_ready(path):
+    return worker_status(path).get('service') == 'career-ocr-v1'
 
 
 def runner_ready(path):
@@ -189,7 +246,9 @@ class Stack:
         self.local = Path(local)
         self.local.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.logs = self.local / "logs"
-        self.logs.mkdir(mode=0o700, exist_ok=True)
+        # parents=True makes pathlib tolerate an existing directory on overlay
+        # filesystems that return EEXIST before the exist_ok check can run.
+        self.logs.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path = self.local / "state.json"
         self.timeout = timeout
         self.children = {}
@@ -229,6 +288,7 @@ class Stack:
         log = self.logs / "setup.log"
         with log.open("a") as output:
             log.chmod(0o600)
+            print(f"\n[{datetime.now().astimezone().isoformat(timespec='seconds')}] {label}", file=output, flush=True)
             try:
                 result = subprocess.run(command, cwd=ROOT, stdout=output, stderr=subprocess.STDOUT, timeout=timeout)
             except subprocess.TimeoutExpired as exc:
@@ -236,10 +296,20 @@ class Stack:
         if result.returncode:
             raise StartError(f"{label}失败，详情见 {log}")
 
+    def rotate_log(self, name):
+        log = self.logs / f"{name}.log"
+        if log.is_file():
+            history = self.logs / "archive" / name
+            history.mkdir(mode=0o700, parents=True, exist_ok=True)
+            stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+            log.rename(history / f"{stamp}.log")
+        return log
+
     def spawn(self, name, command, cwd, environment=None):
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f")
-        log = self.logs / f"{name}-{stamp}.log"
-        with log.open("w") as output:
+        if owned_alive(self.state["services"].get(name)):
+            raise StartError(f"{name} 仍在运行，不能重新打开其日志")
+        log = self.rotate_log(name)
+        with log.open("x") as output:
             log.chmod(0o600)
             process = subprocess.Popen(command, cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
                                        stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
@@ -291,8 +361,7 @@ class Stack:
             return self.timeout
         config = {**dotenv_values(ROOT / 'backend/.env'), **os.environ, **(environment or {})}
         if (str(config.get('RERANKER_PRELOAD_ON_STARTUP', 'false')).lower() in ('false', '0', 'no')
-                or str(config.get('RERANKER_ENABLED', 'true')).lower() in ('false', '0', 'no')
-                or config.get('KNOWLEDGE_PROVIDER') == 'ima'):
+                or str(config.get('RERANKER_ENABLED', 'true')).lower() in ('false', '0', 'no')):
             return self.timeout
         try:
             warmup = float(config.get('RERANKER_STARTUP_TIMEOUT', 120))
@@ -344,7 +413,13 @@ class Stack:
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if result.returncode:
                 raise StartError(f"缺少已有容器 {name}，请先按项目说明完成首次数据库/对象存储部署")
+            info = json.loads(subprocess.check_output(["docker", "inspect", name]))[0]
+            if any(binding.get("HostIp") not in ("127.0.0.1", "::1")
+                   for bindings in (info["HostConfig"]["PortBindings"] or {}).values()
+                   for binding in bindings):
+                raise StartError(f"{name} 端口仍向所有网卡开放，请先运行 deploy/harden_local_storage.py")
         for image, dockerfile in (("career-document-sandbox:1", "deploy/sandbox/Dockerfile"),
+                                  ("career-task-workspace:1", "deploy/sandbox/Dockerfile.workspace"),
                                   ("career-mcp:1", "deploy/mcp/Dockerfile")):
             result = subprocess.run(["docker", "image", "inspect", image],
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -352,6 +427,17 @@ class Stack:
                 raise StartError(f"缺少镜像 {image}，请先构建 {dockerfile} 对应的镜像")
         say("启动 PostgreSQL、MinIO、Redis、RabbitMQ、Milvus、MCP 和同域网关…")
         self.run(["docker", "start", "career-postgres", "career-minio"], "启动业务存储")
+        def postgres_ready():
+            try:
+                result = subprocess.run(
+                    ["docker", "exec", "career-postgres", "pg_isready", "-q"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+                return result.returncode == 0
+            except subprocess.TimeoutExpired:
+                return False
+        self.wait(postgres_ready, "PostgreSQL 接受连接")
+        # MinIO reports liveness through the status code and may return no body.
+        self.wait(lambda: ready_http("http://127.0.0.1:9000/minio/health/live", expected_body=None), "MinIO 接受连接")
         if not (ROOT / "deploy/.local/redis.conf").is_file():
             self.run([sys.executable, "backend/scripts/setup_redis.py"], "准备 Redis 配置")
         self.run([sys.executable, "backend/scripts/setup_rabbitmq.py"], "准备 RabbitMQ 配置")
@@ -364,6 +450,10 @@ class Stack:
                       "--wait-timeout", str(self.timeout)], f"启动 {file}")
         self.run(["docker", "compose", "-f", "deploy/docker-compose.gateway.yml", "exec", "-T", "gateway",
                   "nginx", "-t"], "校验网关")
+        # Compose may reuse a running container after its bind-mounted config
+        # changes. Syntax validation alone does not activate the new routes.
+        self.run(["docker", "compose", "-f", "deploy/docker-compose.gateway.yml", "exec", "-T", "gateway",
+                  "nginx", "-s", "reload"], "加载网关配置")
 
     def tunnel_online(self, origin=None):
         """Only reuse a HTTPS gateway that actually reaches this application."""
@@ -498,21 +588,76 @@ class Stack:
                     continue
             self.wait_port_free(port, timeout=4)
 
-    def start_frontend(self):
-        """Start Streamlit alone; shared by start() and reload."""
-        self.wait_port_free(8501)
+    def start_frontend(self, auto_reload=False):
+        """Use Vite HMR in development; serve the built bundle otherwise."""
+        record = self.state["services"].get("frontend")
+        mode = 'dev' if auto_reload else 'preview'
+        if owned_alive(record) and (record.get('framework') != 'vue'
+                                    or record.get('mode', 'preview') != mode
+                                    or record.get('launcher') != 'node-vite'):
+            self.stop_service("frontend")
+        if not owned_alive(self.state["services"].get("frontend")):
+            self.wait_port_free(8501)
+            if port_open(8501):
+                status, body = fetch('http://127.0.0.1:8501/_career/health')
+                try:
+                    existing_mode = json.loads(body).get('mode', 'preview') if status == 200 else None
+                except (ValueError, AttributeError):
+                    existing_mode = None
+                if existing_mode != mode:
+                    raise StartError('8501 上的手工前端与目标模式不同，请先在原终端停止它，再运行本命令；未终止该进程')
+        npm = shutil.which('npm')
+        node = shutil.which('node')
+        if not npm or not node:
+            raise StartError('Vue 前端需要 Node.js 22.18+（或 24.12+）和 npm，请先安装 Node.js')
+        installed_lock = ROOT / 'frontend/node_modules/.package-lock.json'
+        source_lock = ROOT / 'frontend/package-lock.json'
+        if not installed_lock.exists() or source_lock.stat().st_mtime > installed_lock.stat().st_mtime:
+            self.run([npm, 'ci', '--prefix', str(ROOT / 'frontend'), '--no-audit', '--no-fund'], '安装 Vue 依赖')
+        if not auto_reload:
+            self.run([npm, 'run', 'build', '--prefix', str(ROOT / 'frontend')], '构建 Vue 前端')
         frontend_env = os.environ.copy()
-        frontend_env.update(API_BASE_URL="http://127.0.0.1:8000", BROWSER_API_BASE_URL="auto")
         bypass = frontend_env.get("NO_PROXY") or frontend_env.get("no_proxy") or ""
         frontend_env["NO_PROXY"] = ",".join(filter(None, (bypass, "localhost", "127.0.0.1", "::1")))
-        self.ensure("frontend", [sys.executable, "-m", "streamlit", "run", "app.py", "--server.address",
-                                  "127.0.0.1", "--server.port", "8501", "--server.headless", "true",
-                                  "--browser.gatherUsageStats", "false"], ROOT / "frontend",
-                    lambda: ready_http("http://127.0.0.1:8501/_stcore/health"), lambda: port_open(8501),
+        # Invoke Vite with the Node binary, not npm's title-changing wrapper.
+        # This is equivalent to npm run dev/preview, with a stable tracked PID.
+        command = [str(Path(node).resolve()), str(ROOT / 'frontend/node_modules/vite/bin/vite.js')]
+        if not auto_reload:
+            command.append('preview')
+        command.extend(['--host', '127.0.0.1', '--port', '8501', '--strictPort'])
+        self.ensure("frontend", command, ROOT / "frontend",
+                    lambda: ready_http("http://127.0.0.1:8501/_career/health", json_status=True), lambda: port_open(8501),
                     frontend_env)
+        if owned_alive(self.state["services"].get("frontend")):
+            self.state["services"]["frontend"]["framework"] = 'vue'
+            self.state["services"]["frontend"]["mode"] = mode
+            self.state["services"]["frontend"]["launcher"] = 'node-vite'
+            self.save()
+
+    def start_backend(self, auto_reload=False):
+        record = self.state["services"].get("backend")
+        if auto_reload:
+            import importlib.util
+            if importlib.util.find_spec("watchfiles") is None:
+                raise StartError('自动重载需要 watchfiles，请在 career-agent 环境安装 uvicorn[standard]')
+            if port_open(8000) and not owned_alive(record):
+                raise StartError('8000 端口是手工后端，无法切换自动重载；请先在原终端停止，再运行 ./start.sh --reload')
+        if owned_alive(record) and bool(record.get("auto_reload")) != auto_reload:
+            self.stop_service("backend")
+        command = [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000", "--no-access-log"]
+        if auto_reload:
+            command.extend(["--reload", "--reload-dir", str(ROOT / "backend/app")])
+        self.ensure("backend", command, ROOT / "backend",
+                    lambda: ready_http("http://127.0.0.1:8000/health", json_status=True), lambda: port_open(8000))
+        if owned_alive(self.state["services"].get("backend")):
+            self.state["services"]["backend"]["auto_reload"] = auto_reload
+            self.save()
 
     def start_local_models(self, config):
-        """Lightweight model services; weights load only inside scheduled calls."""
+        """Start and check the configured local model services."""
+        self.start_asr_worker(config)
+        self.start_tts_worker(config)
+        self.start_ocr_worker(config)
         embedding = config.get('EMBEDDING_PROVIDER', 'bailian') == 'ollama'
         rerank = (config.get('RERANKER_PROVIDER', 'bge') == 'qwen'
                   and str(config.get('RERANKER_ENABLED', 'true')).lower() not in ('false', '0', 'no'))
@@ -542,25 +687,96 @@ class Stack:
             self.ensure('qwen_reranker', command, ROOT / 'backend',
                         lambda: reranker_ready(url, 'career-qwen-reranker'), lambda: port_open(port))
 
-    def start(self, local_only=False):
+    def start_asr_worker(self, config):
+        if str(config.get('ASR_RESIDENT_ENABLED', 'true')).lower() in ('false', '0', 'no'):
+            return
+        python = config.get('ASR_PYTHON') or str(ROOT / 'deploy/.local/asr/venv/bin/python')
+        model = config.get('ASR_MODEL_PATH') or str(Path.home() / '.lmstudio/models/mlx-community/Qwen3-ASR-0.6B-8bit')
+        if not Path(python).is_file() or not (Path(model) / 'model.safetensors').is_file():
+            return
+        path = config.get('ASR_WORKER_SOCKET') or str(ROOT / 'deploy/.local/asr-worker.sock')
+        command = [sys.executable, str(ROOT / 'deploy/asr/worker_server.py'), '--socket', path,
+                   '--python', python, '--model', model,
+                   '--idle', str(config.get('ASR_RESIDENT_IDLE_SECONDS') or 300),
+                   '--load-timeout', str(config.get('ASR_RESIDENT_LOAD_TIMEOUT') or 60),
+                   '--timeout', str(config.get('ASR_TIMEOUT') or 90),
+                   '--max-bytes', str(int(config.get('ASR_MAX_UPLOAD_MB') or 8) * 1024**2),
+                   '--max-seconds', str(config.get('ASR_MAX_AUDIO_SECONDS') or 120)]
+        env = {'PATH': os.defpath, 'PYTHONUNBUFFERED': '1', 'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1'}
+        self.ensure('asr_worker', command, ROOT, lambda: asr_worker_ready(path), lambda: runner_connected(path), env)
+
+    def start_tts_worker(self, config):
+        if str(config.get('TTS_RESIDENT_ENABLED', 'true')).lower() in ('false', '0', 'no'):
+            return
+        python = config.get('QWEN_TTS_PYTHON') or str(ROOT / 'deploy/.local/asr/venv/bin/python')
+        model = config.get('QWEN_TTS_MODEL_PATH') or str(
+            Path.home() / '.lmstudio/models/mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-4bit')
+        if not Path(python).is_file() or not (Path(model) / 'model.safetensors').is_file():
+            return
+        path = config.get('TTS_WORKER_SOCKET') or str(ROOT / 'deploy/.local/tts-worker.sock')
+        instruct = config.get('QWEN_TTS_INSTRUCTION')
+        if not instruct:
+            instruct = "语气平和稳定，吐字清晰干脆，句间衔接紧凑流畅。"
+        command = [python, str(ROOT / 'deploy/asr/synthesize.py'),
+                   '--model', model, '--serve', path,
+                   '--idle', str(config.get('TTS_RESIDENT_IDLE_SECONDS') or 7200),
+                   '--timeout', str(int(config.get('QWEN_TTS_TIMEOUT') or 300)),
+                   '--memory-mode', 'optimized' if str(
+                       config.get('QWEN_TTS_LOW_MEMORY', 'true')).lower() in ('true', '1', 'yes') else 'standard',
+                   '--instruct', instruct,
+                   '--lang-code', config.get('QWEN_TTS_LANG_CODE') or 'auto']
+        env = {'PATH': os.defpath, 'PYTHONUNBUFFERED': '1',
+               'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1'}
+        self.ensure('tts_worker', command, ROOT, lambda: tts_worker_ready(path),
+                    lambda: runner_connected(path), env)
+
+    def start_ocr_worker(self, config):
+        if str(config.get('OCR_RESIDENT_ENABLED', 'true')).lower() in ('false', '0', 'no'):
+            return
+        model = config.get('OCR_MODEL_PATH') or ''
+        if not model or not (Path(model) / 'model.safetensors').is_file():
+            return
+        python = config.get('OCR_PYTHON') or str(ROOT / 'deploy/.local/asr/venv/bin/python')
+        if not Path(python).is_file():
+            return
+        path = config.get('OCR_WORKER_SOCKET') or str(ROOT / 'deploy/.local/ocr-worker.sock')
+        command = [sys.executable, str(ROOT / 'deploy/ocr/worker_server.py'), '--socket', path,
+                   '--python', python, '--model', model,
+                   '--prompt', config.get('OCR_PROMPT_OVERRIDE') or 'OCR',
+                   '--idle', str(config.get('OCR_RESIDENT_IDLE_SECONDS') or 300),
+                   '--load-timeout', str(config.get('OCR_RESIDENT_LOAD_TIMEOUT') or 120),
+                   '--timeout', str(config.get('OCR_TIMEOUT') or 180),
+                   '--max-bytes', str(int(config.get('OCR_MAX_IMAGE_MB') or 8) * 1024**2)]
+        env = {'PATH': os.defpath, 'PYTHONUNBUFFERED': '1', 'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1'}
+        self.ensure('ocr_worker', command, ROOT, lambda: ocr_worker_ready(path), lambda: runner_connected(path), env)
+
+    def start(self, local_only=False, auto_reload=False):
         if not (ROOT / "backend/.env").is_file():
             raise StartError("backend/.env 不存在，请先完成后端配置")
-        for module in ("streamlit", "uvicorn", "httpx", "aio_pika"):
+        for module in ("uvicorn", "httpx", "aio_pika"):
             import importlib.util
             if importlib.util.find_spec(module) is None:
                 raise StartError(f"当前 Python 缺少 {module}，请使用 career-agent 环境或设置 CAREER_PYTHON")
         self.prepare_docker()
+        self.run([sys.executable, "deploy/migrate_database.py"], "使用独立管理账号迁移数据库")
         config = dotenv_values(ROOT / "backend/.env")
         self.start_local_models(config)
         runner_socket = Path(config.get("SANDBOX_RUNNER_SOCKET") or ROOT / "deploy/.local/sandbox.sock")
         runner_env = os.environ.copy()
         runner_env["SANDBOX_RUNNER_SOCKET"] = str(runner_socket)
+        runner_env.setdefault("SANDBOX_AUDIT_LOG", str(self.logs / "sandbox-audit.log"))
+        # Single source for API/Worker/runner limits. Do not inherit unrelated
+        # shell values when the corresponding setting uses its default.
+        for name, default in {"SANDBOX_MAX_CONCURRENT": "8", "SANDBOX_MAX_CONCURRENT_PER_USER": "2",
+                "SANDBOX_MAX_WAITERS": "64", "SANDBOX_MAX_WAITERS_PER_USER": "8",
+                "SANDBOX_QUEUE_SECONDS": "15"}.items():
+            runner_env[name] = config.get(name) or default
         for name in ("MCP_IMAGE", "MCP_SEARCH_SOCKET_VOLUME"):
             if config.get(name):
                 runner_env[name] = config[name]
         self.ensure("sandbox", [sys.executable, str(ROOT / "deploy/sandbox/start.py")], ROOT,
                     lambda: runner_ready(runner_socket), lambda: runner_connected(runner_socket), runner_env)
-        self.start_frontend()
+        self.start_frontend(auto_reload=auto_reload)
         self.wait(lambda: ready_http("http://127.0.0.1:8080/_stcore/health"), "网关转发")
         if local_only:
             self.stop_service("tunnel")
@@ -573,17 +789,14 @@ class Stack:
         if owned_alive(backend) and (origin not in old_origins or
                                      "document_worker" in self.state["services"]):
             self.stop_service("backend")
-        self.ensure("backend", [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1",
-                                 "--port", "8000"], ROOT / "backend",
-                    lambda: ready_http("http://127.0.0.1:8000/health", json_status=True), lambda: port_open(8000))
+        self.start_backend(auto_reload)
+        self.start_task_worker()
         if str(config.get("DOCUMENT_QUEUE_ENABLED", "true")).lower() not in ("false", "0", "no"):
             self.start_document_workers()
         if not login_origin_ready(origin):
             if owned_alive(self.state["services"].get("backend")):
                 self.stop_service("backend")
-                self.ensure("backend", [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1",
-                                         "--port", "8000"], ROOT / "backend",
-                            lambda: ready_http("http://127.0.0.1:8000/health", json_status=True), lambda: port_open(8000))
+                self.start_backend(auto_reload)
                 self.wait(lambda: login_origin_ready(origin), "登录来源校验")
             else:
                 raise StartError("手工启动的后端尚未加载新域名。请在原终端停止它，再运行 ./start.sh；未终止该进程")
@@ -591,14 +804,22 @@ class Stack:
             say("等待公网入口连通…")
             self.wait(lambda: ready_http(origin + "/_stcore/health"), "公网入口", service="tunnel" if self.state["services"].get("tunnel", {}).get("managed") else None, timeout=90)
         sync_miniprogram_origin(origin)
-        self.state["ready_at"] = datetime.now(timezone.utc).isoformat()
+        self.state["ready_at"] = datetime.now(UTC).isoformat()
         self.save()
         say("\n启动完成")
+        if auto_reload:
+            say("开发模式已开启：Vue 前端保存后热更新，后端 app/*.py 保存后自动重启")
         say("本地页面：http://127.0.0.1:8501")
         say("统一入口：http://127.0.0.1:8080")
         if not local_only:
             say(f"公网页面：{origin}")
-        say(f"日志目录：{self.logs}\n查看状态：./start.sh status\n停止服务：./start.sh stop")
+        say(f"查看日志：./start.sh logs backend --follow\n日志目录：{self.logs}\n查看状态：./start.sh status\n停止服务：./start.sh stop")
+
+    def start_task_worker(self):
+        ready_file = LOCAL / "task_worker.ready"
+        self.ensure("task_worker", [sys.executable, "scripts/task_worker.py", "--ready-file", str(ready_file)],
+                    ROOT / "backend", lambda: ready_file.is_file() and ready_file.read_text().strip() ==
+                    str(self.state["services"].get("task_worker", {}).get("pid")), lambda: False)
 
     def start_document_workers(self):
         # Retire the old shared consumer. Outstanding jobs recover through the DB outbox.
@@ -613,7 +834,9 @@ class Stack:
                         lambda: False)
 
     def stop(self, containers=False):
-        for name in ("tunnel", "frontend", "document_parse_worker", "document_index_worker", "document_worker", "backend", "sandbox", "qwen_reranker", "ollama"):
+        for name in ("tunnel", "frontend", "task_worker", "document_parse_worker",
+                     "document_index_worker", "document_worker", "backend", "sandbox",
+                     "asr_worker", "tts_worker", "ocr_worker", "qwen_reranker", "ollama"):
             self.stop_service(name)
         self.state.pop("ready_at", None)
         self.save()
@@ -643,7 +866,7 @@ class Stack:
             say("脚本管理的进程已停止，Docker 容器保留运行")
 
     def status(self):
-        for name in ("sandbox", "backend", "document_parse_worker", "document_index_worker", "frontend", "tunnel", "qwen_reranker", "ollama"):
+        for name in SERVICES:
             record = self.state["services"].get(name)
             value = "运行中" if owned_alive(record) else "未运行"
             if record and not record.get("managed"):
@@ -653,23 +876,77 @@ class Stack:
             say(f"公网页面：{self.state.get('public_url', '等待域名')}")
         say(f"日志目录：{self.logs}")
 
+    def show_logs(self, name, *, follow=False):
+        if name in DOCKER_LOGS:
+            command = ["docker", "logs", "--tail", "100"]
+            if follow:
+                command.append("--follow")
+            return subprocess.run([*command, DOCKER_LOGS[name]]).returncode
+
+        service = {"intent": "backend", "audit": "sandbox-audit"}.get(name, name)
+        record = self.state["services"].get(service, {})
+        log = self.logs / f"{service}.log"
+        if record.get("log") and owned_alive(record):
+            path = Path(record["log"]).resolve()
+            if path.parent == self.logs.resolve() and path.is_file():
+                log = path
+        if not log.is_file():
+            if name == "audit":
+                legacy = self.local.parent / "audit.log"
+                if legacy.is_file():
+                    log = legacy
+            else:
+                log = max(self.logs.glob(f"{service}-*.log"), default=log)
+        if not log.is_file():
+            say(f"{service} 暂无当前日志，路径：{log}")
+            return 0
+
+        command = ["tail", "-n", "1000" if name == "intent" else "100"]
+        if follow:
+            command.append("-F")
+        command.append(str(log))
+        with subprocess.Popen(command, stdout=subprocess.PIPE, text=True, errors="replace") as process:
+            try:
+                for line in process.stdout:
+                    if name != "intent" or "对话意图" in line or "Jev 意图分类" in line:
+                        print(display_log_time(line), end="", flush=True)
+            except BaseException:
+                if process.poll() is None:
+                    process.terminate()
+                raise
+            return process.wait()
+
 
 def main(argv=None):
     values = list(sys.argv[1:] if argv is None else argv)
     if not values or values[0].startswith("-"):
         values.insert(0, "start")
     parser = argparse.ArgumentParser(description="智能求职系统本地一键启动/停止")
-    parser.add_argument("action", choices=("start", "stop", "status", "restart", "reload"))
+    parser.add_argument("action", choices=("start", "stop", "status", "restart", "reload", "logs"))
+    parser.add_argument("log_source", nargs="?", choices=(*SERVICES, "setup", "intent", "audit", *DOCKER_LOGS),
+                        help="日志来源，默认 backend")
+    parser.add_argument("-f", "--follow", action="store_true", help="持续查看新日志")
     parser.add_argument("--local", action="store_true", help="仅本地启动，关闭脚本管理的公网隧道")
     parser.add_argument("--containers", action="store_true", help="stop 时也停止项目 Docker 容器，保留数据卷")
+    parser.add_argument("--reload", dest="auto_reload", action="store_true", help="开发模式：Vue 前端热更新及后端 app Python 代码自动重载")
     args = parser.parse_args(values)
+    if (args.log_source or args.follow) and args.action != "logs":
+        parser.error("日志来源和 --follow 仅用于 logs")
     if args.containers and args.action != "stop":
         parser.error("--containers 仅用于 stop")
     if args.local and args.action not in ("start", "restart"):
         parser.error("--local 仅用于 start 或 restart")
+    if args.auto_reload and args.action not in ("start", "restart"):
+        parser.error("--reload 仅用于 start 或 restart；reload 子命令只重启前端")
     os.umask(0o077)
     try:
         stack = Stack()
+        if args.action == "logs":
+            # A long-lived reader must never lock out start/restart/stop.
+            try:
+                return stack.show_logs(args.log_source or "backend", follow=args.follow)
+            except KeyboardInterrupt:
+                return 0
         with stack.lock():
             if args.action == "status":
                 stack.status()
@@ -677,14 +954,17 @@ def main(argv=None):
                 stack.stop(args.containers)
             elif args.action == "reload":
                 # Frontend only: no Docker, no backend, no tunnel.
+                stack.rotate_log("setup")
+                frontend_mode = stack.state["services"].get("frontend", {}).get('mode', 'preview')
                 stack.stop_service("frontend")
                 stack.force_free_port(8501)
-                stack.start_frontend()
+                stack.start_frontend(auto_reload=frontend_mode == 'dev')
                 say("前端已重新加载 · http://127.0.0.1:8501")
             else:
                 if args.action == "restart":
                     stack.stop()
-                stack.start(args.local)
+                stack.rotate_log("setup")
+                stack.start(args.local, auto_reload=args.auto_reload)
     except (StartError, OSError, subprocess.SubprocessError) as exc:
         say(f"\n启动器：{exc}\n日志：{LOCAL / 'logs'}\n已启动的服务保留，可修正后重试或运行 ./start.sh stop")
         return 1

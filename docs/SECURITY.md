@@ -1,25 +1,25 @@
 # 登录、数据归属与资源限制
 
-运行环境：Python 3.11+，FastAPI 0.121+，Streamlit 1.60+。依赖分别安装 backend/requirements.txt 与
-frontend/requirements.txt。后端在 backend 目录启动，读取 backend/.env；前端通过 API_BASE_URL 指定后端地址。
+运行环境：Python 3.11+、FastAPI 与 Vue 3。后端依赖安装 `backend/requirements.txt`；
+前端依赖在 `frontend` 执行 `npm ci`。后端读取 `backend/.env`，Vue 通过同域 `/web-api/` 访问业务接口。
 
 当前百炼模型配置：对话模型 `qwen3.8-flash`，上下文摘要模型 `deepseek-v4-flash-0731`。两个模型需要在百炼控制台开启并确认额度有效。
 
 ## 登录与归属
 
-前端先展示登录/注册页面。登录表单使用受信任的 Streamlit v2 浏览器组件，直接 POST 到 `/api/auth/browser-login`，后端设置
-host-only 的 `career_session` Cookie，属性为 HttpOnly、SameSite=Lax、Path=/，有效期与数据库会话一致。浏览器组件仅收到成功标志，不收到
-Token；成功后刷新页面建立新的 WebSocket 连接。浏览器刷新时，Streamlit 从初始请求的 `st.context.cookies` 读取凭证，调用
-`/auth/me` 验证后恢复身份，再为普通与 SSE 请求携带 Authorization: Bearer。业务 API 仍只接受 Bearer，不通过 Cookie 直接鉴权。
+Vue 登录表单直接 POST 到 `/api/auth/browser-login`，后端设置 host-only 的 `career_session` Cookie，
+属性为 HttpOnly、SameSite=Lax、Path=/，有效期与数据库会话一致。浏览器刷新后通过 `/web-api/auth/me` 恢复身份。
+`WebAPIBridge` 要求 `X-Career-Web: 1`；修改请求还必须有已配置且与 Host 同域的 Origin。
+代理从 Cookie 注入现有 Bearer 鉴权，覆盖客户端 Authorization；身份、归属、额度和租约仍由业务 API 校验。
+前端 JavaScript 不取得登录 Token，localStorage/sessionStorage 不存放登录凭证。
 
 退出或收到 401 时清空私有页面与会话状态，由浏览器 POST `/api/auth/browser-logout` 清除 Cookie
 并撤销数据库会话，再返回登录页；撤销后的凭证不能恢复身份。浏览器登录与退出验证 Origin，返回地址只能是 `CORS_ORIGINS`
 中的同域前端，避免跨站登录、跨站退出和开放重定向。登录响应禁止缓存；密码及 Token 不写入 URL、localStorage、全局缓存或日志。
 
-本机 HTTP 开发支持 `localhost` 与 `127.0.0.1`，浏览器访问前后端必须使用同一个主机名；Cookie 不按端口区分。前端会自动对齐这两个本机主机名。线上需使用同域
-HTTPS，后端设置 `AUTH_COOKIE_SECURE=true`，并配置 `CORS_ORIGINS` 为实际前端地址。若浏览器访问后端的地址不同于 Streamlit
-服务端的 `API_BASE_URL`，为前端设置 `BROWSER_API_BASE_URL`（同域反向代理的 API 地址）。生产使用 HTTPS 时 Cookie 自动启用
-Secure；反向代理终止 TLS 时应显式配置。
+本机 HTTP 开发支持 `localhost` 与 `127.0.0.1`，应在一次访问中保持主机名一致。8501 的 Vite 代理与
+8080 的 Nginx 网关均提供同域 API。公网使用 HTTPS 并准确配置 `CORS_ORIGINS`；HTTPS 请求使用 Secure Cookie。
+旧 Streamlit 的 `API_BASE_URL` / `BROWSER_API_BASE_URL` 不用于 Vue。
 
 Cloudflare 临时隧道使用 [同域网关配置](../deploy/gateway/README.md)：隧道指向本机 8080，
 由网关转发页面、WebSocket 和浏览器登录/退出路径。公网访问时前端默认自动采用当前域名，
@@ -46,7 +46,7 @@ incomplete，不加入后续模型上下文。
 引用面板区分“回答标注引用”和“仅检索命中”；标注不是事实正确性的自动认证。原文预览按点击时的当前账号重新授权，文档已删除时不能继续打开原文。
 
 聊天请求的 `web_search` 默认 `false`，只接受 JSON 布尔值。Web 与小程序在输入框旁提供开关，开始生成后锁定本次选择。
-关闭时服务端不提供公开搜索、网页读取或地图工具，仍允许当前用户的知识库/文件检索；这里不是离线运行，大模型及 ima 本身仍是远程服务。
+关闭时服务端不提供公开搜索、网页读取或地图工具，仍允许当前用户的知识库/文件检索；这里不是离线运行，大模型本身仍是远程服务。
 开启时默认使用百炼 Responses API 的内置 `web_search`，作为现有 Agent 的一个工具，仅提交搜索词，不额外提交整段对话。
 每次搜索下发 `max_tool_calls=1`，发现多次内置搜索立即中断；每轮外部搜索/网页读取继续共享最多 4 次及重复查询复用限制。
 不开放百炼代码解释器或其他内置工具，不自动切换搜索来源或重放失败请求；`store=false`，不启用 Responses 的服务端会话续接。
@@ -55,7 +55,7 @@ incomplete，不加入后续模型上下文。
 百炼搜索服务费未按未知费率另扣积分。搜索引入的远端上下文通过 `CHAT_WEB_SEARCH_INPUT_RESERVE` 预留，最终按供应商实际用量结算。
 `CHAT_WEB_SEARCH_PROVIDER=bailian` 为默认；可由管理员配置为 `mcp` 使用原搜索工具。岗位调研及地图的 MCP 流程继续保留，文档解析沙箱独立运行。
 
-聊天前端使用每会话最多一个异步流任务，凭据在启动时按当前账号捕获，不在后台线程读取 Streamlit 全局会话。
+聊天前端使用每会话最多一个异步流任务，凭据在启动时按当前账号捕获，由 Vue 页面状态和 AbortController 管理，退出页面后停止接收流。
 “停止生成”取消实际 HTTP 读取并关闭连接；后端同时监听准备阶段和 SSE 阶段的断开，取消模型/摘要工作并清理锁与租约。
 已产生的模型用量仍按既有积分规则结算。未开始迭代的 SSE 响应也有独立、幂等的锁清理保护。
 
@@ -253,7 +253,7 @@ Redis 不再参与新任务的身份、状态、取消或容量控制；缓存�
 登录 Token 和请求正文仅在执行进程内，任务表只存正文指纹；原业务接口的登录、归属与积分检查继续生效。
 启动时尽力导入仍存在的旧 Redis 任务记录，未确认的旧任务保留为中断记录；升级前已被淘汰的旧记录无法追溯重建。
 
-Web 数字引用的悬停卡片只展示该条消息实际保存的来源标题、位置及命中片段。旧的 `[S1]` 显示为 `[1]`，不改写历史数据库正文；代码与普通网页链接内的相同文本不生成引用按钮。点击仅回传引用编号，服务端从该条消息的来源清单中取文件 ID，原文仍通过现有登录态与用户归属校验接口读取。ima 未提供可验证原文链接时展示保存的片段，不拼造跳转地址。模型 Markdown 禁止原始 HTML 和远程图片；来源字段通过纯文本节点显示。
+Web 数字引用的悬停卡片只展示该条消息实际保存的来源标题、位置及命中片段。旧的 `[S1]` 显示为 `[1]`，不改写历史数据库正文；代码与普通网页链接内的相同文本不生成引用按钮。点击仅回传引用编号，服务端从该条消息的来源清单中取文件 ID，原文仍通过现有登录态与用户归属校验接口读取。模型 Markdown 禁止原始 HTML 和远程图片；来源字段通过纯文本节点显示。
 
 ### 本地公共知识资料
 

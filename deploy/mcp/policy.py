@@ -1,15 +1,11 @@
 """Small, independently testable boundaries shared by the MCP services."""
 import base64
 import ipaddress
-import os
-import stat
-from pathlib import PurePosixPath
 from urllib.parse import parse_qs, urlsplit
 
 SEARCH_HOST = "www.bing.com"
 DATABASE_ROLE = "career_mcp_reader"
-VIEWS = ("knowledge_inventory", "evaluation_summary")
-MAX_FILE_BYTES = 128 * 1024
+VIEWS = ("knowledge_inventory",)
 
 
 def public_address(value):
@@ -54,43 +50,3 @@ def result_url(value):
         return value
     except (ValueError, UnicodeError):
         return None
-
-
-def path_parts(path):
-    parts = PurePosixPath(path).parts
-    if not parts or path.startswith("/") or "\\" in path or any(p.startswith(".") for p in parts):
-        raise ValueError("仅允许专用目录内的相对路径，不允许隐藏文件或路径穿越")
-    return parts
-
-
-def open_workspace_path(root, path, *, directory=False):
-    """Use openat + O_NOFOLLOW for every component, including raced symlinks."""
-    parts = path_parts(path)
-    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        for index, part in enumerate(parts):
-            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-            if index < len(parts) - 1 or directory:
-                flags |= os.O_DIRECTORY
-            next_fd = os.open(part, flags, dir_fd=fd)
-            os.close(fd)
-            fd = next_fd
-        return fd
-    except BaseException:
-        os.close(fd)
-        raise
-
-
-def read_workspace_file(root, path):
-    fd = open_workspace_path(root, path)
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FILE_BYTES:
-            raise ValueError("仅支持不超过 128 KiB 的普通 UTF-8 文本文件")
-        with os.fdopen(fd, "rb", closefd=False) as stream:
-            data = stream.read(MAX_FILE_BYTES + 1)
-        if len(data) > MAX_FILE_BYTES:
-            raise ValueError("文件超过读取上限")
-        return data.decode("utf-8")
-    finally:
-        os.close(fd)

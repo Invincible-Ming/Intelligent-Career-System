@@ -1,7 +1,7 @@
 # 积分与检索方式（替代原订阅方案）
 
-当前采用 `KNOWLEDGE_PROVIDER=credits`，不再按订阅等级分配功能。已有订阅和开通审计保留，
-主应用不再注册订阅修改接口，页面改为「我的积分」。原文件名保留，方便已有链接继续访问。
+当前统一采用积分制并固定 `KNOWLEDGE_PROVIDER=milvus`（已移除原订阅表 `user_subscriptions`、`subscription_audit`、`user_knowledge_preferences` 与 `ima` 外部知识库接入）。
+原有积分规则与页面保留为「我的积分」，原文件名保留，方便已有链接继续访问。
 
 ## 默认规则
 
@@ -16,7 +16,7 @@
 在 `backend/.env` 可覆盖规则（不需要填写任何支付密钥）：
 
 ```dotenv
-KNOWLEDGE_PROVIDER=credits
+KNOWLEDGE_PROVIDER=milvus
 CREDITS_INITIAL_POINTS=100
 CREDITS_DAILY_CHECKIN_POINTS=10
 CREDITS_UNITS_PER_TOKEN=1
@@ -24,7 +24,7 @@ CREDITS_UNITS_PER_TOKEN=1
 
 `CREDITS_UNITS_PER_TOKEN` 是每 Token 扣除的整数单位，也就是每千 Token 消耗的积分数。
 修改初始赠送值不会重置已有钱包；费率在预留时写入流水，配置变化不会改变已开始调用的价格。
-修改配置后重启后端。启动会自动新建钱包、流水和检索偏好表，原文档与任务不删除。
+修改配置后重启后端。启动会自动新建钱包和流水表，原文档与任务不删除。
 
 ## 结算与边界
 
@@ -59,19 +59,10 @@ Web：使用管理员账号登录，点击顶部账户菜单中的「积分管�
 
 启动时为原有 `credit_entries` 表补充可空的 `actor_id`、`note` 字段；已有余额与流水保持不变。
 
-## 知识库自行选择
+## 本地混合检索
 
-所有账号都可在「知识库 → 知识库检索方式」选择：
-
-| 方式 | 检索内容 |
-|---|---|
-| ima + 本地关键词（默认） | 配置的 ima 共享库，加上当前用户私人文件的本地关键词匹配 |
-| 混合检索 + 重排序 | 当前用户已完成索引的本地文件：Milvus 语义 + BM25 → RRF → BGE 重排序 |
-
-ima 中的资料不会自动同步到本地向量库，本地上传也不会发布进共享 ima。
-切换到混合检索会后台为旧文件准备索引，所需 Embedding 用量计入该文件所有者的积分。
-积分不足或模型/向量服务异常会标记索引失败，签到后可以手动重试；失败/未完成索引不参与检索。
-切回 ima 不会删除文件或已建立的向量，后台不会继续领取该账号的新索引任务；已经发出的模型调用仍结算。
+所有账号统一使用本地混合检索 + 重排序：`Milvus 语义 + BM25 → RRF → BGE/Qwen 重排序`（按管理员发布的公共知识资料与当前用户的私有文件权限过滤）。
+未建立或未就绪的索引不参与检索，所需 Embedding 用量计入文件所有者积分；
 旧文件的相同索引与 Embedding 缓存可以复用，不重复调用模型的步骤不扣分。
 
 岗位匹配仍直接使用所选简历与 JD 正文，不是拿知识库检索相似度当匹配分数。
@@ -84,10 +75,8 @@ ima 中的资料不会自动同步到本地向量库，本地上传也不会发�
 - `GET /api/credits/admin/users?query=&offset=0&limit=20`：管理员搜索账号及余额，不产生新的赠送。
 - `POST /api/credits/admin/users/{user_id}/grants`：管理员发放积分，请求体为 `{"request_id":"UUID","points":"100.000","reason":"内测体验奖励"}`。
 - `GET /api/credits/admin/grants?user_id=UUID&offset=0&limit=20`：管理员查看发放记录，可按账号筛选。
-- `PUT /api/knowledge/provider`：`{"provider":"ima"}` 或 `{"provider":"milvus"}`，仅修改本人偏好。
-- `GET /api/auth/me`：包含积分信息和服务端选择的检索方式。
+- `GET /api/auth/me`：包含积分信息和服务端固定的检索方式（`milvus`）。
 - `/pricing`：原价格链接改为积分规则页，规则数值由后端配置生成。
 
-用户可切换两种检索时，需保留 PostgreSQL、Redis、MinIO、文档沙箱 Runner，
-以及 Milvus 及其 etcd/MinIO 依赖；同时配置 ima。只启用固定 `ima` 部署时不必运行 Milvus。
+部署需保留 PostgreSQL、Redis、MinIO、文档沙箱 Runner，以及 Milvus 与其 etcd/MinIO 依赖。
 命令行评测和健康探针属于维护调用；未绑定用户的维护请求不分配扣费账号。

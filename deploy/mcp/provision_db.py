@@ -49,8 +49,6 @@ def provision(admin_dsn, output, container_host=None):
             cursor.execute("REVOKE ALL ON SCHEMA mcp_safe FROM PUBLIC")
             cursor.execute(
                 "CREATE OR REPLACE VIEW mcp_safe.knowledge_inventory WITH (security_barrier=true) AS SELECT status, count(*)::integer AS document_count, COALESCE(sum(chunk_count),0)::bigint AS chunk_count FROM public.documents WHERE document_type = 'knowledge' GROUP BY status")
-            cursor.execute(
-                "CREATE OR REPLACE VIEW mcp_safe.evaluation_summary WITH (security_barrier=true) AS SELECT count(*)::integer AS experiment_count, COALESCE(sum(test_count),0)::bigint AS test_count, COALESCE(sum(success_count),0)::bigint AS success_count, COALESCE(sum(failure_count),0)::bigint AS failure_count FROM public.evaluation_records")
             cursor.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
                 sql.Identifier(admin.get("dbname", connection.info.dbname)), sql.Identifier(DATABASE_ROLE)))
             cursor.execute(sql.SQL("GRANT USAGE ON SCHEMA mcp_safe TO {}").format(sql.Identifier(DATABASE_ROLE)))

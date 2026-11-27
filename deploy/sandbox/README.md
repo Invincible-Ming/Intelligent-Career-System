@@ -1,5 +1,7 @@
 # 任务沙箱 Runner
 
+第四阶段已增加任务文件工作区：固定导出匹配报告、题库与学习计划，文件长期落 PostgreSQL、临时容器用后删除。需要额外构建共享基础层的 `career-task-workspace:1` 镜像（不是常驻容器），完整说明见 [任务工作区](../../docs/task-workspace.md)。
+
 用户上传的 PDF、DOCX、XLSX、TXT、Markdown（`.md`）不再在 FastAPI 进程内解析。可信 Sandbox Runner 持有 Docker 权限，通过仅本机可访问的 Unix
 socket 接受已验证归属的文档字节；每份文档启动一次临时容器，结束即删除。容器没有网络、数据库、MinIO 或百炼密钥，也没有任何用户目录挂载。扫描
 PDF 的 OCR 图片通过受控协议交给 FastAPI 调用百炼，模型密钥始终留在后端。
@@ -62,10 +64,10 @@ Runner 在本地开发时将 JSON 行审计日志写入 `deploy/.local/audit.log
 `--network=none`、默认 seccomp、`no-new-privileges`、无 capabilities、CPU/内存/进程数限制；输入和结果仅经 stdio，不挂载项目目录或
 Docker socket。Runner 取消任务时强制删除容器，进程重启会回收遗留容器。`owner_id` 的哈希及任务 ID 仅作为审计标签，不代替后端的数据归属校验。
 
-MCP 调用经本机 Unix socket 转发至 Runner，由 Runner 按固定配置启动搜索、文件或数据库短生命周期容器；模型和客户端不能指定镜像、挂载或
+MCP 调用经本机 Unix socket 转发至 Runner，由 Runner 按固定配置启动搜索短生命周期容器；模型和客户端不能指定镜像、挂载或
 Docker 参数。岗位匹配的搜索容器带任务 ID 和用户哈希标签，连接断开或达到 120
-秒上限时删除。文件工具仅能访问已批准的共享资料目录，数据库工具仅能查询受限视图，二者不接触私人简历。私人文件 MCP 尚未接入；在完成
-API 归属校验和专属目录权限设计前，Runner 拒绝按任务挂载私人目录。
+秒上限时删除。Runner 只放行 `search` 模式；文件与数据库 MCP 已移除，不接触私人简历。后续若接入文件工具，需先完成
+API 归属校验和专属目录权限设计，再按任务单独挂载。
 
 匹配工作流和模型调用目前仍在可信 FastAPI 后端；这不是每个登录用户常驻一个容器，也不表示整个 LangGraph 执行已迁入容器。生产环境需要把
 Runner 与 FastAPI 分成不同 OS 身份，并确保 FastAPI 身份无法直接访问 Docker socket；本机同一 macOS 用户运行只验证容器的任务隔离，不构成

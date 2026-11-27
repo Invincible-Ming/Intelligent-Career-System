@@ -9,7 +9,7 @@ import re
 import time
 import unicodedata
 from html.parser import HTMLParser
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import uvicorn
 from starlette.applications import Starlette
@@ -139,8 +139,60 @@ def query_terms(query):
     return latin, chinese
 
 
+JOB_INTENT = re.compile(r'招聘|招募|岗位职责|(?<![a-z0-9])(?:jobs?|hiring|careers?)(?![a-z0-9])')
+POSTING_SIGNALS = re.compile(
+    JOB_INTENT.pattern + r'|岗位|职位|工作职责|任职要求|薪资|'
+    r'(?<![a-z0-9])(?:responsibilities|vacanc(?:y|ies)|job openings?|apply now)(?![a-z0-9])'
+)
+ROLE_SIGNALS = re.compile(
+    r'招聘|招募|岗位|职位|工作职责|任职|求职|实习|工程师|开发人员|'
+    r'(?<![a-z0-9])(?:jobs?|hiring|careers?|engineers?|developers?|responsibilities|vacanc(?:y|ies))(?![a-z0-9])'
+)
+RAG_TERMS = re.compile(r'(?<![a-z0-9])rag(?![a-z0-9])|检索增强生成|retrieval[\s-]+augmented[\s-]+generation')
+GENERIC_JOB_TERMS = {'应用', '开发', '技术', '技能', '工作', '要求', '模型'}
+
+
+def relevant_job_results(query, rows):
+    """Keep technology and role evidence together, then prefer title matches."""
+    anchors = ROLE_SIGNALS.sub(' ', JOB_INTENT.sub(' ', query))
+    rag_query = bool(RAG_TERMS.search(anchors))
+    latin, chinese = query_terms(RAG_TERMS.sub(' ', anchors))
+    chinese -= GENERIC_JOB_TERMS
+    patterns = [
+        re.compile(r'(?<![a-z0-9])' + re.escape(term) + r'(?![a-z0-9])')
+        for term in sorted(latin)
+    ]
+
+    def topic_hits(text):
+        if rag_query:
+            return int(bool(RAG_TERMS.search(text)))
+        latin_hits = sum(bool(pattern.search(text)) for pattern in patterns)
+        chinese_hits = sum(term in text for term in chinese)
+        return latin_hits + (chinese_hits if chinese_hits >= min(2, len(chinese)) else 0)
+
+    scored = []
+    seen = set()
+    for row in rows:
+        title = unicodedata.normalize('NFKC', row['title']).casefold()
+        text = title + ' ' + unicodedata.normalize('NFKC', row['snippet']).casefold()
+        hits = topic_hits(text)
+        if not POSTING_SIGNALS.search(text) or (not hits and (rag_query or latin or chinese)):
+            continue
+        # Ignore fragments while preserving distinct query-based listings.
+        url = urlsplit(row['url'])
+        key = (url.hostname, url.path.rstrip('/'), url.query)
+        if key not in seen:
+            seen.add(key)
+            scored.append(((bool(topic_hits(title)), bool(ROLE_SIGNALS.search(title)), hits), row))
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [row for _, row in scored]
+
+
 def relevant_results(query, rows):
     """A lexical floor, not a semantic correctness score; years alone never qualify."""
+    normalized_query = unicodedata.normalize('NFKC', query).casefold()
+    if JOB_INTENT.search(normalized_query):
+        return relevant_job_results(normalized_query, rows)
     latin, chinese = query_terms(query)
     accepted = []
     for row in rows:

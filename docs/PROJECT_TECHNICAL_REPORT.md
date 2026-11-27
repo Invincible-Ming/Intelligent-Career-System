@@ -1,3 +1,5 @@
+> 历史技术报告：本文的 Streamlit 前端描述对应迁移前版本。当前 Web 使用 Vue 3，旧前端文件已移除；最新结构与启动方法见 `frontend/README.md`。
+
 # 智能求职 Multi-Agent 系统：总体技术报告与面试讲解
 
 版本日期：2026-10-23。依据：当前工作区代码、实际加载的非敏感配置、已安装依赖和本次测试。
@@ -30,8 +32,7 @@ flowchart TD
     Chat --> Model[百炼：对话、摘要、抽取与分析]
     Graph --> Model
     Chat --> KB[统一知识检索服务]
-    KB --> Ima[ima 指定共享库 + 私人文件关键词]
-    KB --> Hybrid[Milvus + BM25 + RRF + BGE]
+    KB --> Hybrid[Milvus + BM25 + RRF + BGE/Qwen]
     Docs --> Runner[可信 Runner / Unix socket]
     Runner --> Parser[无网络临时解析容器]
     Parser --> OCR[后端 OCR 调度 / MiMo]
@@ -52,7 +53,7 @@ flowchart TD
 | 认证与数据归属 | 确认调用者，防止读取他人资源 | `backend/app/security/auth.py`、`api/auth_api.py` |
 | 文档处理 | 安全解析多种格式，保留结构和位置 | `services/document_service.py`、`document_pipeline.py` |
 | 沙箱控制 | 用固定受限容器执行不可信文档解析 | `deploy/sandbox/`、`services/sandbox_client.py` |
-| 知识检索 | 统一接入 ima 与本地混合检索 | `services/knowledge_service.py`、`knowledge_policy.py` |
+| 知识检索 | 统一接入本地混合检索 | `services/knowledge_service.py`、`hybrid_search.py` |
 | 索引准备 | 为用户本地文档建立可恢复的向量索引 | `services/knowledge_index.py` |
 | 求职工作流 | 并行抽取、匹配、事实校验、人工审核 | `agents/workflow.py` |
 | 意图与上下文 | 对话路由、风险信号识别、摘要与预算 | `services/chat_intent.py`、`api/chat_api.py` |
@@ -204,34 +205,17 @@ PDF 的单栏/双栏处理使用坐标、空白间隔和递归切割的启发式
 父段过大时，围绕命中位置提取最多 2400 字符的上下文，不用章节开头替换尾部证据。
 旧版内联 `parent_text` 仍可读取；无模型调用的迁移脚本可以把父正文移到独立集合，保持子块内容、哈希及向量不变。
 
-## 6. 两种知识检索与本地 RAG
+## 6. 本地 RAG 混合检索
 
-### 6.1 用户如何选择
+### 6.1 统一检索策略
 
-当前 `KNOWLEDGE_PROVIDER=credits`。每个账号可以自行选择 ima 或本地混合检索，默认 ima，不再由订阅等级控制。
-偏好保存在 `user_knowledge_preferences`，后端根据登录账号读取，前端不能替其他用户修改。
+当前系统固定使用 `KNOWLEDGE_PROVIDER=milvus`，所有账号统一使用本地混合检索（管理员发布的公共资料与本人私有文档）。
 
-### 6.2 ima 路线
-
-```text
-问题 → 指定 ima 共享知识库内容搜索
-    ＋ 当前用户本地已解析文件的关键词覆盖率匹配
-    → 按各自排名交错合并 → 返回受限数量的内容
-```
-
-只允许访问配置的共享知识库。私人简历、JD 和上传的知识文件仍存于本系统的 MinIO、PostgreSQL，不会自动上传到 ima。
-筛选简历或岗位类型时，只检索本地私人文件。
-
-本地关键词路线使用 jieba 分词并计算关键词覆盖率，不是 BM25，也没有调用 Milvus。
-ima 与本地结果的分数不在同一个尺度，因此按排名交错合并，没有直接相加，更不能把它描述为本地 RRF 算法。
-
-本系统看不到 ima 内部检索和排序的完整实现，只能对接它公开提供的内容搜索能力。
-
-### 6.3 本地混合路线
+### 6.2 本地混合路线
 
 ```text
 query → Qwen Embedding → Milvus Dense 召回 ─┐
-                                         ├→ RRF → BGE CrossEncoder → Top-K
+                                         ├→ RRF → BGE/Qwen CrossEncoder → Top-K
 query → jieba → BM25 关键词召回 ───────────┘
 ```
 
@@ -558,11 +542,10 @@ Broker 启动时解析固定搜索服务域名，设置默认拒绝的网络规�
 | 简历/JD 抽取 JSON | Redis 分析缓存 | 避免重复模型抽取 |
 | Embedding 缓存向量 | Redis + 进程内缓存 | 复用向量生成结果 |
 | 工作流进度 | PostgreSQL Checkpointer | 暂停和恢复 |
-| 任务与报告 | PostgreSQL `agent_runs` / `analysis_results` | 业务查询、历史回溯 |
+| 任务与报告 | PostgreSQL `agent_runs` | 业务查询、历史回溯 |
 | 钱包与积分流水 | PostgreSQL | 事务一致性与用量核对 |
 | 实验运行状态 | Redis，故障时进程内降级 | 评测状态查询 |
 | HTML 评测报告 | 受限的本地报告目录 | 管理员查看结果 |
-| ima 共享资料 | ima 配置的指定库 | 远程共享内容检索 |
 
 PostgreSQL 和 Redis 中可能都有“分析相关 JSON”，但用途不同：前者保存长期业务/解析数据，后者缓存可以重新计算的结果。
 本项目的本地 Dense 向量存储是 Milvus，没有把 PostgreSQL 的普通 JSON 存储说成 pgvector。
@@ -653,8 +636,8 @@ Runner 另记录解析、OCR、MCP 调用和清理事件，避免记录原文、
 
 ### 15.4 部署需要保留的组件
 
-允许用户选择两条检索路线时，需要后端、前端、PostgreSQL、Redis、业务 MinIO、文档 Runner、解析镜像，以及 Milvus 与其 etcd/MinIO 依赖；启用搜索还需搜索 Broker 与 MCP 镜像。
-ima、百炼、MiMo、百度地图属于外部服务接入，配置按实际启用功能决定。
+系统运行需要后端、前端、PostgreSQL、Redis、业务 MinIO、文档 Runner、解析镜像，以及 Milvus 与其 etcd/MinIO 依赖；启用搜索还需搜索 Broker 与 MCP 镜像。
+百炼、MiMo、百度地图属于外部服务接入，配置按实际启用功能决定。
 
 原型本机启动可以使用 Docker Desktop；生产应补齐网络入口收紧、密钥管理、TLS、备份恢复、数据库迁移、持久化任务调度和观测告警。
 当前依赖启动建表及部分幂等 ALTER，不是完整的 Alembic 版本迁移体系。
@@ -663,7 +646,7 @@ ima、百炼、MiMo、百度地图属于外部服务接入，配置按实际启�
 
 ### 16.1 一分钟项目介绍
 
-> 我做的是一个智能求职辅助系统，用户上传简历和岗位描述后，可以得到匹配报告，再基于技能差距生成面试准备和学习计划。后端用 FastAPI，工作流用 LangGraph，把简历和 JD 抽取并行执行，再做结构化匹配和有限的事实校验，必要时通过检查点暂停让人审核。知识问答支持 ima 和本地混合检索，本地链路是 Qwen Embedding、Milvus、BM25、RRF 和 BGE 重排序。工程上我重点处理了用户数据归属、不可信文档的 Docker 解析隔离、上下文摘要、Redis 复用和按模型 Token 用量结算积分。
+> 我做的是一个智能求职辅助系统，用户上传简历和岗位描述后，可以得到匹配报告，再基于技能差距生成面试准备和学习计划。后端用 FastAPI，工作流用 LangGraph，把简历和 JD 抽取并行执行，再做结构化匹配和有限的事实校验，必要时通过检查点暂停让人审核。知识问答采用本地混合检索链路（Qwen Embedding、Milvus、BM25、RRF 和 BGE/Qwen 重排序）。工程上我重点处理了用户数据归属、不可信文档的 Docker 解析隔离、上下文摘要、Redis 复用和按模型 Token 用量结算积分。
 
 请按真实参与范围使用上述表述。追问“你负责哪一部分”时，只陈述本人实际设计、实现、调试或验证过的内容。
 

@@ -1,8 +1,0 @@
-{
-    "python-envs.defaultEnvManager": "ms-python.python:conda",
-    "python-envs.defaultPackageManager": "ms-python.python:conda",
-    "python-envs.alwaysUseUv": false,
-    "python.condaPath": "/opt/miniconda3/bin/conda",
-    "python.defaultInterpreterPath": "/opt/miniconda3/envs/career-agent/bin/python",
-    "python-envs.terminal.autoActivationType": "shellStartup"
-}
