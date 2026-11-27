@@ -8,7 +8,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import AliasChoices, Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -52,6 +52,17 @@ class Settings(BaseSettings):
     ASR_MAX_UPLOAD_MB: int = Field(default=8, ge=1, le=20)
     ASR_MAX_AUDIO_SECONDS: int = Field(default=120, ge=5, le=300)
     ASR_TIMEOUT: float = Field(default=90, ge=10, le=300)
+    ASR_RESIDENT_ENABLED: bool = True
+    ASR_WORKER_SOCKET: str = str(Path(__file__).resolve().parents[3] / 'deploy/.local/asr-worker.sock')
+    ASR_RESIDENT_IDLE_SECONDS: int = Field(default=300, ge=30, le=900)
+    ASR_RESIDENT_LOAD_TIMEOUT: float = Field(default=60, ge=10, le=180)
+    ASR_PRELOAD_AFTER_TTS: bool = True
+    ASR_LIVE_ENABLED: bool = True
+    ASR_LIVE_PACKET_MS: int = Field(default=300, ge=100, le=1000)
+    ASR_LIVE_WINDOW_SECONDS: float = Field(default=8, ge=3, le=15)
+    ASR_LIVE_MIN_AUDIO_SECONDS: float = Field(default=1.2, ge=.6, le=3)
+    ASR_LIVE_DECODE_TIMEOUT: float = Field(default=15, ge=3, le=30)
+    ASR_LIVE_MAX_SESSIONS: int = Field(default=4, ge=1, le=16)
     MOCK_INTERVIEW_TIMEOUT: float = Field(default=150, ge=30, le=600)
 
     # 日志：text 便于人读，json 便于采集；级别过低会丢掉慢请求诊断信息。
@@ -61,6 +72,12 @@ class Settings(BaseSettings):
 
     # 身份与资源预算，由后端强制执行。
     AUTH_REGISTRATION_ENABLED: bool = True
+    AUTH_REGISTRATIONS_PER_IP_DAY: int = Field(default=5, ge=1, le=10000)
+    AUTH_REGISTRATIONS_PER_DAY: int = Field(default=100, ge=1, le=100000)
+    # Safety ceilings in application points, not provider currency. Offline
+    # maintenance without billing_scope remains explicitly outside this budget.
+    CREDITS_INITIAL_GLOBAL_DAILY_POINTS: int = Field(default=10000, ge=0)
+    CREDITS_GLOBAL_DAILY_SPEND_POINTS: int = Field(default=1000, ge=1)
     AUTH_SESSION_HOURS: int = 12
     AUTH_COOKIE_NAME: str = "career_session"
     AUTH_COOKIE_SECURE: bool = False  # HTTPS 请求自动启用；反向代理部署时显式设为 True。
@@ -79,6 +96,11 @@ class Settings(BaseSettings):
     MAX_CONCURRENT_OPERATIONS: int = 2
     # Shared by all backend workers; independent from each user's operation limit.
     MOBILE_JOB_MAX_WORKERS: int = Field(default=16, ge=1, le=128)
+    TASK_WORKER_CONCURRENCY: int = Field(default=4, ge=1, le=32)
+    TASK_MAX_OUTSTANDING: int = Field(default=128, ge=1, le=10000)
+    TASK_MAX_OUTSTANDING_PER_USER: int = Field(default=8, ge=1, le=1000)
+    TASK_WORKER_POLL_SECONDS: float = Field(default=2, ge=.2, le=30)
+    TASK_RECOVERY_MAX_ATTEMPTS: int = Field(default=3, ge=1, le=10)
     CHAT_MAX_CONCURRENT_GENERATIONS: int = Field(default=16, ge=1, le=128)
     CHAT_LEASE_SECONDS: float = Field(default=60.0, ge=6, le=300)
     CHAT_MAX_INPUT_CHARS: int = 4000
@@ -91,7 +113,14 @@ class Settings(BaseSettings):
     CHAT_INTENT_LLM_ENABLED: bool = True
     CHAT_INTENT_MODEL: str = ""  # 空值复用对话模型；只对规则无法判断的请求调用。
     CHAT_INTENT_TIMEOUT: float = Field(default=3.0, gt=0, le=15)
+    CHAT_INTENT_PROVIDER: Literal["bailian", "bocha_jev"] = "bailian"
+    BOCHA_JEV_API_KEY: SecretStr = Field(
+        default=SecretStr(""), validation_alias=AliasChoices("BOCHA_JEV_API_KEY", "MCP_SEARCH_API_KEY"),
+    )
     CHAT_MAX_OUTPUT_TOKENS: int = 8192
+    SKILL_ACCEPTANCE_ENABLED: bool = True
+    SKILL_ACCEPTANCE_TIMEOUT: float = Field(default=25, ge=2, le=45)
+    SKILL_ACCEPTANCE_MAX_OUTPUT_TOKENS: int = Field(default=1800, ge=512, le=4096)
     CHAT_WEB_SEARCH_PROVIDER: Literal['bailian', 'mcp'] = 'bailian'
     # 对话前确定性检索：只注入分数达标的片段，降低对模型自觉调用工具的依赖。
     CHAT_PREFETCH_ENABLED: bool = True
@@ -104,11 +133,12 @@ class Settings(BaseSettings):
     MODEL_MAX_OUTPUT_TOKENS: int = 8192
     MODEL_INPUT_BUDGET: int = 200000
     MAX_MODEL_CALLS_PER_OPERATION: int = 24
-    CHAT_TOTAL_TIMEOUT: float = 90.0
+    CHAT_TOTAL_TIMEOUT: float = 120.0
     ANALYSIS_TOTAL_TIMEOUT: float = 180.0
     PLAN_TOTAL_TIMEOUT: float = Field(default=420.0, gt=0, le=1200)
     PLAN_MODEL_TIMEOUT: float = Field(default=180.0, gt=0, le=600)
     PLAN_MODEL_MAX_RETRIES: int = Field(default=1, ge=0, le=1)
+    INTERVIEW_MODEL_MAX_OUTPUT_TOKENS: int = Field(default=12288, gt=0, le=32768)
     PLAN_REASONING_EFFORT: Literal["none", "low", "medium", "xhigh"] = "none"
     PLAN_ENABLE_THINKING: bool = False
     MATCH_TOTAL_TIMEOUT: float = 600.0
@@ -118,11 +148,13 @@ class Settings(BaseSettings):
     MATCH_VERIFY_MAX_ROUNDS: int = 2
     MATCH_VERIFY_MAX_OUTPUT_TOKENS: int = 3072
     EVALUATION_METRIC_MAX_CALLS: int = 16
-    EVALUATION_METRIC_MAX_OUTPUT_TOKENS: int = 2048
+    EVALUATION_METRIC_MAX_OUTPUT_TOKENS: int = 8192
     # 指标请求只对临时网络/上游故障重试；每次尝试仍占用上面的调用预算。
     EVALUATION_METRIC_MAX_RETRIES: int = Field(default=1, ge=0, le=2)
     MATCH_REASONING_EFFORT: Literal["none", "low", "medium", "xhigh"] = "none"
     MATCH_ENABLE_THINKING: bool = False
+    # GLM-5.3 always thinks and uses a different effort vocabulary from Qwen.
+    GLM_MATCH_REASONING_EFFORT: Literal["low", "high", "max"] = "low"
     ANALYSIS_CACHE_ENABLED: bool = True
     REDIS_URL: str = "redis://127.0.0.1:6379/0"
     ANALYSIS_CACHE_TTL: int = 86400
@@ -143,12 +175,20 @@ class Settings(BaseSettings):
     MAX_DOCUMENT_TEXT_CHARS: int = 30000
     MAX_PARSED_DOCUMENT_CHARS: int = 200000
     SANDBOX_DOCUMENTS_ENABLED: bool = True
+    SANDBOX_MAX_CONCURRENT: int = Field(default=8, ge=1, le=64)
+    SANDBOX_MAX_CONCURRENT_PER_USER: int = Field(default=2, ge=1, le=64)
+    SANDBOX_MAX_WAITERS: int = Field(default=64, ge=1, le=1024)
+    SANDBOX_MAX_WAITERS_PER_USER: int = Field(default=8, ge=1, le=128)
+    SANDBOX_QUEUE_SECONDS: float = Field(default=15, gt=0, le=120)
+    TASK_WORKSPACE_ENABLED: bool = True
+    WORKSPACE_EXPORT_TIMEOUT: float = Field(default=20, ge=3, le=45)
     SANDBOX_RUNNER_SOCKET: str = str(Path(__file__).resolve().parents[3] / "deploy/.local/sandbox.sock")
 
     # PostgreSQL
+    DATABASE_AUTO_MIGRATE: bool = False  # Only the separate administrative migration process enables DDL.
     DATABASE_URL: str = (
-        "postgresql+asyncpg://career_user:career_password"
-        "@localhost:5432/career_db"
+        "postgresql+asyncpg://career_app:REPLACE_WITH_RANDOM_PASSWORD"
+        "@127.0.0.1:5432/career_db"
     )
 
     # 阿里云百炼
@@ -158,8 +198,8 @@ class Settings(BaseSettings):
     BAILIAN_BASE_URL: str = (
         "https://dashscope.aliyuncs.com/compatible-mode/v1"
     )
-    BAILIAN_CHAT_MODEL: str = "qwen3.8-flash"
-    BAILIAN_SUMMARY_MODEL: str = "deepseek-v4-flash-0731"
+    BAILIAN_CHAT_MODEL: str = "deepseek-v4.1-flash"
+    BAILIAN_SUMMARY_MODEL: str = "deepseek-v4.1-flash"
     BAILIAN_EXPLICIT_CACHE_ENABLED: bool = True
     BAILIAN_EXPLICIT_CACHE_MODELS: str = "qwen3.8-flash,qwen3.7-flash,qwen-flash,qwen-plus"
     # Character heuristic; provider's >=1024-token requirement remains authoritative.
@@ -169,10 +209,41 @@ class Settings(BaseSettings):
     BAILIAN_OCR_MODEL: str = "qwen-vl-ocr-2025-11-20"
 
     # OCR 可独立使用小米，不复用百炼凭证；旧部署默认继续使用百炼。
-    OCR_PROVIDER: Literal["bailian", "mimo"] = "bailian"
+    OCR_PROVIDER: Literal["bailian", "mimo", "openai", "local"] = "bailian"
     MIMO_API_KEY: str = Field(default="", repr=False)
     MIMO_BASE_URL: str = "https://api.xiaomimimo.com/v1"
     MIMO_OCR_MODEL: str = "mimo-v2.6-flash"
+    # Any OpenAI-compatible OCR endpoint: LM Studio, Ollama, vLLM, etc.
+    # OCR_API_KEY may stay empty for local servers that do not authenticate.
+    OCR_BASE_URL: str = "http://127.0.0.1:1234/v1"
+    OCR_MODEL: str = ""
+    OCR_API_KEY: str = Field(default="", repr=False)
+    # Dedicated OCR models often expect a bare trigger word instead of the
+    # detailed natural-language prompt used by hosted chat models.
+    # Empty means: use "OCR" for the openai provider, OCR_PROMPT otherwise.
+    OCR_PROMPT_OVERRIDE: str = ""
+    # local = short-lived mlx-vlm subprocess (same pattern as ASR/TTS), no
+    # resident server and no port. Shares the speech venv so there is only one
+    # MLX environment to keep up to date.
+    OCR_PYTHON: str = str(
+        Path(__file__).resolve().parents[3] / "deploy/.local/asr/venv/bin/python"
+    )
+    OCR_MODEL_PATH: str = ""
+    OCR_TIMEOUT: float = Field(default=180, ge=10, le=600)
+    # Resident broker (deploy/ocr/worker_server.py) keeps the MLX child warm so
+    # a page costs inference only. Falls back to the subprocess path when the
+    # socket is absent.
+    OCR_RESIDENT_ENABLED: bool = True
+    OCR_WORKER_SOCKET: str = str(
+        Path(__file__).resolve().parents[3] / "deploy/.local/ocr-worker.sock"
+    )
+    OCR_RESIDENT_IDLE_SECONDS: int = Field(default=300, ge=30, le=900)
+    OCR_RESIDENT_LOAD_TIMEOUT: float = Field(default=120, ge=10, le=300)
+    OCR_MAX_IMAGE_MB: int = Field(default=8, ge=1, le=50)
+    # Warm the resident model when a PDF starts parsing, so the first scanned
+    # page does not pay the load cost. Turn off to avoid loading it for
+    # text-layer PDFs that never need OCR.
+    OCR_PRELOAD_ON_PARSE: bool = True
 
     # 语音面试官朗读。qwen = 本机 MLX 模型（离线、跨设备音色一致但慢）；
     # mimo = 云端 mimo-v2.5-tts；local = 不调用服务端，回退浏览器 speechSynthesis。
@@ -193,12 +264,19 @@ class Settings(BaseSettings):
     QWEN_TTS_MODEL_PATH: str = str(
         Path.home() / ".lmstudio/models/mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-4bit")
     QWEN_TTS_VOICE: str = "uncle_fu"  # 默认值；前端音色选择器按会话覆盖
-    QWEN_TTS_INSTRUCTION: str = "用专业、自然、沉稳的中文面试官语气朗读，语速适中，吐字清楚。"
-    QWEN_TTS_LANG_CODE: str = "chinese"  # mlx-audio 默认 en，会把中文念成英文腔
+    QWEN_TTS_INSTRUCTION: str = "语气平和稳定，吐字清晰干脆，句间衔接紧凑流畅。"
+    QWEN_TTS_LANG_CODE: str = "auto"  # 原生中英混合；仅纯中文时也会保持中文音色，避免把英文技术词硬按中文拼音念歪
     QWEN_TTS_MAX_CHARS: int = Field(default=600, ge=50, le=2000)
     QWEN_TTS_TIMEOUT: float = Field(default=300, ge=30, le=600)
     QWEN_TTS_LOW_MEMORY: bool = True
-    QWEN_TTS_STREAMING_INTERVAL: float = Field(default=1.0, ge=.32, le=2.0)
+    QWEN_TTS_STREAMING_INTERVAL: float = Field(default=.48, ge=.32, le=2.0)
+    # 试听音频落盘缓存：内存缓存重启即失，落盘后每个音色只需冷启动一次。
+    TTS_CACHE_DIR: str = str(Path(__file__).resolve().parents[3] / "deploy/.local/cache/tts")
+    # 常驻语音合成进程：模型只加载一次，像 ASR 一样走 unix socket。
+    TTS_RESIDENT_ENABLED: bool = True
+    TTS_WORKER_SOCKET: str = str(Path(__file__).resolve().parents[3] / "deploy/.local/tts-worker.sock")
+    TTS_RESIDENT_IDLE_SECONDS: int = Field(default=7200, ge=60, le=86400)
+    TTS_RESIDENT_TIMEOUT: float = Field(default=180, ge=10, le=600)
 
     # 云端朗读。MIMO_TTS_MODEL 留空时 TTS_PROVIDER=mimo 会自动降级到浏览器本机语音，
     # 不影响同一把密钥的文档 OCR 与 RAGAS 评测。
@@ -214,7 +292,7 @@ class Settings(BaseSettings):
     EVALUATION_LLM_PROVIDER: Literal["bailian", "mimo"] = "bailian"
     # 留空时，百炼使用 BAILIAN_CHAT_MODEL，小米使用 mimo-v2.6-flash。
     EVALUATION_LLM_MODEL: str = ""
-    EVALUATION_LLM_REQUEST_TIMEOUT: float = Field(default=90.0, ge=1, le=300)
+    EVALUATION_LLM_REQUEST_TIMEOUT: float = Field(default=180.0, ge=1, le=300)
     EVALUATION_LLM_MAX_RETRIES: int = Field(default=1, ge=0, le=2)
 
     # Embedding 使用 DashScope SDK。
@@ -237,6 +315,10 @@ class Settings(BaseSettings):
     QWEN_RERANK_MODEL: str = 'pdurugyan/qwen3-reranker-0.6b-q8_0:latest'
     QWEN_RERANK_CHARS: int = Field(default=800, ge=128, le=4000)
     QWEN_RERANK_IDLE_SECONDS: int = Field(default=300, ge=1, le=3600)
+    RERANK_CACHE_ENABLED: bool = True
+    RERANK_CACHE_TTL: int = Field(default=3600, ge=1, le=86400)
+    RERANK_CACHE_LOCAL_ENTRIES: int = Field(default=512, ge=1, le=4096)
+    RERANK_CACHE_REVISION: str = '1'
 
     MODEL_TIMEOUT: float = 60.0
     MODEL_MAX_RETRIES: int = 2
@@ -266,6 +348,9 @@ class Settings(BaseSettings):
     DOCUMENT_QUEUE_NAME: str = "career.documents.v1"
     DOCUMENT_PARSE_CONCURRENCY: int = 2
     DOCUMENT_INDEX_CONCURRENCY: int = 2
+    DOCUMENT_PARSE_MAX_ACTIVE: int = Field(default=4, ge=1, le=64)
+    DOCUMENT_INDEX_MAX_ACTIVE: int = Field(default=4, ge=1, le=64)
+    DOCUMENT_MAX_ACTIVE_PER_USER: int = Field(default=4, ge=1, le=64)
     DOCUMENT_JOB_MAX_ATTEMPTS: int = 3
     DOCUMENT_JOB_LEASE_SECONDS: float = 60.0
     DOCUMENT_JOB_POLL_SECONDS: float = 2.0
@@ -278,25 +363,19 @@ class Settings(BaseSettings):
 
     # 检索
     RETRIEVAL_TOP_K: int = 5
+    HYBRID_RECALL_K: int = Field(default=20, ge=1, le=100)
+    HYBRID_RRF_DENSE_WEIGHT: float = Field(default=1.0, ge=0, le=10, allow_inf_nan=False)
+    HYBRID_RRF_BM25_WEIGHT: float = Field(default=1.0, ge=0, le=10, allow_inf_nan=False)
+    HYBRID_OVERLAP_FILTER: bool = True
+    HYBRID_OVERLAP_THRESHOLD: float = Field(default=0.9, ge=0.5, le=1.0)
     # 单次检索交给模型的正文总预算（字符）。命中条目按剩余预算均摊正文，
     # 超出部分截断并在元数据标注，避免 top_k × 单份上限一次性挤占上下文。
     KNOWLEDGE_TOTAL_CONTENT_CHARS: int = 12000
 
-    # ima 模式不连接 Milvus、不生成向量；本地文件仍按用户归属保存与解析。
-    KNOWLEDGE_PROVIDER: Literal["milvus", "ima", "subscription", "credits"] = "milvus"
+    # 知识检索统一使用本地 Milvus + BM25 混合检索
+    KNOWLEDGE_PROVIDER: Literal["milvus"] = "milvus"
     KNOWLEDGE_INDEX_TIMEOUT: float = 300.0
     KNOWLEDGE_INDEX_MAX_CALLS: int = 200
-    IMA_BASE_URL: Literal["https://ima.qq.com/openapi/wiki/v1"] = "https://ima.qq.com/openapi/wiki/v1"
-    IMA_CLIENT_ID_FILE: str = str(Path.home() / ".config/ima/client_id")
-    IMA_API_KEY_FILE: str = str(Path.home() / ".config/ima/api_key")
-    # 仅该库对系统用户共享；绝不搜索此凭证可访问的其他私人库或订阅库。
-    IMA_KNOWLEDGE_BASE_ID: str = ""
-    IMA_TIMEOUT: float = 8.0
-    IMA_SEARCH_TIMEOUT: float = 20.0
-    # 知识库元信息缓存秒数：启动自检与状态接口共用，0 表示每次都请求远端。
-    IMA_LIBRARY_CACHE_TTL: float = 45.0
-    IMA_MAX_SOURCES: int = 3
-    IMA_MAX_CONTENT_CHARS: int = 6000
 
     # MCP：仅允许经过加固的本地镜像；绝不回退到本机 npx。
     MCP_ENABLED: bool = True
@@ -314,7 +393,12 @@ class Settings(BaseSettings):
     TOOL_LOCAL_SEARCH_TIMEOUT: float = Field(default=45, gt=0, le=90)
     TOOL_RETRY_LIMIT: int = Field(default=1, ge=0, le=2)
     TOOL_RESULT_MAX_BYTES: int = Field(default=12000, ge=2048, le=32000)
+    TOOL_OFFLOAD_INLINE_BYTES: int = Field(default=3600, ge=1024, le=12000)
+    TOOL_OFFLOAD_SLICE_CHARS: int = Field(default=3600, ge=500, le=6000)
     RESEARCH_MAX_STEPS: int = Field(default=6, ge=3, le=10)
+    SUBAGENT_MAX_TASKS: int = Field(default=3, ge=1, le=4)
+    SUBAGENT_MAX_TOOL_STEPS: int = Field(default=4, ge=2, le=8)
+    TASK_WORKSPACE_RICH_FORMATS: bool = True
 
     # BGE CrossEncoder 重排
     RERANKER_ENABLED: bool = True
@@ -328,7 +412,7 @@ class Settings(BaseSettings):
     )
     RERANKER_DEVICE: str = "auto"
     RERANKER_DTYPE: Literal['float32', 'float16'] = 'float32'
-    RERANKER_CANDIDATE_K: int = 8
+    RERANKER_CANDIDATE_K: int = Field(default=20, ge=1, le=100)
     RERANKER_TOP_K: int = 5
     RERANKER_BATCH_SIZE: int = 1
     RERANKER_MAX_LENGTH: int = 256
@@ -342,19 +426,17 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def validate_settings(self) -> "Settings":
         """校验配置之间的约束。"""
+        if (self.SANDBOX_MAX_CONCURRENT_PER_USER > self.SANDBOX_MAX_CONCURRENT
+                or self.SANDBOX_MAX_WAITERS_PER_USER > self.SANDBOX_MAX_WAITERS
+                or self.TASK_MAX_OUTSTANDING_PER_USER > self.TASK_MAX_OUTSTANDING):
+            raise ValueError("单用户并发或排队上限不能超过全局上限")
         if (not 1 <= self.DOCUMENT_PARSE_CONCURRENCY <= 32 or not 1 <= self.DOCUMENT_INDEX_CONCURRENCY <= 32 or self.DOCUMENT_JOB_MAX_ATTEMPTS < 1
                 or self.DOCUMENT_JOB_LEASE_SECONDS < 3 or self.DOCUMENT_JOB_POLL_SECONDS <= 0
                 or self.DOCUMENT_JOB_REPUBLISH_SECONDS <= 0 or self.DOCUMENT_JOB_RETRY_SECONDS <= 0):
             raise ValueError("文档队列并发、租约、重试和轮询配置无效")
 
-        if self.IMA_TIMEOUT <= 0 or self.IMA_SEARCH_TIMEOUT <= 0:
-            raise ValueError("ima 超时必须为正数")
-        if self.IMA_LIBRARY_CACHE_TTL < 0:
-            raise ValueError("ima 知识库信息缓存时间不能为负")
         if self.KNOWLEDGE_INDEX_TIMEOUT <= 0 or self.KNOWLEDGE_INDEX_MAX_CALLS < 1:
             raise ValueError("文件索引耗时和调用次数预算必须为正数")
-        if not 1 <= self.IMA_MAX_SOURCES <= 5 or not 500 <= self.IMA_MAX_CONTENT_CHARS <= 12000:
-            raise ValueError("ima 正文来源数应为 1～5，单份正文预算应为 500～12000 字符")
         if not 1000 <= self.KNOWLEDGE_TOTAL_CONTENT_CHARS <= self.CHAT_CONTEXT_BUDGET:
             raise ValueError("检索正文总预算应在 1000 字符到聊天上下文预算之间")
 
@@ -449,6 +531,9 @@ class Settings(BaseSettings):
                 "RERANKER_TOP_K"
             )
 
+        if self.HYBRID_RRF_DENSE_WEIGHT + self.HYBRID_RRF_BM25_WEIGHT <= 0:
+            raise ValueError('RRF 两路权重不能同时为 0')
+
         return self
 
     @property
@@ -468,8 +553,21 @@ class Settings(BaseSettings):
         return self.MAX_UPLOAD_SIZE_MB * 1024 * 1024
 
     @property
+    def web_search_provider(self) -> Literal['bailian', 'mcp']:
+        # Bailian's GLM chat endpoint supports tool calling but has no native web_search tool.
+        model = self.BAILIAN_CHAT_MODEL.strip().casefold().removeprefix('zhipu/')
+        return 'mcp' if model.startswith('glm-') else self.CHAT_WEB_SEARCH_PROVIDER
+
+    @property
+    def chat_model_options(self) -> dict:
+        model = self.BAILIAN_CHAT_MODEL.strip().casefold().removeprefix('zhipu/')
+        return {'reasoning_effort': 'low'} if model == 'glm-5.3' else {}
+
+    @property
     def match_model_options(self) -> dict:
         # Only pass this option to models with documented provider support.
+        if self.BAILIAN_CHAT_MODEL.lower() in ("glm-5.3", "zhipu/glm-5.3"):
+            return {"reasoning_effort": self.GLM_MATCH_REASONING_EFFORT}
         if self.BAILIAN_CHAT_MODEL.startswith("qwen3.8-flash"):
             return {"reasoning_effort": self.MATCH_REASONING_EFFORT}
         if self.BAILIAN_CHAT_MODEL.startswith("qwen3.7-flash"):
@@ -478,6 +576,8 @@ class Settings(BaseSettings):
 
     @property
     def plan_model_options(self) -> dict:
+        if self.BAILIAN_CHAT_MODEL.strip().casefold().removeprefix("zhipu/") == "glm-5.3":
+            return {"reasoning_effort": "low"}
         if self.BAILIAN_CHAT_MODEL.startswith("qwen3.8-flash"):
             return {"reasoning_effort": self.PLAN_REASONING_EFFORT}
         if self.BAILIAN_CHAT_MODEL.startswith("qwen3.7-flash"):

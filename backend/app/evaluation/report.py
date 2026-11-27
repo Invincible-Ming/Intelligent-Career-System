@@ -4,7 +4,19 @@ HTML 报告生成器。
 
 from __future__ import annotations
 
+import json
+from html import escape
 from typing import Any
+
+
+def _safe_text(value):
+    if isinstance(value, str):
+        return escape(value)
+    if isinstance(value, list):
+        return [_safe_text(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _safe_text(item) for key, item in value.items()}
+    return value
 
 
 class ReportGenerator:
@@ -16,6 +28,7 @@ class ReportGenerator:
     ) -> str:
         """生成完整的 HTML 报告。"""
 
+        report_data = _safe_text(report_data)
         html = f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -29,6 +42,7 @@ class ReportGenerator:
 <body>
     <div class="container">
         {self._render_header(report_data)}
+        {self._render_reproducibility(report_data)}
         {self._render_summary(report_data)}
         {self._render_metrics_comparison(report_data)}
         {self._render_detailed_results(report_data)}
@@ -81,6 +95,7 @@ class ReportGenerator:
         .header .meta {
             opacity: 0.9;
             font-size: 14px;
+            overflow-wrap: anywhere;
         }
 
         .section {
@@ -361,14 +376,21 @@ class ReportGenerator:
     ) -> str:
         """渲染页面头部。"""
 
+        design_label = {
+            'retrieval_ablation': '统一 RAG 引用策略的四组检索消融',
+            'rerank_ablation': '重排两组消融（Hybrid 与 Hybrid+重排）',
+        }.get(report_data.get('experiment_design'), '策略评测或对照')
         return f"""
         <div class="header">
             <h1>📊 RAG 评测报告</h1>
+            <p>{report_data.get('dataset', {}).get('description', '')}</p>
             <div class="meta">
                 <strong>实验名称：</strong>{report_data['experiment_name']} |
                 <strong>实验 ID：</strong>{report_data['experiment_id']} |
+                <strong>实验设计：</strong>{design_label} |
                 <strong>生成时间：</strong>{report_data['timestamp']}
                 | <strong>评测文档数：</strong>{report_data.get('retrieval_scope', {}).get('document_count', '未记录')}
+                | <strong>范围：</strong>{'公共资料' if report_data.get('retrieval_scope', {}).get('document_scope') == 'public' else '当前账号文件'}
                 | <strong>评测引擎：</strong>{report_data.get('evaluator', {}).get('backend', 'legacy-custom')}
                   {report_data.get('evaluator', {}).get('version', '')}
                 | <strong>评分模型：</strong>{report_data.get('evaluator', {}).get('chat_model', '未记录')}
@@ -376,9 +398,25 @@ class ReportGenerator:
                 | <strong>断点续跑：</strong>{'是（耗时仅计本轮执行）' if report_data.get('resume', {}).get('enabled') else '否'}
                 | <strong>问答提示词：</strong>{report_data.get('evaluator', {}).get('answer_prompt_version', '未记录')}
                 | <strong>反思提示词：</strong>{report_data.get('evaluator', {}).get('reflection_prompt_version', '未记录')}
+                | <strong>评测快照：</strong>{(report_data.get('reproducibility') or {}).get('fingerprint', '旧报告未记录')}
+                | <strong>题库文件：</strong>{((report_data.get('reproducibility') or {}).get('dataset') or {}).get('file_sha256', '未记录')}
+                | <strong>资料快照：</strong>{((report_data.get('reproducibility') or {}).get('corpus') or {}).get('fingerprint') or '未记录'}
             </div>
+            <p>{(report_data.get('reproducibility') or {}).get('scope', '')}</p>
         </div>
         """
+
+    def _render_reproducibility(self, report_data):
+        snapshot = report_data.get('reproducibility')
+        if not snapshot:
+            return ''
+        artifact_rows = ''.join('<li>' + name + '：' + (row.get('digest') or '未取得模型清单摘要') + '</li>'
+            for name, row in sorted(snapshot.get('local_artifacts', {}).items()))
+        encoded = escape(json.dumps(snapshot, ensure_ascii=False, indent=2))
+        return ('<section class="section"><h2 class="section-title">本次评测快照</h2>'
+            '<p>摘要用于核对运行版本；本地清单不能证明实际加载权重，云模型也可能由提供商更新。</p>'
+            '<ul>' + artifact_rows + '</ul><details><summary>查看配置与版本摘要</summary>'
+            '<pre style="white-space:pre-wrap;overflow-wrap:anywhere">' + encoded + '</pre></details></section>')
 
     def _render_summary(
             self,
@@ -527,17 +565,22 @@ class ReportGenerator:
                     badge_class = "badge-danger"
                     badge_text = "失败"
 
-                metrics = result.get("metrics", {})
+                metrics = result.get("metrics") or result.get("completed_metrics", {})
                 metrics_html = ""
 
                 if metrics:
+                    if status != 'success':
+                        metrics_html = '<p>已完成评分；其余指标待补算。</p>'
                     for key, label in [
                         ("context_precision", "检索精度"),
                         ("context_recall", "检索召回"),
                         ("faithfulness", "忠实度"),
                         ("answer_relevancy", "答案相关性"),
+                        ("answer_similarity", "答案相似度"),
                     ]:
-                        value = metrics.get(key, 0)
+                        if key not in metrics:
+                            continue
+                        value = metrics[key]
                         metrics_html += f"""
                         <div class="test-metric">
                             <div class="test-metric-label">{label}</div>
@@ -565,6 +608,17 @@ class ReportGenerator:
                     </div>
                     """
 
+                context_html = ''
+                if 'contexts' in result:
+                    contexts = result['contexts']
+                    delivery = result.get('context_delivery') or {}
+                    detail = ''.join(f'<p>引用 {n}</p><pre style="white-space:pre-wrap;overflow-wrap:anywhere">{text}</pre>'
+                                     for n, text in enumerate(contexts, 1)) or '<p>未发送参考片段。</p>'
+                    context_html = ('<details class="answer-box"><summary>实际送入生成与评分的参考片段 · '
+                        + str(len(contexts)) + ' 条</summary>' + detail
+                        + '<pre style="white-space:pre-wrap;overflow-wrap:anywhere">'
+                        + json.dumps(delivery, ensure_ascii=False, indent=2) + '</pre></details>')
+
                 results_html += f"""
                 <div class="test-result">
                     <div class="test-result-header">
@@ -575,6 +629,7 @@ class ReportGenerator:
                         {metrics_html}
                     </div>
                     {answer_html}
+                    {context_html}
                     {error_html}
                 </div>
                 """
@@ -589,6 +644,10 @@ class ReportGenerator:
                     Chunk Overlap: {config['config']['search']['chunk_overlap']},
                     Reranker: {'启用' if config['config']['search']['enable_reranker'] else '禁用'},
                     Reranker Top-K: {config['config']['search']['reranker_top_k']},
+                    Context Mode: {config['config']['search'].get('context_mode', 'raw')},
+                    Reference Window: {config['config']['search'].get('reference_window', 'query')},
+                    Min Relevance: {config['config']['search'].get('rerank_min_score')},
+                    Relative Relevance: {config['config']['search'].get('rerank_keep_ratio', 0)},
                     Reflection: {'启用' if config['config']['reflection']['enable_reflection'] else '禁用'}
                 </div>
                 {results_html}

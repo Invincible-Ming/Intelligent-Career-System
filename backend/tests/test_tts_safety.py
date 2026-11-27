@@ -1,12 +1,11 @@
 """TTS regressions. All synthesis is fake; no MLX weights or paid API calls."""
-import ast
 import asyncio
 import io
-import time
+import runpy
+import sys
 import uuid
 import wave
-from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
@@ -15,6 +14,7 @@ from app.api.mock_interview_api import _speech_for_connection
 from app.core.config import settings
 from app.core.limits import operation_timeout
 from app.services import tts
+from app.services.qwen_tts import WORKER
 
 
 @pytest.fixture
@@ -29,13 +29,42 @@ def wav():
 
 
 @pytest.fixture(autouse=True)
-def isolated_tts(monkeypatch):
+def isolated_tts(monkeypatch, tmp_path):
     monkeypatch.setattr(tts, "provider", lambda: "mimo")
+    monkeypatch.setattr(settings, "TTS_CACHE_DIR", str(tmp_path))
     tts._AUDIO_CACHE.clear()
     assert not tts._INFLIGHT
     yield
     assert not tts._INFLIGHT
     tts._AUDIO_CACHE.clear()
+
+
+def test_synthesis_worker_writes_streamed_pcm_to_wav(monkeypatch, tmp_path):
+    mlx = ModuleType("mlx")
+    core = ModuleType("mlx.core")
+    core.get_peak_memory = lambda: 0
+    mlx.core = core
+    monkeypatch.setitem(sys.modules, "mlx", mlx)
+    monkeypatch.setitem(sys.modules, "mlx.core", core)
+    speak = runpy.run_path(str(WORKER))["speak"]
+    pcm = b"\x01\x00\xff\xff"
+    monkeypatch.setitem(speak.__globals__, "iter_audio", lambda *a, **kw: iter([pcm, pcm]))
+    path = tmp_path / "speech.wav"
+    model = SimpleNamespace(speech_tokenizer=SimpleNamespace(has_encoder=False))
+    result = speak(model, {"output": path, "voice": "vivian"}, sample_rate=24000, memorized=0,
+                   default_instruct="", default_lang="chinese", mode="optimized",
+                   streaming_interval=.48, stream_events=True)
+    with wave.open(str(path), "rb") as audio:
+        assert audio.getnframes() == result["samples"] == 4
+        assert audio.readframes(4) == pcm + pcm
+
+
+def test_chat_speech_splits_overlong_unpunctuated_sentences():
+    text = "简短句。" + "长" * 125 + "。最后一句。"
+    segments = tts._segments(text, 60)
+    assert "".join(segments) == text
+    assert all(len(segment) <= 60 for segment in segments)
+    assert segments[0] == "简短句。"
 
 
 @pytest.mark.asyncio
@@ -169,33 +198,251 @@ def test_speech_deadline_matches_provider_not_answer_deadline(monkeypatch):
     monkeypatch.setattr(settings, "QWEN_TTS_TIMEOUT", 300)
     assert operation_timeout("/api/interview-sessions/demo/speech") == (
         315 + settings.LOCAL_INFERENCE_QUEUE_TIMEOUT + settings.LOCAL_INFERENCE_HANDOFF_TIMEOUT)
+    assert operation_timeout("/api/chat/speech") == operation_timeout("/api/interview-sessions/demo/speech")
+    assert operation_timeout("/api/chat/transcribe") == operation_timeout("/api/interview-sessions/demo/transcribe")
     assert operation_timeout("/api/interview-sessions/demo/answers") == settings.MOCK_INTERVIEW_TIMEOUT
     monkeypatch.setattr(settings, "TTS_PROVIDER", "mimo")
     assert operation_timeout("/api/interview-sessions/demo/speech") == settings.MIMO_TTS_TIMEOUT + 15
 
 
-def test_frontend_public_url_and_ticket_expiry():
-    # Exercise the actual function without booting Streamlit or needing login.
-    source = Path(__file__).resolve().parents[2] / "frontend/career_ui/mock_interview.py"
-    function = next(node for node in ast.parse(source.read_text()).body
-                    if isinstance(node, ast.FunctionDef) and node.name == "_speech_url")
+@pytest.mark.asyncio
+async def test_live_chunks_arrive_before_completion_and_replay_uses_cache(monkeypatch, wav):
+    monkeypatch.setattr(tts, 'provider', lambda: 'qwen')
+    release = asyncio.Event()
     calls = []
 
-    def request(*_, **kwargs):
-        calls.append(kwargs)
-        return {"path": f"/api/speech?ticket=fake{len(calls)}", "provider": "qwen",
-                "expires_at": time.time() + 3600}
+    async def generate(*_, on_chunk):
+        calls.append(1)
+        await on_chunk(wav)
+        await release.wait()
+        return wav
 
-    state = {}
-    scope = {"st": SimpleNamespace(session_state=state), "time": time, "request_api": request,
-             "public_backend_base": lambda: "https://interview.example.com", "BASE": "/api/interview-sessions",
-             "APIError": RuntimeError}
-    exec(compile(ast.Module(body=[function], type_ignores=[]), str(source), "exec"), scope)  # noqa: S102
-    args = ({"id": "demo"}, "题目", {"tts": {"provider": "qwen", "voices": [{"id": "uncle_fu"}]}}, "uncle_fu")
-    first = scope["_speech_url"](*args)
-    assert first.startswith("https://interview.example.com/api/")
-    assert scope["_speech_url"](*args) == first
+    monkeypatch.setattr(tts.qwen_tts, 'synthesize_local', generate)
+    chunks = tts.stream('流式题目', 'uncle_fu')
+    assert await anext(chunks) == wav
+    assert not release.is_set()  # First audio is available before generation ends.
+    ordinary = asyncio.create_task(tts.synthesize('流式题目', 'uncle_fu'))
+    await asyncio.sleep(0)
+    release.set()
+    assert await ordinary == wav
+    assert [part async for part in chunks] == []
+    assert [part async for part in tts.stream('流式题目', 'uncle_fu')] == [wav]
     assert len(calls) == 1
-    state["mock_speech_ticket_demo"]["expires_at"] = time.time() - 1
-    assert scope["_speech_url"](*args) != first
-    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_stream_disconnect_reaps_producer_and_does_not_cache_partial(monkeypatch, wav):
+    monkeypatch.setattr(tts, 'provider', lambda: 'qwen')
+    cleaned = asyncio.Event()
+
+    async def generate(*_, on_chunk):
+        try:
+            await on_chunk(wav)
+            await asyncio.Event().wait()
+        finally:
+            cleaned.set()
+
+    monkeypatch.setattr(tts.qwen_tts, 'synthesize_local', generate)
+    chunks = tts.stream('取消题目', 'uncle_fu')
+    assert await anext(chunks) == wav
+    await chunks.aclose()
+    assert cleaned.is_set() and not tts._AUDIO_CACHE and not tts._INFLIGHT
+
+
+@pytest.mark.asyncio
+async def test_stream_failure_sends_error_without_done_or_cache(monkeypatch, wav):
+    import json
+
+    from app.api.mock_interview_api import _speech_events
+    monkeypatch.setattr(tts, 'provider', lambda: 'qwen')
+
+    async def generate(*_, on_chunk):
+        await on_chunk(wav)
+        raise tts.qwen_tts.QwenTtsError('模拟合成失败')
+
+    monkeypatch.setattr(tts.qwen_tts, 'synthesize_local', generate)
+    events = [json.loads(part) async for part in _speech_events('失败题目', 'uncle_fu')]
+    assert [event['type'] for event in events] == ['start', 'audio', 'error']
+    assert not tts._AUDIO_CACHE
+
+
+def test_audio_cache_also_has_byte_budget(monkeypatch, wav):
+    monkeypatch.setattr(tts, '_AUDIO_CACHE_MAX_BYTES', len(wav) * 2)
+    for key in ('one', 'two', 'three'):
+        tts._cache_put(key, wav)
+    assert list(tts._AUDIO_CACHE) == ['two', 'three']
+
+
+@pytest.mark.asyncio
+async def test_v2_stream_has_contiguous_sample_offsets_and_identical_pcm(monkeypatch, wav):
+    import base64
+    import json
+
+    from app.api.mock_interview_api import _speech_events
+
+    async def chunks(*_):
+        yield wav
+        yield wav
+
+    monkeypatch.setattr(tts, 'stream', chunks)
+    events = [json.loads(frame) async for frame in _speech_events('题目', 'uncle_fu', version=2)]
+    assert events[0] == {'type': 'start', 'version': 2, 'encoding': 'pcm_s16le',
+                         'sample_rate': 24000, 'channels': 1}
+    assert [(frame['seq'], frame['offset'], frame['samples']) for frame in events[1:-1]] == [(0, 0, 24), (1, 24, 24)]
+    assert b''.join(base64.b64decode(frame['data']) for frame in events[1:-1]) == b'\0\0' * 48
+    assert events[-1] == {'type': 'done', 'chunks': 2, 'samples': 48}
+
+
+def test_sanitize_speech_text_strips_markdown_citations_and_symbols():
+    raw = (
+        "### **文枢 RAG 岗（初级）**[1][2]\n"
+        "- 熟悉agent开发！掌握 `Milvus` + `BM25`、BGE、Qdrant 和 **SHA-256** [3]，误差 -5%，详情见[岗位说明](https://example.com/jd)\n"
+        "```python\nprint('ok')\n```\n"
+        "参考链接 https://example.com/ref"
+    )
+    cleaned = tts.sanitize_speech_text(raw)
+    assert "[1]" not in cleaned and "[2]" not in cleaned and "[3]" not in cleaned
+    assert "**" not in cleaned and "###" not in cleaned and "`" not in cleaned
+    assert "！" not in cleaned and "!" not in cleaned
+    assert "https://example.com" not in cleaned
+    assert "文枢 RAG 岗，初级" in cleaned
+    assert "Agent 开发。掌握" in cleaned
+    assert "Milvus 加 BM25， B G E， Qdrant" in cleaned
+    assert "S H A 256" in cleaned
+    assert "-5%" in cleaned
+    assert "岗位说明" in cleaned
+    assert "代码片段请查看文字内容。" in cleaned
+    with pytest.raises(tts.TtsError):
+        tts.clean_text("### [1] ---")
+
+
+def test_synthesis_worker_splits_long_text_and_caps_max_tokens(monkeypatch):
+    import numpy as np
+
+    seeds = []
+    mlx = ModuleType("mlx")
+    core = ModuleType("mlx.core")
+    core.eval = lambda *a, **kw: None
+    core.random = SimpleNamespace(seed=lambda value: seeds.append(value))
+    mlx.core = core
+    monkeypatch.setitem(sys.modules, "mlx", mlx)
+    monkeypatch.setitem(sys.modules, "mlx.core", core)
+    monkeypatch.setitem(sys.modules, "numpy", np)
+
+    worker_ns = runpy.run_path(str(WORKER))
+    split_utterances = worker_ns["split_utterances"]
+    iter_audio = worker_ns["iter_audio"]
+
+    long_text = (
+        "第一句介绍简历和岗位情况，内容稍微长一些，包含多个逗号分句，用来确认会按句号和逗号切分。"
+        "第二句接着对比技能要求，确保不会一次性塞几百字进模型导致对齐丢失。"
+        "第三句补充说明项目经历里的具体量化指标与线上稳定性保障方案，同样超过八十五个字符时会继续沿着逗号安全切开。"
+        "第四句总结整体匹配优势并提出可落地的面试准备建议，确保语音节奏前后连贯均匀且不失真。"
+    )
+    parts = split_utterances(long_text, max_chars=40)
+    assert len(parts) >= 5
+    assert all(len(part) <= 40 for part in parts)
+
+    calls = []
+
+    class FakeModel:
+        def generate(self, **kwargs):
+            calls.append(kwargs)
+            yield SimpleNamespace(audio=np.zeros(240, dtype=np.float32), sample_rate=24000)
+
+    chunks = list(iter_audio(
+        FakeModel(),
+        {"text": long_text, "voice": "uncle_fu"},
+        sample_rate=24000,
+        default_instruct="",
+        default_lang="auto",
+        mode="optimized",
+        interval=0.48,
+    ))
+    assert len(calls) >= 3
+    assert all(len(c["text"]) <= 85 for c in calls)
+    assert all(96 <= c["max_tokens"] <= 900 for c in calls)
+    assert all(c["temperature"] == 0.35 and c["top_k"] == 12 and c["top_p"] == 0.72 for c in calls)
+    assert all(c["repetition_penalty"] == 1.15 for c in calls)
+    assert len(seeds) == len(calls)
+    # Multi-utterance output includes 0.12s pause frames between utterances.
+    assert len(chunks) == len(calls) + (len(calls) - 1)
+
+    # Short headings without terminal punctuation merge smoothly with the next line.
+    merged = split_utterances("核心结论\n这个岗位最看重检索链路稳定性。", max_chars=85)
+    assert merged == ["核心结论，这个岗位最看重检索链路稳定性。"]
+
+
+@pytest.mark.asyncio
+async def test_tts_resident_forwards_instruct_and_worker_applies_it(monkeypatch):
+    import json
+
+    from app.services import tts_resident
+
+    sent_payloads = []
+
+    class FakeReader:
+        def __init__(self, lines):
+            self._lines = list(lines)
+
+        async def readline(self):
+            return self._lines.pop(0) if self._lines else b""
+
+    class FakeWriter:
+        def write(self, data):
+            sent_payloads.append(json.loads(data.decode()))
+
+        async def drain(self):
+            pass
+
+        def close(self):
+            pass
+
+        async def wait_closed(self):
+            pass
+
+    async def fake_connect(path, limit=0):
+        reader = FakeReader([
+            (json.dumps({"type": "audio", "sample_rate": 24000, "pcm": "AAAA"}) + "\n").encode(),
+            (json.dumps({"type": "complete", "sample_rate": 24000}) + "\n").encode(),
+        ])
+        return reader, FakeWriter()
+
+    monkeypatch.setattr(asyncio, "open_unix_connection", fake_connect)
+    monkeypatch.setattr(settings, "QWEN_TTS_INSTRUCTION", "平稳克制语气")
+    monkeypatch.setattr(settings, "QWEN_TTS_LANG_CODE", "auto")
+    await tts_resident.synthesize("你好", "uncle_fu")
+    assert sent_payloads[0] == {
+        "text": "你好",
+        "voice": "uncle_fu",
+        "instruct": "平稳克制语气",
+        "lang_code": "auto",
+    }
+
+    worker_ns = runpy.run_path(str(WORKER))
+    seen_tasks = []
+    monkeypatch.setitem(worker_ns["handle"].__globals__, "iter_audio",
+                        lambda _m, task, **_: (seen_tasks.append(task) or iter([b"\x01\x00"])))
+
+    class FakeConn:
+        def __init__(self, req):
+            self._chunks = [req, b""]
+
+        def settimeout(self, _):
+            pass
+
+        def recv(self, _):
+            return self._chunks.pop(0)
+
+        def sendall(self, _):
+            pass
+
+    req_bytes = (json.dumps(sent_payloads[0]) + "\n").encode()
+    args = SimpleNamespace(timeout=30, instruct="", lang_code="auto", memory_mode="optimized", streaming_interval=0.48)
+    worker_ns["handle"](FakeConn(req_bytes), object(), 24000, 0.1, args)
+    assert seen_tasks == [{
+        "text": "你好",
+        "voice": "uncle_fu",
+        "instruct": "平稳克制语气",
+        "lang_code": "auto",
+    }]

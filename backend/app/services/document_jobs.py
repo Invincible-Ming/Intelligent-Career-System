@@ -10,7 +10,7 @@ import uuid
 from datetime import timedelta
 
 import aio_pika
-from sqlalchemy import func, or_, select, text
+from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 
 from app.core.config import settings
@@ -36,6 +36,7 @@ async def enqueue_job(session, document_id, kind, *, fingerprint=None, reset=Fal
             **{key: value for key, value in values.items() if key not in ("document_id", "kind", "generation")},
             "generation": DocumentJob.generation + 1, "lease_token": None, "lease_until": None,
             "published_at": None,
+            "dispatch_token": None, "dispatch_until": None,
         })
     else:
         statement = statement.on_conflict_do_nothing(index_elements=["document_id", "kind"])
@@ -129,19 +130,63 @@ class DocumentJobs:
 
     async def dispatch_once(self):
         await self.recover_expired()
+        # Reserve under short row locks. Never hold a DB transaction open while
+        # connecting to RabbitMQ or waiting for publisher confirms.
         async with AsyncSessionLocal() as session:
             jobs = (await session.execute(select(DocumentJob).where(
                 DocumentJob.next_attempt_at <= func.now(),
+                or_(DocumentJob.dispatch_until.is_(None), DocumentJob.dispatch_until <= func.now()),
                 or_(DocumentJob.status == "pending", (DocumentJob.status == "published") & (
                     DocumentJob.published_at < func.now() - timedelta(seconds=settings.DOCUMENT_JOB_REPUBLISH_SECONDS))),
-            ).order_by(DocumentJob.next_attempt_at).with_for_update(skip_locked=True).limit(32))).scalars().all()
+            ).order_by(DocumentJob.next_attempt_at).with_for_update(skip_locked=True).limit(16))).scalars().all()
+            reserved = []
+            now = await database_now(session)
             for job in jobs:
-                await self.broker.publish({"document_id": str(job.document_id), "kind": job.kind,
-                                           "generation": job.generation})
-                # Confirm then commit. A crash between these steps produces a harmless duplicate.
-                job.status, job.published_at = "published", await database_now(session)
+                job.dispatch_token = uuid.uuid4()
+                # Four waves of bounded 10s publishes fit inside this lease.
+                job.dispatch_until = now + timedelta(seconds=60)
+                reserved.append((job.document_id, job.kind, job.generation, job.dispatch_token))
             await session.commit()
-            return len(jobs)
+        gate = asyncio.Semaphore(4)
+
+        async def publish(reservation):
+            identifier, kind, generation, token = reservation
+            async with gate:
+                confirmed = False
+                try:
+                    async with asyncio.timeout(10):
+                        await self.broker.publish({"document_id": str(identifier), "kind": kind,
+                                                   "generation": generation})
+                    confirmed = True
+                except Exception as exc:
+                    logger.warning("文档消息投递失败，将自动重试（%s）", type(exc).__name__)
+                async with AsyncSessionLocal() as session:
+                    await session.execute(text("SET LOCAL lock_timeout = '2s'"))
+                    values = {"dispatch_token": None, "dispatch_until": None}
+                    if confirmed:
+                        values.update(status="published", published_at=func.clock_timestamp())
+                    else:
+                        values["next_attempt_at"] = func.clock_timestamp() + timedelta(
+                            seconds=settings.DOCUMENT_JOB_RETRY_SECONDS)
+                    # Consumers may already have claimed/finished/deferred the
+                    # message, or a reset may have replaced this generation.
+                    await session.execute(update(DocumentJob).where(
+                        DocumentJob.document_id == identifier, DocumentJob.kind == kind,
+                        DocumentJob.generation == generation, DocumentJob.dispatch_token == token,
+                        DocumentJob.dispatch_until > func.clock_timestamp(),
+                        DocumentJob.status.in_(("pending", "published")),
+                    ).values(**values))
+                    await session.commit()
+                return int(confirmed)
+
+        tasks = [asyncio.create_task(publish(item)) for item in reserved]
+        try:
+            return sum(await asyncio.gather(*tasks))
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def dispatch_loop(self):
         while True:
@@ -156,24 +201,43 @@ class DocumentJobs:
         from app.services.knowledge_index import knowledge_index_service
         while True:
             try:
-                if settings.KNOWLEDGE_PROVIDER in ("milvus", "subscription", "credits"):
-                    await knowledge_index_service.enqueue_active()
+                await knowledge_index_service.enqueue_active()
             except Exception as exc:
                 logger.warning("索引补建暂不可用，稍后重试（%s）", type(exc).__name__)
             await asyncio.sleep(max(5, settings.DOCUMENT_JOB_POLL_SECONDS))
 
     async def claim(self, identifier, kind, generation):
         async with AsyncSessionLocal() as session:
-            # Delivery can arrive before the dispatcher's publish transaction commits.
-            # SKIP LOCKED here would ACK a valid job as if it did not exist. Wait
-            # briefly instead; timeout propagates to consume() for NACK/requeue.
+            # A short concurrent reset/claim can own the row. Never ACK merely
+            # because it is locked; timeout propagates for NACK/requeue.
             await session.execute(text("SET LOCAL lock_timeout = '5s'"))
+            if kind not in ("parse", "index"):
+                raise ValueError("未知文档任务类型")
+            await session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key,0))"),
+                                  {"key": "document-admission:" + kind})
             job = (await session.execute(select(DocumentJob).where(
                 DocumentJob.document_id == identifier, DocumentJob.kind == kind,
             ).with_for_update())).scalar_one_or_none()
             current = await database_now(session)
             if (job is None or job.generation != generation or job.status not in ("pending", "published")
                     or job.next_attempt_at > current):
+                return None
+            job.dispatch_token = job.dispatch_until = None
+            owner = await session.scalar(select(Document.owner_id).where(Document.id == identifier))
+            await session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key,0))"),
+                                  {"key": "document-owner-admission:" + str(owner)})
+            running = (DocumentJob.status == "running", DocumentJob.lease_until > current)
+            total = await session.scalar(select(func.count()).select_from(DocumentJob).where(
+                *running, DocumentJob.kind == kind))
+            own = await session.scalar(select(func.count()).select_from(DocumentJob).join(
+                Document, Document.id == DocumentJob.document_id).where(*running, Document.owner_id == owner))
+            limit = settings.DOCUMENT_PARSE_MAX_ACTIVE if kind == "parse" else settings.DOCUMENT_INDEX_MAX_ACTIVE
+            if total >= limit or own >= settings.DOCUMENT_MAX_ACTIVE_PER_USER:
+                # ACK only after deferral commits. The outbox republishes later;
+                # waiting for capacity never burns a processing attempt.
+                job.status, job.published_at = "pending", None
+                job.next_attempt_at = current + timedelta(seconds=settings.DOCUMENT_JOB_POLL_SECONDS)
+                await session.commit()
                 return None
             token = uuid.uuid4()
             job.status, job.lease_token = "running", token
@@ -217,6 +281,18 @@ class DocumentJobs:
             job = await self.guard(session, identifier, kind, generation, token)
             from app.services.bailian import OcrServiceError
             from app.services.credits import InsufficientCredits
+            from app.services.sandbox_client import SandboxBusy
+            if isinstance(error, SandboxBusy):
+                job.status, job.lease_token, job.lease_until = "pending", None, None
+                job.attempts = max(0, job.attempts - 1)
+                job.next_attempt_at = await database_now(session) + timedelta(seconds=settings.DOCUMENT_JOB_RETRY_SECONDS)
+                document = await session.get(Document, identifier)
+                if document is not None:
+                    document.status, document.processing_stage = "processing", "queued"
+                    document.error_message = "解析资源繁忙，等待后台空位"
+                    document.processing_attempts = job.attempts
+                await session.commit()
+                return
             permanent = isinstance(error, (ValueError, InsufficientCredits, PermissionError, OcrServiceError))
             retry = error is not None and not permanent and job.attempts < settings.DOCUMENT_JOB_MAX_ATTEMPTS
             job.status = "pending" if retry else "failed" if error else "completed"
@@ -253,7 +329,7 @@ class DocumentJobs:
                 user = await session.get(User, document.owner_id) if document else None
                 if document is None or user is None or not user.is_active:
                     raise PermissionError("账号已停用或文档不存在")
-                with billing_scope(user.id, "document_" + kind):
+                with billing_scope(user.id, "document_" + kind, execution_id="document:" + str(identifier)):
                     if kind == "parse":
                         await self.progress(identifier, kind, generation, token, "parsing")
                         data = await minio_service.download(document.minio_object_key)

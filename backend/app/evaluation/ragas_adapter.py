@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import os
@@ -29,6 +30,7 @@ from ragas.metrics import (
     ResponseRelevancy,
 )
 from ragas.metrics._answer_relevance import ResponseRelevanceInput
+from ragas.prompt.pydantic_prompt import FixOutputFormat
 from ragas.run_config import RunConfig
 
 from app.core.config import settings
@@ -43,6 +45,24 @@ class MetricCallLimit(RuntimeError):
     """A failed sample, not a fabricated score or an experiment-wide cancellation."""
 
 
+def _normalize_format_repair(text: str) -> str:
+    """Accept repaired JSON directly while leaving schema validation to RAGAS."""
+    candidate = text.strip()
+    if candidate.startswith("```") and candidate.endswith("```"):
+        candidate = candidate.partition("\n")[2][:-3]
+    try:
+        payload = json.loads(candidate)
+    except ValueError:
+        return text
+    if isinstance(payload, dict) and "text" in payload:
+        if set(payload) != {"text"} or not isinstance(payload["text"], (dict, list)):
+            return text
+        payload = payload["text"]
+    if isinstance(payload, (dict, list)):
+        return json.dumps({"text": json.dumps(payload, ensure_ascii=False)}, ensure_ascii=False)
+    return text
+
+
 class BailianRagasLLM(BaseRagasLLM):
     def __init__(self):
         super().__init__(run_config=RunConfig(max_retries=1))
@@ -53,6 +73,8 @@ class BailianRagasLLM(BaseRagasLLM):
 
     async def agenerate_text(self, prompt, n=1, temperature=0.01, stop=None, callbacks=None):
         generations = []
+        prompt_text = prompt.to_string()
+        format_repair = prompt_text.startswith(FixOutputFormat.instruction + "\n")
         # n>1 时按 RAGAS 的温度策略升温；否则 strictness=3 生成的多个问题几乎相同。
         temperature = self.get_temperature(n) if n > 1 else (0.01 if temperature is None else temperature)
         for _ in range(n):
@@ -64,7 +86,7 @@ class BailianRagasLLM(BaseRagasLLM):
                             "（重试）" if attempt else "")
                 try:
                     text = await evaluation_llm.chat(
-                        [{"role": "user", "content": prompt.to_string()}],
+                        [{"role": "user", "content": prompt_text}],
                         temperature=temperature,
                         max_output_tokens=settings.EVALUATION_METRIC_MAX_OUTPUT_TOKENS,
                         max_retries=0,
@@ -78,7 +100,7 @@ class BailianRagasLLM(BaseRagasLLM):
                     delay = 2 ** attempt
                     logger.warning("评判请求发生临时网络或上游故障，%s 秒后重试（本次调用已计入预算）", delay)
                     await asyncio.sleep(delay)
-            generations.append(Generation(text=text))
+            generations.append(Generation(text=_normalize_format_repair(text) if format_repair else text))
         return LLMResult(generations=[generations])
 
     # RAGAS must not layer an additional transport retry over the provider adapter.
@@ -192,7 +214,7 @@ async def evaluate_sample(*, query: str, answer: str, contexts: list[str], refer
                    if name in ("answer_relevancy", "answer_similarity")}
     # Serial metrics share one attempt counter, including transport retries.
     scores = (progress.get("metrics") or {}) if progress is not None else {}
-    if not isinstance(scores, dict) or set(scores) - set(RAGAS_METRIC_NAMES):
+    if not isinstance(scores, dict) or set(scores) - set((*RAGAS_METRIC_NAMES, *OPTIONAL_METRIC_NAMES)):
         raise ValueError("评测进度包含未知指标")
     if any(not isinstance(value, (float, int)) or not math.isfinite(value) or not 0 <= value <= 1
            for value in scores.values()):
@@ -210,7 +232,9 @@ async def evaluate_sample(*, query: str, answer: str, contexts: list[str], refer
         if progress is not None:
             progress.save("metrics", scores)
         logger.info("指标完成：%s，用时 %.1f 秒", name, time.monotonic() - started)
-    coverage = await _reference_context_coverage(reference_contexts or [], contexts)
+    coverage = scores.get(OPTIONAL_METRIC_NAMES[0])
+    if coverage is None:
+        coverage = await _reference_context_coverage(reference_contexts or [], contexts)
     if coverage is not None:
         scores[OPTIONAL_METRIC_NAMES[0]] = max(0.0, min(1.0, coverage))
         if progress is not None:

@@ -5,9 +5,10 @@ import asyncio
 import uuid
 from contextlib import asynccontextmanager
 from datetime import timedelta
+from types import SimpleNamespace
 
 from fastapi import HTTPException
-from sqlalchemy import func, select, text, update
+from sqlalchemy import JSON, case, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 
 from app.core.config import settings
@@ -31,7 +32,8 @@ class MobileCancelRequested(Exception):
 def public_job(row):
     return {"job_id": str(row.client_request_id), "kind": row.kind, "status": row.status,
             "run_id": row.run_id or "", "message": row.message, "error": row.error,
-            "created_at": str(row.created_at.timestamp()), "result": row.result}
+            "created_at": str(row.created_at.timestamp()), "result": row.result,
+            "failure_code": row.failure_code or "", "retry_required": bool(row.retry_required), "attempt_count": row.attempt_count or 0}
 
 
 class MobileJobStore:
@@ -92,6 +94,8 @@ class MobileJobStore:
         return state, token
 
     async def load(self, owner, identifier, *, cancel=False):
+        if not cancel:
+            return await self.read_status(owner, identifier)
         async with self.transaction() as session:
             row = await self._row(session, owner, identifier)
             await self._expire(session, row)
@@ -99,6 +103,27 @@ class MobileJobStore:
                 row.cancel_requested = True
             state = public_job(row)
         return state
+
+    async def read_status(self, owner, identifier):
+        """One nonlocking projection; never fetch task inputs during polling."""
+        fields = (MobileJob.client_request_id, MobileJob.kind, MobileJob.status, MobileJob.run_id,
+                  MobileJob.message, MobileJob.error, MobileJob.created_at, MobileJob.failure_code,
+                  MobileJob.retry_required, MobileJob.attempt_count, MobileJob.lease_until,
+                  (MobileJob.payload.is_not(None) & (MobileJob.payload != JSON.NULL)).label("durable"),
+                  func.clock_timestamp().label("now"),
+                  case((MobileJob.status.in_(TERMINAL), MobileJob.result), else_=None).label("result"))
+        async with asyncio.timeout(5), (self.factory or AsyncSessionLocal)() as session:
+            row = (await session.execute(select(*fields).where(
+                MobileJob.owner_id == owner, MobileJob.client_request_id == identifier))).mappings().one_or_none()
+            if row is None:
+                raise HTTPException(404, "任务不存在，请查看任务历史")
+            values = dict(row)
+            # Legacy work has no checkpoint recovery. Project expiry without a
+            # write; every legacy writer independently checks its lease too.
+            if not values["durable"] and values["status"] not in TERMINAL and (
+                    values["lease_until"] is None or values["lease_until"] <= values["now"]):
+                values.update(status="failed", error=INTERRUPTED, result=None)
+            return public_job(SimpleNamespace(**values))
 
     async def _guard(self, session, owner, identifier, token, *, allow_cancel=False):
         row = await self._row(session, owner, identifier)

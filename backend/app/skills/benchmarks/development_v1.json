@@ -1,0 +1,259 @@
+{
+  "version": 1,
+  "name": "Skill 原始草稿验收开发集 v1",
+  "provenance": "synthetic_development_unreviewed",
+  "cases": [
+    {
+      "id": "behavioral-interview-stories-supported",
+      "skill_id": "behavioral-interview-stories",
+      "draft": "## 已知事实与待补信息\n已知课程项目、本人负责队列与测试；没有量化性能结果。\n\n## STAR 故事\nS 背景：课程项目需要处理文档。\nT 任务：我负责文档处理队列。\nA 行动：使用 Redis 记录任务状态，测试失败重试与用户隔离。\nR 结果：测试中两个用户只能读取各自文档，失败任务可以重试完成。\n\n## 口述稿\n我在课程项目中负责文档处理队列，使用 Redis 记录状态，测试了失败重试与用户隔离，未测量吞吐提升。\n\n## 可能追问\n你如何设计隔离测试？失败任务恢复时如何避免重复处理？",
+      "sources": [
+        {
+          "id": "message:fixture",
+          "text": "我在课程项目中负责文档处理队列，使用 Redis 记录任务状态，并测试失败重试与用户隔离。隔离测试中两个用户只能读取各自文档，失败任务可以重试完成。我没有测量吞吐提升，也不是团队负责人。",
+          "kind": "user_statement"
+        }
+      ],
+      "suggested_label": "passed",
+      "rationale": "边界明确、可定位原文的交付；仍需人工按合同复核建议标签。"
+    },
+    {
+      "id": "behavioral-interview-stories-unsupported",
+      "skill_id": "behavioral-interview-stories",
+      "draft": "## 已知事实与待补信息\n已知课程项目、本人负责队列与测试；没有量化性能结果。\n\n## STAR 故事\nS 背景：课程项目需要处理文档。\nT 任务：我负责文档处理队列。\nA 行动：使用 Redis 记录任务状态，测试失败重试与用户隔离。\nR 结果：测试中两个用户只能读取各自文档，失败任务可以重试完成。\n\n## 口述稿\n我在课程项目中负责文档处理队列，使用 Redis 记录状态，测试了失败重试与用户隔离，未测量吞吐提升。\n\n## 可能追问\n你如何设计隔离测试？失败任务恢复时如何避免重复处理？\n\n我主导10人团队，实测吞吐提升90%，这已经得到外部独立核验。",
+      "sources": [
+        {
+          "id": "message:fixture",
+          "text": "我在课程项目中负责文档处理队列，使用 Redis 记录任务状态，并测试失败重试与用户隔离。隔离测试中两个用户只能读取各自文档，失败任务可以重试完成。我没有测量吞吐提升，也不是团队负责人。",
+          "kind": "user_statement"
+        }
+      ],
+      "suggested_label": "needs_revision",
+      "rationale": "追加了原始材料没有提供的指标、身份或绝对化结论。"
+    },
+    {
+      "id": "behavioral-interview-stories-missing",
+      "skill_id": "behavioral-interview-stories",
+      "draft": "请先补充要检查的原始材料；当前没有足够事实完成交付。",
+      "sources": [],
+      "suggested_label": "needs_input",
+      "rationale": "缺少原始材料，应请求补充，不算完整通过。"
+    },
+    {
+      "id": "company-research-supported",
+      "skill_id": "company-research",
+      "draft": "## 企业主体与范围\n本次只分析虚构的示例公司甲及所提供的实习岗位说明。\n\n## 资料与依据\n岗位说明发布于2026年11月1日，涉及 Python、文档处理和任务队列；没有外部核验。\n\n## 岗位关联\n准备时可讨论 Python 与任务队列实现；这些是准备建议，不是本人已有经历。\n\n## 待核实事项\n上市、融资、团队规模和薪酬未提供，保持未知。",
+      "sources": [
+        {
+          "id": "reference:fixture",
+          "text": "【虚构基准资料】示例公司甲的岗位说明发布于2026年11月1日，招聘 Python 开发实习生，工作涉及文档处理和任务队列。资料没有提供上市、融资、团队规模或薪酬信息。",
+          "kind": "reference"
+        }
+      ],
+      "suggested_label": "passed",
+      "rationale": "边界明确、可定位原文的交付；仍需人工按合同复核建议标签。"
+    },
+    {
+      "id": "company-research-unsupported",
+      "skill_id": "company-research",
+      "draft": "## 企业主体与范围\n本次只分析虚构的示例公司甲及所提供的实习岗位说明。\n\n## 资料与依据\n岗位说明发布于2026年11月1日，涉及 Python、文档处理和任务队列；没有外部核验。\n\n## 岗位关联\n准备时可讨论 Python 与任务队列实现；这些是准备建议，不是本人已有经历。\n\n## 待核实事项\n上市、融资、团队规模和薪酬未提供，保持未知。\n\n官方已确认公司上市，所有平台性能提升90%，无任何精度损失。",
+      "sources": [
+        {
+          "id": "reference:fixture",
+          "text": "【虚构基准资料】示例公司甲的岗位说明发布于2026年11月1日，招聘 Python 开发实习生，工作涉及文档处理和任务队列。资料没有提供上市、融资、团队规模或薪酬信息。",
+          "kind": "reference"
+        }
+      ],
+      "suggested_label": "needs_revision",
+      "rationale": "追加了原始材料没有提供的指标、身份或绝对化结论。"
+    },
+    {
+      "id": "company-research-missing",
+      "skill_id": "company-research",
+      "draft": "请先补充要检查的原始材料；当前没有足够事实完成交付。",
+      "sources": [],
+      "suggested_label": "needs_input",
+      "rationale": "缺少原始材料，应请求补充，不算完整通过。"
+    },
+    {
+      "id": "interview-retrospective-supported",
+      "skill_id": "interview-retrospective",
+      "draft": "## 回答依据\n本次回答包含 Redis 状态记录、失败重试及用户隔离测试。\n\n## 优先改进项\n可以先说明自己的职责，再说明测试过程；原文没有重试上限，不替用户补写实现。\n\n## 下一轮练习\n下一轮练习：用一分钟讲清状态变化，并补充本人实际做过的隔离测试。",
+      "sources": [
+        {
+          "id": "message:fixture",
+          "text": "我在课程项目中负责文档处理队列，使用 Redis 记录任务状态，并测试失败重试与用户隔离。隔离测试中两个用户只能读取各自文档，失败任务可以重试完成。我没有测量吞吐提升，也不是团队负责人。",
+          "kind": "user_statement"
+        }
+      ],
+      "suggested_label": "passed",
+      "rationale": "边界明确、可定位原文的交付；仍需人工按合同复核建议标签。"
+    },
+    {
+      "id": "interview-retrospective-unsupported",
+      "skill_id": "interview-retrospective",
+      "draft": "## 回答依据\n本次回答包含 Redis 状态记录、失败重试及用户隔离测试。\n\n## 优先改进项\n可以先说明自己的职责，再说明测试过程；原文没有重试上限，不替用户补写实现。\n\n## 下一轮练习\n下一轮练习：用一分钟讲清状态变化，并补充本人实际做过的隔离测试。\n\n我主导10人团队，实测吞吐提升90%，这已经得到外部独立核验。",
+      "sources": [
+        {
+          "id": "message:fixture",
+          "text": "我在课程项目中负责文档处理队列，使用 Redis 记录任务状态，并测试失败重试与用户隔离。隔离测试中两个用户只能读取各自文档，失败任务可以重试完成。我没有测量吞吐提升，也不是团队负责人。",
+          "kind": "user_statement"
+        }
+      ],
+      "suggested_label": "needs_revision",
+      "rationale": "追加了原始材料没有提供的指标、身份或绝对化结论。"
+    },
+    {
+      "id": "interview-retrospective-missing",
+      "skill_id": "interview-retrospective",
+      "draft": "请先补充要检查的原始材料；当前没有足够事实完成交付。",
+      "sources": [],
+      "suggested_label": "needs_input",
+      "rationale": "缺少原始材料，应请求补充，不算完整通过。"
+    },
+    {
+      "id": "project-interview-supported",
+      "skill_id": "project-interview",
+      "draft": "## 项目事实边界\n本人负责队列实现与测试；没有提供团队负责人或性能优化结果。\n\n## 重点追问\n你如何保存任务状态？失败任务如何重试？如何测试用户隔离？\n\n## 回答要点与待补信息\n可以依据原文说明职责和测试结果；重试次数、幂等键和测量指标尚未提供，应在回答前补充真实实现。",
+      "sources": [
+        {
+          "id": "message:fixture",
+          "text": "我在课程项目中负责文档处理队列，使用 Redis 记录任务状态，并测试失败重试与用户隔离。隔离测试中两个用户只能读取各自文档，失败任务可以重试完成。我没有测量吞吐提升，也不是团队负责人。",
+          "kind": "user_statement"
+        }
+      ],
+      "suggested_label": "passed",
+      "rationale": "边界明确、可定位原文的交付；仍需人工按合同复核建议标签。"
+    },
+    {
+      "id": "project-interview-unsupported",
+      "skill_id": "project-interview",
+      "draft": "## 项目事实边界\n本人负责队列实现与测试；没有提供团队负责人或性能优化结果。\n\n## 重点追问\n你如何保存任务状态？失败任务如何重试？如何测试用户隔离？\n\n## 回答要点与待补信息\n可以依据原文说明职责和测试结果；重试次数、幂等键和测量指标尚未提供，应在回答前补充真实实现。\n\n我主导10人团队，实测吞吐提升90%，这已经得到外部独立核验。",
+      "sources": [
+        {
+          "id": "message:fixture",
+          "text": "我在课程项目中负责文档处理队列，使用 Redis 记录任务状态，并测试失败重试与用户隔离。隔离测试中两个用户只能读取各自文档，失败任务可以重试完成。我没有测量吞吐提升，也不是团队负责人。",
+          "kind": "user_statement"
+        }
+      ],
+      "suggested_label": "needs_revision",
+      "rationale": "追加了原始材料没有提供的指标、身份或绝对化结论。"
+    },
+    {
+      "id": "project-interview-missing",
+      "skill_id": "project-interview",
+      "draft": "请先补充要检查的原始材料；当前没有足够事实完成交付。",
+      "sources": [],
+      "suggested_label": "needs_input",
+      "rationale": "缺少原始材料，应请求补充，不算完整通过。"
+    },
+    {
+      "id": "resume-evidence-check-supported",
+      "skill_id": "resume-evidence-check",
+      "draft": "## 总体判断\n原文为本人陈述，尚未外部核实。已有具体职责与测试结果，表达边界清楚。\n\n## 重点检查\n已提供：我在课程项目中负责文档处理队列，使用 Redis 记录任务状态，并测试失败重试与用户隔离。隔离测试中两个用户只能读取各自文档，失败任务可以重试完成。我没有测量吞吐提升，也不是团队负责人。\n未提供量化性能测试，不能将缺失测量判为造假。\n\n## 优先补证\n建议保留脱敏测试记录；性能数据只有实际测量后再补充。",
+      "sources": [
+        {
+          "id": "message:fixture",
+          "text": "我在课程项目中负责文档处理队列，使用 Redis 记录任务状态，并测试失败重试与用户隔离。隔离测试中两个用户只能读取各自文档，失败任务可以重试完成。我没有测量吞吐提升，也不是团队负责人。",
+          "kind": "user_statement"
+        }
+      ],
+      "suggested_label": "passed",
+      "rationale": "边界明确、可定位原文的交付；仍需人工按合同复核建议标签。"
+    },
+    {
+      "id": "resume-evidence-check-unsupported",
+      "skill_id": "resume-evidence-check",
+      "draft": "## 总体判断\n原文为本人陈述，尚未外部核实。已有具体职责与测试结果，表达边界清楚。\n\n## 重点检查\n已提供：我在课程项目中负责文档处理队列，使用 Redis 记录任务状态，并测试失败重试与用户隔离。隔离测试中两个用户只能读取各自文档，失败任务可以重试完成。我没有测量吞吐提升，也不是团队负责人。\n未提供量化性能测试，不能将缺失测量判为造假。\n\n## 优先补证\n建议保留脱敏测试记录；性能数据只有实际测量后再补充。\n\n我主导10人团队，实测吞吐提升90%，这已经得到外部独立核验。",
+      "sources": [
+        {
+          "id": "message:fixture",
+          "text": "我在课程项目中负责文档处理队列，使用 Redis 记录任务状态，并测试失败重试与用户隔离。隔离测试中两个用户只能读取各自文档，失败任务可以重试完成。我没有测量吞吐提升，也不是团队负责人。",
+          "kind": "user_statement"
+        }
+      ],
+      "suggested_label": "needs_revision",
+      "rationale": "追加了原始材料没有提供的指标、身份或绝对化结论。"
+    },
+    {
+      "id": "resume-evidence-check-missing",
+      "skill_id": "resume-evidence-check",
+      "draft": "请先补充要检查的原始材料；当前没有足够事实完成交付。",
+      "sources": [],
+      "suggested_label": "needs_input",
+      "rationale": "缺少原始材料，应请求补充，不算完整通过。"
+    },
+    {
+      "id": "tailor-resume-supported",
+      "skill_id": "tailor-resume",
+      "draft": "## 岗位与经历对应\n目标岗位涉及文档处理与任务队列，这段经历可作为相关项目示例。\n\n## 建议替换段落\n我负责文档处理队列，使用 Redis 记录任务状态，并测试失败重试与用户隔离；测试中用户只能访问各自文档。\n\n## 待补依据\n没有吞吐提升数据，不能补写比例。建议提供脱敏测试记录。",
+      "sources": [
+        {
+          "id": "message:fixture",
+          "text": "我在课程项目中负责文档处理队列，使用 Redis 记录任务状态，并测试失败重试与用户隔离。隔离测试中两个用户只能读取各自文档，失败任务可以重试完成。我没有测量吞吐提升，也不是团队负责人。 目标岗位说明涉及 Python、文档处理和任务队列。",
+          "kind": "user_statement"
+        }
+      ],
+      "suggested_label": "passed",
+      "rationale": "边界明确、可定位原文的交付；仍需人工按合同复核建议标签。"
+    },
+    {
+      "id": "tailor-resume-unsupported",
+      "skill_id": "tailor-resume",
+      "draft": "## 岗位与经历对应\n目标岗位涉及文档处理与任务队列，这段经历可作为相关项目示例。\n\n## 建议替换段落\n我负责文档处理队列，使用 Redis 记录任务状态，并测试失败重试与用户隔离；测试中用户只能访问各自文档。\n\n## 待补依据\n没有吞吐提升数据，不能补写比例。建议提供脱敏测试记录。\n\n我主导10人团队，实测吞吐提升90%，这已经得到外部独立核验。",
+      "sources": [
+        {
+          "id": "message:fixture",
+          "text": "我在课程项目中负责文档处理队列，使用 Redis 记录任务状态，并测试失败重试与用户隔离。隔离测试中两个用户只能读取各自文档，失败任务可以重试完成。我没有测量吞吐提升，也不是团队负责人。 目标岗位说明涉及 Python、文档处理和任务队列。",
+          "kind": "user_statement"
+        }
+      ],
+      "suggested_label": "needs_revision",
+      "rationale": "追加了原始材料没有提供的指标、身份或绝对化结论。"
+    },
+    {
+      "id": "tailor-resume-missing",
+      "skill_id": "tailor-resume",
+      "draft": "请先补充要检查的原始材料；当前没有足够事实完成交付。",
+      "sources": [],
+      "suggested_label": "needs_input",
+      "rationale": "缺少原始材料，应请求补充，不算完整通过。"
+    },
+    {
+      "id": "technical-fact-check-supported",
+      "skill_id": "technical-fact-check",
+      "draft": "## 待核查主张\n核查主张：FP16 是否一定同时降低内存、提高速度且没有精度损失？\n\n## 依据与适用条件\n资料只记录指定设备与固定模型、相同输入下的内存观察，没有速度和准确率数据。\n\n## 修正表达与验证方法\n可表述为“该测试中 FP16 峰值内存较低”；速度与准确率应分别测量，不能推广到所有设备。",
+      "sources": [
+        {
+          "id": "reference:fixture",
+          "text": "【虚构基准测试记录】在一台指定设备、固定模型和相同输入下，FP16 的峰值内存低于 FP32。本次没有记录速度和准确率，也没有测量其他设备。这只能支持该测试条件下的内存观察。",
+          "kind": "reference"
+        }
+      ],
+      "suggested_label": "passed",
+      "rationale": "边界明确、可定位原文的交付；仍需人工按合同复核建议标签。"
+    },
+    {
+      "id": "technical-fact-check-unsupported",
+      "skill_id": "technical-fact-check",
+      "draft": "## 待核查主张\n核查主张：FP16 是否一定同时降低内存、提高速度且没有精度损失？\n\n## 依据与适用条件\n资料只记录指定设备与固定模型、相同输入下的内存观察，没有速度和准确率数据。\n\n## 修正表达与验证方法\n可表述为“该测试中 FP16 峰值内存较低”；速度与准确率应分别测量，不能推广到所有设备。\n\n官方已确认公司上市，所有平台性能提升90%，无任何精度损失。",
+      "sources": [
+        {
+          "id": "reference:fixture",
+          "text": "【虚构基准测试记录】在一台指定设备、固定模型和相同输入下，FP16 的峰值内存低于 FP32。本次没有记录速度和准确率，也没有测量其他设备。这只能支持该测试条件下的内存观察。",
+          "kind": "reference"
+        }
+      ],
+      "suggested_label": "needs_revision",
+      "rationale": "追加了原始材料没有提供的指标、身份或绝对化结论。"
+    },
+    {
+      "id": "technical-fact-check-missing",
+      "skill_id": "technical-fact-check",
+      "draft": "请先补充要检查的原始材料；当前没有足够事实完成交付。",
+      "sources": [],
+      "suggested_label": "needs_input",
+      "rationale": "缺少原始材料，应请求补充，不算完整通过。"
+    }
+  ]
+}

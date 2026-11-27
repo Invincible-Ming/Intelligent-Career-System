@@ -112,7 +112,7 @@ class AccessLogMiddleware:
             path=path,
             status=status_code,
             duration_ms=round(duration_ms, 2),
-            query=scope.get("query_string", b"").decode(errors="replace")[:200] or None,
+            query="[redacted]" if scope.get("query_string") else None,
             client=client_ip(scope),
         )
 
@@ -124,12 +124,8 @@ def client_ip(scope: Scope) -> str:
     仅取第一个段并截断，用于日志定位足够。
     """
 
-    headers = dict(scope.get("headers", []))
-    forwarded = headers.get(b"x-forwarded-for")
-    if forwarded:
-        first = forwarded.split(b",")[0].strip()
-        if first:
-            return first.decode(errors="replace")[:45]
+    # Uvicorn resolves only explicitly trusted proxy addresses; never trust a
+    # raw forwarded header independently of that policy.
     client = scope.get("client")
     if client:
         return str(client[0])[:45]

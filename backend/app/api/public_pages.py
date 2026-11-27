@@ -10,8 +10,8 @@ from fastapi.responses import FileResponse, HTMLResponse
 from app.core.config import settings
 
 router = APIRouter()
-PRICING_HTML_PATH = Path(__file__).resolve().parents[3] / "frontend" / "projectflow-pricing.html"
-BRAND_ASSET_PATH = PRICING_HTML_PATH.parent / "assets" / "brand"
+PRICING_HTML_PATH = Path(__file__).resolve().parents[1] / "templates" / "credits_rules.html"
+BRAND_ASSET_PATH = Path(__file__).resolve().parents[3] / "frontend" / "public" / "brand"
 BRAND_ASSETS = {name: BRAND_ASSET_PATH / name for name in (
     "mark-light.png", "logo-light.png", "app-icon.png",
 )}

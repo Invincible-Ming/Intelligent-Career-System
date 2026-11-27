@@ -27,7 +27,6 @@ from fastapi import (
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import bindparam, delete, desc, func, select, text, update
-from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.workflow import (
@@ -44,13 +43,13 @@ from app.core.logging_setup import log_event
 from app.core.matching_policy import can_continue_unverified
 from app.core.models import (
     AgentRun,
-    AnalysisResult,
     Document,
     DocumentParse,
     DocumentSearchIndex,
+    MobileJob,
+    TaskCheckpoint,
     ToolAttempt,
     ToolSession,
-    UserKnowledgePreference,
 )
 from app.core.schemas import (
     DocumentDetailResponse,
@@ -61,6 +60,7 @@ from app.core.schemas import (
     JobDescriptionCreate,
     LearningRequest,
     MatchRequest,
+    PastedDocumentCreate,
     PublishDocumentRequest,
     RenameDocumentRequest,
     RunResponse,
@@ -69,20 +69,14 @@ from app.core.schemas import (
     UploadDocumentResponse,
 )
 from app.security.auth import CurrentUser, owned_record, require_admin
-from app.services.bailian import ModelServiceError, OcrServiceError, bailian_service
-from app.services.bm25_service import bm25_service
+from app.services.bailian import ModelServiceError, OcrServiceError
 from app.services.document_access import public_document_clause, readable_document
 from app.services.document_service import DocumentConflict, DocumentNotFound, document_service
-from app.services.hybrid_search import hybrid_search_service
-from app.services.ima_service import ImaUnavailable, ima_service
 from app.services.knowledge_index import KnowledgeIndexUnavailable, knowledge_index_service
-from app.services.knowledge_policy import knowledge_provider_for
 from app.services.knowledge_service import knowledge_service
-from app.services.milvus_service import milvus_service
 from app.services.minio_service import minio_service
-from app.services.run_labels import run_display_titles
+from app.services.run_labels import report_field, run_display_titles, title_columns
 from app.services.sandbox_client import SandboxUnavailable
-from app.services.web_fetch import FetchBlocked
 
 router = APIRouter()
 DatabaseSession = Annotated[
@@ -90,52 +84,6 @@ DatabaseSession = Annotated[
     Depends(get_db, scope="request"),
 ]
 logger = logging.getLogger(__name__)
-
-
-async def has_ready_document(
-        *,
-        session: AsyncSession,
-        owner_id: uuid.UUID,
-) -> bool:
-    """判断用户是否存在已就绪文档。
-
-    仅用于避免无意义的向量检索与模型调用；真正的数据隔离由
-    Milvus / BM25 的 owner_id 过滤和返回前的归属复核完成，不拉取全量 document_id。
-    """
-
-    document_id = (await session.execute(
-        select(Document.id).where(
-            Document.owner_id == owner_id,
-            Document.status == "ready",
-        ).limit(1)
-    )).scalar_one_or_none()
-
-    return document_id is not None
-
-
-async def owned_search_results(session, owner_id, results, document_type=None):
-    """仅复核已召回的少量文档，防止过期/错误索引返回越权内容。
-
-    召回前仍使用 owner_id 索引过滤；此处不加载用户的全量文档 ID。
-    """
-    candidates = set()
-    for item in results:
-        try:
-            identifier = uuid.UUID(str(item.get("document_id", "")))
-        except (ValueError, TypeError, AttributeError):
-            continue
-        candidates.add(identifier)
-    if not candidates:
-        return []
-    query = select(Document.id).where(
-        Document.id.in_(candidates), Document.owner_id == owner_id,
-        Document.status == "ready",
-    )
-    if document_type is not None:
-        query = query.where(Document.document_type == document_type)
-    allowed = {str(identifier) for identifier in (await session.execute(query)).scalars()}
-    return [SearchResult.model_validate(item) for item in results
-            if str(item.get("document_id")) in allowed]
 
 
 # ----------------------------------------------------------------------
@@ -180,11 +128,6 @@ async def persist_match_outcome(session: AsyncSession, run: AgentRun, outcome: d
             "manual_accepted" if outcome.get("manual_accepted") else "unverified" if unverified else "auto_passed"
         ),
     }
-    if status == "completed":
-        session.add(AnalysisResult(
-            run_id=run.id, resume_analysis=report.get("resume_analysis", {}),
-            job_analysis=report.get("job_analysis", {}), match_report=report,
-        ))
     await session.commit()
     # onupdate 的数据库时间戳会在 flush 后过期，显式刷新以免响应序列化触发异步懒加载。
     await session.refresh(run)
@@ -226,6 +169,39 @@ async def create_job_description(request: JobDescriptionCreate, user: CurrentUse
         raise HTTPException(503, "岗位描述暂时无法保存，请保留正文后重试") from None
 
 
+@router.post("/documents/paste/preview", tags=["文档"])
+def preview_pasted_document(request: PastedDocumentCreate, user: CurrentUser):
+    from app.services.document_paste import preview_paste
+
+    try:
+        return preview_paste(request)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
+@router.post("/documents/paste", response_model=UploadDocumentResponse, tags=["文档"])
+async def save_pasted_document(request: PastedDocumentCreate, user: CurrentUser,
+                               session: DatabaseSession, response: Response):
+    from app.services.document_paste import prepare_paste
+
+    try:
+        document_type, filename, text_content = prepare_paste(request)
+        document, deduplicated = await document_service.upload_markdown(
+            session=session, owner_id=user.id, filename=filename,
+            text=text_content, document_type=document_type,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    except (SandboxUnavailable, OcrServiceError) as exc:
+        raise HTTPException(503, str(exc)) from None
+    except Exception as exc:
+        logger.error("粘贴资料保存失败（%s）", type(exc).__name__)
+        raise HTTPException(503, "资料暂时无法保存，请保留正文后重试") from None
+    if document.status == "processing" and settings.DOCUMENT_QUEUE_ENABLED:
+        response.status_code = 202
+    return UploadDocumentResponse(document=DocumentResponse.model_validate(document), deduplicated=deduplicated)
+
+
 @router.put("/documents/{document_id}/content", response_model=UploadDocumentResponse, tags=["文档"])
 async def revise_job_description(document_id: uuid.UUID, request: JobDescriptionCreate,
                                  user: CurrentUser, session: DatabaseSession, response: Response):
@@ -255,8 +231,8 @@ async def batch_upload_documents(session: DatabaseSession,
         user=Depends(require_admin)):
     from app.services.document_batch import validate_batch
     from app.services.document_publication import publish_if_requested
-    if not settings.DOCUMENT_QUEUE_ENABLED or settings.KNOWLEDGE_PROVIDER != 'milvus':
-        raise HTTPException(409, '批量上传需要启用文档队列和 Milvus')
+    if not settings.DOCUMENT_QUEUE_ENABLED:
+        raise HTTPException(409, '批量上传需要启用文档队列')
     try:
         total_bytes = await validate_batch(files)
     except ValueError as exc:
@@ -464,17 +440,26 @@ async def preview_document_text(
 
 @router.get("/documents/{document_id}/download", tags=["文档"])
 async def download_original_document(user: CurrentUser, document_id: uuid.UUID, session: DatabaseSession):
-    """Proxy the owned original file; never expose object keys or storage credentials."""
+    """Stream the owned original file; never expose object keys or storage credentials."""
     document = await readable_document(session, document_id, user.id)
     try:
-        data = await minio_service.download(document.minio_object_key)
+        chunks, content_length = await minio_service.open_stream(document.minio_object_key)
     except Exception as exc:
         logger.warning("原文件下载失败（%s），document_id=%s", type(exc).__name__, document_id)
         raise HTTPException(503, "原文件暂时无法下载，请稍后重试") from None
     fallback = "document" + Path(document.filename).suffix.lower()
-    return Response(data, media_type=mimetypes.guess_type(document.filename)[0] or "application/octet-stream",
-                    headers={"Content-Disposition": f'attachment; filename="{fallback}"; filename*=UTF-8\'\'{quote(document.filename, safe="")}',
-                             "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
+    headers = {
+        "Content-Disposition": f'attachment; filename="{fallback}"; filename*=UTF-8\'\'{quote(document.filename, safe="")}',
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+    }
+    if content_length is not None:
+        headers["Content-Length"] = str(content_length)
+    return StreamingResponse(
+        chunks,
+        media_type=mimetypes.guess_type(document.filename)[0] or "application/octet-stream",
+        headers=headers,
+    )
 
 
 @router.get("/documents/{document_id}", response_model=DocumentDetailResponse, tags=["文档"])
@@ -560,26 +545,6 @@ async def delete_document(
 # ----------------------------------------------------------------------
 
 
-class KnowledgeProviderChoice(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    provider: Literal["ima", "milvus"]
-
-
-@router.put("/knowledge/provider", tags=["知识库"])
-async def choose_knowledge_provider(request: KnowledgeProviderChoice, user: CurrentUser, session: DatabaseSession):
-    if settings.KNOWLEDGE_PROVIDER != "credits":
-        raise HTTPException(409, "当前部署由管理员统一配置检索方式")
-    statement = insert(UserKnowledgePreference).values(user_id=user.id, provider=request.provider)
-    await session.execute(statement.on_conflict_do_update(
-        index_elements=[UserKnowledgePreference.user_id], set_={"provider": request.provider},
-    ))
-    queued = 0
-    if request.provider == "milvus":
-        queued = await knowledge_index_service.enqueue_owner(session, user.id, retry_failed=True)
-    await session.commit()
-    return {"knowledge_provider": request.provider, "queued": queued}
-
-
 @router.get('/tools/sessions/{identifier}', tags=['工具审计'])
 async def tool_session_details(identifier: uuid.UUID, session: DatabaseSession, user: CurrentUser):
     from app.services.tool_gateway import ToolGateway
@@ -635,55 +600,20 @@ async def publish_knowledge_document(document_id: uuid.UUID, request: PublishDoc
 
 @router.get("/knowledge/status", tags=["知识库"])
 async def knowledge_status(user: CurrentUser, session: DatabaseSession):
-    if knowledge_provider_for(user) != "ima":
-        result = {"provider": "milvus", "name": "本地知识库",
-                  'embedding_provider': settings.EMBEDDING_PROVIDER,
-                  'embedding_model': (settings.OLLAMA_EMBEDDING_MODEL if settings.EMBEDDING_PROVIDER == 'ollama'
-                                      else settings.BAILIAN_EMBEDDING_MODEL),
-                  'reranker_provider': settings.RERANKER_PROVIDER}
-        if settings.KNOWLEDGE_PROVIDER in ("subscription", "credits") or settings.DOCUMENT_QUEUE_ENABLED:
-            result["index"] = await knowledge_index_service.status(session, user.id)
-        return result
-    try:
-        return {"provider": "ima", **await ima_service.library_info()}
-    except ImaUnavailable as exc:
-        raise HTTPException(503, str(exc)) from None
-
-
-@router.get("/knowledge/items", tags=["知识库"])
-async def knowledge_items(user: CurrentUser, cursor: str = Query(default="", max_length=2000)):
-    if knowledge_provider_for(user) != "ima":
-        raise HTTPException(409, "当前使用本地知识库")
-    try:
-        return await ima_service.list_items(cursor=cursor)
-    except ImaUnavailable as exc:
-        raise HTTPException(503, str(exc)) from None
-
-
-class KnowledgeSourceRequest(BaseModel):
-    document_id: str = Field(min_length=5, max_length=500, pattern=r"^ima:")
-    query: str = Field(min_length=1, max_length=2000)
-
-
-@router.post("/knowledge/source", tags=["知识库"])
-async def knowledge_source(user: CurrentUser, request: KnowledgeSourceRequest):
-    if knowledge_provider_for(user) != "ima":
-        raise HTTPException(409, "当前使用本地知识库")
-    try:
-        return await ima_service.source_preview(
-            document_id=request.document_id, query=request.query, owner_id=str(user.id),
-        )
-    except LookupError as exc:
-        raise HTTPException(404, str(exc)) from None
-    except (TimeoutError, ImaUnavailable, FetchBlocked, SandboxUnavailable):
-        raise HTTPException(503, "来源原文暂时不可读取，请稍后重试或在 ima 客户端按标题查看") from None
+    result = {"provider": "milvus", "name": "本地知识库",
+              'embedding_provider': settings.EMBEDDING_PROVIDER,
+              'embedding_model': (settings.OLLAMA_EMBEDDING_MODEL if settings.EMBEDDING_PROVIDER == 'ollama'
+                                  else settings.BAILIAN_EMBEDDING_MODEL),
+              'reranker_provider': settings.RERANKER_PROVIDER}
+    if settings.DOCUMENT_QUEUE_ENABLED:
+        result["index"] = await knowledge_index_service.status(session, user.id)
+    return result
 
 
 @router.post("/knowledge/index/retry", tags=["知识库"])
 async def retry_knowledge_index(user: CurrentUser, session: DatabaseSession):
-    if ((settings.KNOWLEDGE_PROVIDER not in ("subscription", "credits") and not settings.DOCUMENT_QUEUE_ENABLED)
-            or knowledge_provider_for(user) != "milvus"):
-        raise HTTPException(403, "请先在知识库页面选择混合检索")
+    if not settings.DOCUMENT_QUEUE_ENABLED:
+        raise HTTPException(409, "当前未启用文档异步索引队列")
     count = await knowledge_index_service.enqueue_owner(session, user.id, retry_failed=True)
     await session.commit()
     return {"queued": count, "message": "文件检索准备任务已提交"}
@@ -695,9 +625,8 @@ async def search_with_provider(session, user, request, strategy="hybrid"):
             session=session, owner_id=user.id, query=request.query,
             document_type=request.document_type, top_k=request.top_k, strategy=strategy,
         )
-        # Provider validates remote scope and queries local documents by owner before returning text.
         return [SearchResult.model_validate(item) for item in results]
-    except (ImaUnavailable, KnowledgeIndexUnavailable) as exc:
+    except KnowledgeIndexUnavailable as exc:
         raise HTTPException(503, str(exc)) from None
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
@@ -715,40 +644,7 @@ async def search_knowledge(
 ) -> list[SearchResult]:
     """使用配置的 Embedding 模型和 Milvus 检索知识库。"""
 
-    if settings.KNOWLEDGE_PROVIDER == "milvus":
-        return await search_with_provider(session, user, request, strategy="dense")
-    if settings.KNOWLEDGE_PROVIDER in ("subscription", "credits"):
-        if knowledge_provider_for(user) != "milvus":
-            raise HTTPException(403, "请先切换为混合检索")
-        return await search_with_provider(session, user, request, strategy="dense")
-    if settings.KNOWLEDGE_PROVIDER == "ima":
-        raise HTTPException(409, "ima 模式不提供本地向量检索，请使用知识库检索")
-    owner_id = str(user.id)
-
-    if not await has_ready_document(session=session, owner_id=user.id):
-        return []
-    try:
-        query_vector = await bailian_service.embed_query(request.query)
-
-        results = await milvus_service.search(
-            query_vector=query_vector,
-            owner_id=owner_id,
-            document_type=request.document_type,
-            top_k=request.top_k,
-        )
-
-        return await owned_search_results(session, user.id, results, request.document_type)
-
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=400,
-            detail=str(exc),
-        ) from exc
-    except Exception as exc:
-        raise HTTPException(
-            status_code=500,
-            detail="操作失败，请稍后重试",
-        ) from exc
+    return await search_with_provider(session, user, request, strategy="dense")
 
 
 @router.post(
@@ -763,38 +659,7 @@ async def search_knowledge_with_bm25(
 ) -> list[SearchResult]:
     """使用 BM25 进行关键词检索。"""
 
-    if settings.KNOWLEDGE_PROVIDER == "milvus":
-        return await search_with_provider(session, user, request, strategy="bm25")
-    if settings.KNOWLEDGE_PROVIDER in ("subscription", "credits"):
-        if knowledge_provider_for(user) != "milvus":
-            raise HTTPException(403, "请先切换为混合检索")
-        return await search_with_provider(session, user, request, strategy="bm25")
-    if settings.KNOWLEDGE_PROVIDER == "ima":
-        raise HTTPException(409, "ima 模式不提供本地 BM25 检索，请使用知识库检索")
-    owner_id = str(user.id)
-
-    if not await has_ready_document(session=session, owner_id=user.id):
-        return []
-    try:
-        results = await bm25_service.search(
-            query=request.query,
-            owner_id=owner_id,
-            document_type=request.document_type,
-            top_k=request.top_k,
-        )
-
-        return await owned_search_results(session, user.id, results, request.document_type)
-
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=400,
-            detail=str(exc),
-        ) from exc
-    except Exception as exc:
-        raise HTTPException(
-            status_code=500,
-            detail="操作失败，请稍后重试",
-        ) from exc
+    return await search_with_provider(session, user, request, strategy="bm25")
 
 
 @router.post(
@@ -807,34 +672,9 @@ async def search_knowledge_hybrid(
         user: CurrentUser,
         request: SearchRequest,
 ) -> list[SearchResult]:
-    """按提供方执行本地混合检索，或 ima 与本地文件检索。"""
+    """执行本地 Milvus + BM25 混合检索与重排序。"""
 
-    if settings.KNOWLEDGE_PROVIDER in ("milvus", "ima", "subscription", "credits"):
-        return await search_with_provider(session, user, request)
-    owner_id = str(user.id)
-
-    if not await has_ready_document(session=session, owner_id=user.id):
-        return []
-    try:
-        results = await hybrid_search_service.search(
-            query=request.query,
-            owner_id=owner_id,
-            document_type=request.document_type,
-            top_k=request.top_k,
-        )
-
-        return await owned_search_results(session, user.id, results, request.document_type)
-
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=400,
-            detail=str(exc),
-        ) from exc
-    except Exception as exc:
-        raise HTTPException(
-            status_code=500,
-            detail="操作失败，请稍后重试",
-        ) from exc
+    return await search_with_provider(session, user, request)
 
 
 # ----------------------------------------------------------------------
@@ -881,6 +721,7 @@ async def match_resume(
                 else None
             ),
             "jd_input_type": "text" if request.jd_text else "document",
+            **({"jd_text": request.jd_text[:30000]} if request.jd_text else {}),
             "research_approved": request.research_approved,
         },
     )
@@ -929,6 +770,8 @@ async def resume_match_endpoint(
 
     target_run_id = request.run_id or request.thread_id
     run = await owned_record(session, AgentRun, target_run_id, user.id)
+    if await session.get(TaskCheckpoint, run.id):
+        raise HTTPException(409, "该任务由后台 Worker 管理，请通过后台任务入口确认后继续")
 
     if str(request.thread_id) != str(run.id):
         raise HTTPException(400, "thread_id 必须与任务 ID 一致")
@@ -1007,6 +850,7 @@ async def match_resume_stream(
                 else None
             ),
             "jd_input_type": "text" if request.jd_text else "document",
+            **({"jd_text": request.jd_text[:30000]} if request.jd_text else {}),
             "research_approved": request.research_approved,
         },
     )
@@ -1076,6 +920,8 @@ async def resume_match_stream_endpoint(
 
     target_run_id = request.run_id or request.thread_id
     run = await owned_record(session, AgentRun, target_run_id, user.id)
+    if await session.get(TaskCheckpoint, run.id):
+        raise HTTPException(409, "该任务由后台 Worker 管理，请通过后台任务入口确认后继续")
 
     if str(request.thread_id) != str(run.id):
         raise HTTPException(400, "thread_id 必须与任务 ID 一致")
@@ -1176,12 +1022,6 @@ async def create_interview_plan(
         run.status = "completed"
         run.result_data = result
 
-        session.add(
-            AnalysisResult(
-                run_id=run.id,
-                interview_plan=result,
-            )
-        )
         await session.commit()
         # updated_at 由数据库 onupdate 更新；即使 expire_on_commit=False，
         # 该字段仍会过期。显式刷新，避免响应构造触发异步隐式查询。
@@ -1249,12 +1089,6 @@ async def create_learning_plan(
         run.status = "completed"
         run.result_data = result
 
-        session.add(
-            AnalysisResult(
-                run_id=run.id,
-                learning_plan=result,
-            )
-        )
         await session.commit()
         await session.refresh(run)
 
@@ -1294,13 +1128,19 @@ async def list_runs(
         task_type: str | None = "match",
         status: str | None = None,
         limit: int = Query(20, ge=1, le=100),
+        summary: bool = False,
 ) -> list[RunResponse]:
     """
     查询历史任务列表。
     可按 task_type（默认 match）和 status（如 paused, completed）筛选，按时间倒序排列。
     """
 
-    query = select(AgentRun).where(AgentRun.owner_id == user.id).order_by(desc(AgentRun.created_at)).limit(limit)
+    # Legacy clients retain their full response contract. Web history explicitly
+    # requests a projection and loads an individual report only when opened.
+    query = (select(*title_columns(), AgentRun.status, AgentRun.error_message,
+                    AgentRun.created_at, AgentRun.updated_at, report_field("total_score").label("score"))
+             if summary else select(AgentRun))
+    query = query.where(AgentRun.owner_id == user.id).order_by(desc(AgentRun.created_at)).limit(limit)
 
     if task_type:
         query = query.where(AgentRun.task_type == task_type)
@@ -1308,9 +1148,12 @@ async def list_runs(
         query = query.where(AgentRun.status == status)
 
     result = await session.execute(query)
-    runs = result.scalars().all()
+    runs = result.all() if summary else result.scalars().all()
 
-    responses = [to_run_response(run) for run in runs]
+    responses = [RunResponse(run_id=run.id, task_type=run.task_type, status=run.status,
+        error_message=run.error_message, created_at=run.created_at, updated_at=run.updated_at,
+        summary_score=run.score if type(run.score) in (int, float) else None)
+        if summary else to_run_response(run) for run in runs]
     # display_title exists on RunResponse but was never filled; resolve 公司 · 岗位
     # through plan → match → JD so history cards do not show the role alone.
     try:
@@ -1362,20 +1205,24 @@ async def delete_match_run(
     )).scalar_one_or_none()
     if run is None:
         raise HTTPException(404, "记录不存在或不可访问")
-    if run.task_type != "match":
-        raise HTTPException(400, "该入口仅支持删除岗位匹配记录")
+    if run.task_type not in ("match", "interview", "learning_plan"):
+        raise HTTPException(400, "该记录类型不支持删除")
     if run.status not in ("completed", "failed", "paused"):
         raise HTTPException(409, "任务正在运行，请等待完成后再删除")
 
-    children = (await session.execute(
-        select(AgentRun).where(
-            AgentRun.owner_id == user.id,
-            AgentRun.task_type.in_(("interview", "learning_plan")),
-            AgentRun.input_data["match_run_id"].astext == str(run.id),
-        ).with_for_update()
-    )).scalars().all()
-    if any(child.status not in ("completed", "failed", "paused") for child in children):
-        raise HTTPException(409, "关联的面试或学习计划正在生成，请等待完成后再删除")
+    # A match run owns its derived plans, so deleting one removes the family.
+    # Deleting a single plan removes only that run.
+    children = []
+    if run.task_type == "match":
+        children = (await session.execute(
+            select(AgentRun).where(
+                AgentRun.owner_id == user.id,
+                AgentRun.task_type.in_(("interview", "learning_plan")),
+                AgentRun.input_data["match_run_id"].astext == str(run.id),
+            ).with_for_update()
+        )).scalars().all()
+        if any(child.status not in ("completed", "failed", "paused") for child in children):
+            raise HTTPException(409, "关联的面试或学习计划正在生成，请等待完成后再删除")
 
     identifiers = [run.id, *(child.id for child in children)]
     thread_ids = [str(identifier) for identifier in identifiers]
@@ -1392,10 +1239,12 @@ async def delete_match_run(
             await session.execute(
                 text(statement).bindparams(bindparam("thread_ids", expanding=True)), {"thread_ids": thread_ids},
             )
-    await session.execute(delete(AnalysisResult).where(AnalysisResult.run_id.in_(identifiers)))
+    await session.execute(update(MobileJob).where(MobileJob.owner_id == user.id,
+        MobileJob.run_id.in_(thread_ids)).values(payload=None, result=None, run_id=None,
+        status="cancelled", retry_required=False, message="原任务记录已删除", error=""))
     await session.execute(delete(AgentRun).where(AgentRun.owner_id == user.id, AgentRun.id.in_(identifiers)))
     await session.commit()
-    return {"message": "匹配记录已删除", "deleted_run_ids": thread_ids}
+    return {"message": "记录已删除", "deleted_run_ids": thread_ids}
 
 
 # ----------------------------------------------------------------------

@@ -129,9 +129,11 @@ def document_text_write(path):
 
 def operation_timeout(path):
     prefix = settings.API_PREFIX
-    if path.startswith(f"{prefix}/interview-sessions/") and path.endswith('/speech'):
+    if (path in (f"{prefix}/chat/speech", f"{prefix}/interview-sessions/voice-preview")
+            or (path.startswith(f"{prefix}/interview-sessions/") and path.endswith('/speech'))):
         return speech_timeout()
-    if path.startswith(f"{prefix}/interview-sessions/") and path.endswith('/transcribe'):
+    if (path == f"{prefix}/chat/transcribe"
+            or (path.startswith(f"{prefix}/interview-sessions/") and path.endswith('/transcribe'))):
         return settings.ASR_TIMEOUT + settings.LOCAL_INFERENCE_QUEUE_TIMEOUT + settings.LOCAL_INFERENCE_HANDOFF_TIMEOUT + 15
     if path.startswith(f"{prefix}/interview-sessions"):
         return settings.MOCK_INTERVIEW_TIMEOUT
@@ -156,8 +158,10 @@ def speech_timeout():
 
 
 def heavy_operation(path, method):
+    if path == settings.API_PREFIX + '/chat/transcribe':
+        return method == 'POST'
     if path == settings.API_PREFIX + '/interview-sessions' or path.startswith(settings.API_PREFIX + '/interview-sessions/'):
-        return method == 'POST' and path.endswith(('/answers', '/transcribe'))
+        return method == 'POST' and path.endswith(('/answers', '/answers/stream', '/transcribe'))
     if method == "PUT" and document_text_write(path):
         return True
     return method == "POST" and (document_retry(path) or path.startswith(tuple(settings.API_PREFIX + suffix for suffix in
@@ -184,7 +188,8 @@ class SecurityLimitsMiddleware:
                  else settings.JSON_BODY_MAX_BYTES)
         if path == settings.API_PREFIX + '/documents/batch-upload':
             limit = settings.DOCUMENT_BATCH_TOTAL_MAX_MB * 1024**2 + 1024**2
-        if path.startswith(settings.API_PREFIX + '/interview-sessions/') and path.endswith('/transcribe'):
+        if (path == settings.API_PREFIX + '/chat/transcribe'
+                or (path.startswith(settings.API_PREFIX + '/interview-sessions/') and path.endswith('/transcribe'))):
             limit = settings.ASR_MAX_UPLOAD_MB * 1024**2 + 65536
         if document_text_write(path):
             # JSON can escape a non-BMP character as two six-byte surrogate escapes.

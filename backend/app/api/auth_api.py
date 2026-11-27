@@ -9,23 +9,25 @@ from fastapi import APIRouter, Depends, Form, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from sqlalchemy import delete, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import get_db
-from app.core.models import AuthSession, RateLimitBucket, User
+from app.core.models import AuthSession, RateLimitBucket, User, UserVoicePreference
 from app.security.auth import (
     AuthenticatedUser,
     CurrentUser,
     anonymous_auth_limit,
     consume_limits,
     hash_password,
+    registration_limit,
     token_hash,
     verify_password,
 )
-from app.services.credits import credit_rules, wallet_info
-from app.services.knowledge_policy import knowledge_provider_for, subscription_info
+from app.services import tts
+from app.services.credits import credit_rules, ensure_wallet, wallet_info
 
 router = APIRouter(prefix="/auth", tags=["登录"])
 DatabaseSession = Annotated[AsyncSession, Depends(get_db, scope="request")]
@@ -44,8 +46,10 @@ class Credentials(BaseModel):
 
 
 async def user_response(user, session):
+    saved = getattr(user, "voice_preference", None)
     return {"id": str(user.id), "username": user.username, "is_admin": user.is_admin,
-            "subscription": subscription_info(user), "knowledge_provider": knowledge_provider_for(user),
+            "knowledge_provider": "milvus",
+            "tts_voice": tts.normalize_voice(saved.voice if saved else None),
             "credits": await wallet_info(session, user.id)}
 
 
@@ -71,19 +75,28 @@ async def options():
             "feedback_max_input_chars": 2000, "search_max_input_chars": 2000}
 
 
-@router.post("/register", status_code=201, dependencies=[Depends(anonymous_auth_limit)])
-async def register(credentials: Credentials, session: DatabaseSession):
+@router.post("/register", status_code=201, dependencies=[Depends(anonymous_auth_limit), Depends(registration_limit)])
+async def register(credentials: Credentials, request: Request, session: DatabaseSession):
     if not settings.AUTH_REGISTRATION_ENABLED:
         raise HTTPException(403, "当前未开放注册")
     user = User(username=credentials.username,
-                password_hash=await asyncio.to_thread(hash_password, credentials.password), is_admin=False,
-                subscription=None, knowledge_preference=None)
+                password_hash=await asyncio.to_thread(hash_password, credentials.password), is_admin=False)
     session.add(user)
     try:
+        await session.flush()
+        await ensure_wallet(session, user.id)
         await session.commit()
     except IntegrityError:
         await session.rollback()
         raise HTTPException(409, "该用户名不可用") from None
+    # Count only after a successful commit: the pre-flight dependency checked
+    # headroom without consuming, so failures never burn the daily quota.
+    key = getattr(request.state, "registration_key", None)
+    if key:
+        await consume_limits([
+            (f"registration-ip-day:{key}", 86400, settings.AUTH_REGISTRATIONS_PER_IP_DAY),
+            ("registration-global-day", 86400, settings.AUTH_REGISTRATIONS_PER_DAY),
+        ])
     return await user_response(user, session)
 
 
@@ -107,6 +120,25 @@ async def login(credentials: Credentials, session: DatabaseSession):
 @router.get("/me")
 async def me(user: CurrentUser, session: DatabaseSession):
     return await user_response(user, session)
+
+
+class VoicePreferenceBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    voice: str = Field(min_length=1, max_length=32)
+
+
+@router.put("/me/voice")
+async def update_voice(body: VoicePreferenceBody, user: AuthenticatedUser, session: DatabaseSession):
+    """Persist the interviewer voice. The provider whitelist stays authoritative:
+    a stale id from another provider degrades to the configured default."""
+    if not tts.enabled():
+        raise HTTPException(503, "服务端朗读未启用，暂无可保存的音色")
+    voice = tts.normalize_voice(body.voice)
+    await session.execute(
+        insert(UserVoicePreference).values(user_id=user.id, voice=voice).on_conflict_do_update(
+            index_elements=[UserVoicePreference.user_id], set_={"voice": voice}))
+    await session.commit()
+    return {"tts_voice": voice}
 
 
 @router.post("/logout")

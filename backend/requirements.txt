@@ -9,6 +9,7 @@ websockets>=15,<16
 # 配置与数据模型
 pydantic>=2.8,<3.0
 pydantic-settings>=2.4,<3.0
+PyYAML>=6.0,<7.0
 
 # PostgreSQL
 SQLAlchemy[asyncio]>=2.0,<3.0
@@ -41,6 +42,7 @@ openpyxl>=3.1,<4.0
 # BM25 中文关键词检索
 jieba>=0.42,<1.0
 rank-bm25>=0.2,<1.0
+numpy>=1.26,<3.0
 
 torch>=2.2,<3.0
 sentence-transformers>=3.0,<6.0

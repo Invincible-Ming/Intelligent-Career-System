@@ -5,6 +5,7 @@ import uuid
 
 from sqlalchemy import select
 
+from app.core.execution_context import execution_context
 from app.core.models import CreditEntry
 from app.services.credits import UNITS, credit_actor
 
@@ -19,6 +20,9 @@ def reply_metadata(started, summary):
              **(summary.snapshot() if summary is not None else
                 {'credits_used': None, 'billing_status': 'unavailable'})}
     metadata = {'reply_stats': stats}
+    identity = execution_context.get()
+    if identity is not None:
+        metadata['execution_root'] = identity.execution_id
     if summary is not None and summary.receipts:
         # Only persisted in message metadata, not returned to clients.
         metadata['_reply_charge_ids'] = [str(identifier) for identifier in summary.receipts]

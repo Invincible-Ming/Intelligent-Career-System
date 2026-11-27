@@ -48,6 +48,25 @@ def _report(result):
     return result.get("current_report") or result.get("report") or result
 
 
+def report_field(*path):
+    """Extract a small JSON value in PostgreSQL, without transferring reports."""
+    return func.coalesce(*(AgentRun.result_data[prefix + path] for prefix in
+                           (("current_report",), ("report",), ())))
+
+
+def title_columns():
+    """Only the fields required for batch labels; never full inputs/reports."""
+    return [AgentRun.id, AgentRun.owner_id, AgentRun.task_type,
+        func.jsonb_build_object("match_run_id", AgentRun.input_data["match_run_id"],
+            "jd_document_id", AgentRun.input_data["jd_document_id"],
+            "jd_text", func.left(AgentRun.input_data["jd_text"].astext, 4000)).label("input_data"),
+        func.jsonb_build_object("job_analysis", func.jsonb_build_object(
+            "company_name", report_field("job_analysis", "company_name"),
+            "job_title", report_field("job_analysis", "job_title")),
+            "job_title", AgentRun.result_data["job_title"],
+            "target_role", AgentRun.result_data["target_role"]).label("result_data")]
+
+
 async def run_display_titles(session, owner_id, runs):
     """Resolve a batch through plan → match → JD, always retaining owner predicates."""
     runs = list(runs)
@@ -56,8 +75,8 @@ async def run_display_titles(session, owner_id, runs):
                for row in known.values() if row.task_type in ("interview", "learning_plan")}
     missing = parents - {None} - known.keys()
     if missing:
-        rows = (await session.execute(select(AgentRun).where(
-            AgentRun.owner_id == owner_id, AgentRun.task_type == "match", AgentRun.id.in_(missing)))).scalars().all()
+        rows = (await session.execute(select(*title_columns()).where(
+            AgentRun.owner_id == owner_id, AgentRun.task_type == "match", AgentRun.id.in_(missing)))).all()
         known.update({row.id: row for row in rows})
     sources = {row.id: (known.get(_identifier((row.input_data or {}).get("match_run_id"))) or row)
                for row in runs if row.owner_id == owner_id}

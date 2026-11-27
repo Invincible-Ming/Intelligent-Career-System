@@ -12,6 +12,10 @@ TOOL_LABELS = {
     'search_career_knowledge': '检索知识库与我的文件',
     'search_web': '搜索公开网页',
     'fetch_web_page': '读取公开网页',
+    'read_workspace_artifact': '读取完整资料片段',
+    'grep_workspace_artifact': '定位资料关键段落',
+    'delegate_research_subagents': '并行分治调研子任务',
+    'sandbox_workspace_document': '沙箱排版生成与校验文件',
 }
 ERROR_LABELS = {
     'upstream_auth_or_access': '搜索来源拒绝访问或账号异常',
@@ -19,6 +23,7 @@ ERROR_LABELS = {
     'upstream_unavailable': '搜索来源暂时不可用', 'upstream_timeout': '搜索来源响应超时',
     'local_search_timeout': '本机检索超时或仍在处理上一轮请求',
     'local_search_paused': '本轮已暂停知识库检索，相关资料未核实',
+    'knowledge_prefetch_sufficient': '使用本轮已有预检索资料',
     'knowledge_search_exhausted': '本轮改写补查已结束',
     'knowledge_query_rewrite_required': '相同关键词未重复检索',
     'upstream_network': '搜索来源连接失败或超时', 'response_invalid': '返回格式异常',
@@ -26,6 +31,12 @@ ERROR_LABELS = {
     'configuration_error': '搜索配置异常', 'broker_unavailable': '搜索代理不可用',
     'tool_limit_reached': '已达到本轮联网次数上限', 'tool_unavailable': '联网工具不可用',
     'page_unavailable': '网页正文读取失败',
+    'page_verification_required': '网页需要访问验证',
+    'page_access_denied': '目标网站拒绝本次网页读取',
+    'page_not_found': '网页已移除或不存在',
+    'page_no_body': '网页没有可读取的正文',
+    'job_listing_closed': '职位已停止招聘',
+    'job_details_missing': '网页缺少可用的职位职责或要求',
     'native_search_failed': '百炼联网搜索未完成', 'search_auth_error': '百炼搜索权限或账号异常',
     'search_not_executed': '本次未实际执行搜索', 'invalid_search_query': '搜索词格式不正确',
 }
@@ -73,6 +84,7 @@ def tool_payload(content):
 class ChatEvidence:
     def __init__(self):
         self.sources = []
+        self.manifest = None
         self.calls = {}
         self._source_keys = {}
         self._started = {}
@@ -82,6 +94,25 @@ class ChatEvidence:
         self.gateway = None
         self.defer_references = False
         self.research_runner = None
+        self.skill = None
+        self.acceptance = None
+        self.acceptance_receipt = None
+        self.conversation_id = None
+        self.allow_document_build = False
+        self.skill_context_status = None
+        self.subagent_runs = []
+        self.generated_artifacts = []
+
+    def record_subagents(self, digests):
+        for row in digests or []:
+            self.subagent_runs.append({
+                'topic': str(row.get('topic') or '')[:80],
+                'status': str(row.get('status') or 'unknown')[:32],
+                'citation_ids': list(row.get('citation_ids') or [])[:10],
+                'artifact_ids': list(row.get('artifact_ids') or [])[:8],
+                'gaps': list(row.get('gaps') or [])[:4],
+            })
+        del self.subagent_runs[:-16]
 
     def references(self, rows):
         """Attach server-assigned IDs only to actual retrieved text, with bounded snapshots."""
@@ -102,7 +133,7 @@ class ChatEvidence:
                 source = {
                     'citation_id': citation_id, 'document_id': identifier,
                     'title': str(meta.get('title') or '未命名资料')[:300],
-                    'source': 'web' if webpage else 'ima' if row.get('source') == 'ima' else 'local',
+                    'source': 'web' if webpage else 'local',
                     'visibility': 'public' if meta.get('visibility') == 'public' else 'private',
                     'document_type': str(row.get('document_type') or 'knowledge'),
                     'excerpt': content[:800], 'excerpt_truncated': len(content) > 800 or bool(meta.get('truncated')),
@@ -179,6 +210,16 @@ class ChatEvidence:
         known = {str(item['citation_id']).removeprefix('S') for item in self.sources}
         result = {'sources': [{**item, 'cited': str(item['citation_id']).removeprefix('S') in cited} for item in self.sources],
                   'tool_calls': [dict(item) for item in self.calls.values()]}
+        if self.manifest is not None:
+            result['execution_manifest'] = self.manifest
+        if self.skill is not None:
+            result['skill'] = dict(self.skill)
+        if self.acceptance_receipt is not None:
+            result['skill_acceptance'] = self.acceptance_receipt
+        if self.subagent_runs:
+            result['subagents'] = list(self.subagent_runs)
+        if self.generated_artifacts:
+            result['generated_artifacts'] = list(self.generated_artifacts)
         if referenced - known:
             result['citation_validation'] = {'invalid_ids': sorted(referenced - known, key=int)}
         if self.prefetch_status is not None:
@@ -186,6 +227,11 @@ class ChatEvidence:
         if self.gateway is not None:
             result['tool_session_id'] = str(self.gateway.id)
             result['tool_execution'] = [dict(call) for call in self.gateway.calls]
+            artifacts = getattr(self.gateway, 'artifact_store', None)
+            if artifacts is not None:
+                items = artifacts.list_descriptors()
+                if items:
+                    result['offloaded_artifacts'] = items
             policy = getattr(self.gateway, 'knowledge_policy', None)
             if policy is not None and policy.status != 'not_requested':
                 result['knowledge_search'] = policy.snapshot()

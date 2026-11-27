@@ -1,0 +1,50 @@
+{
+  "name": "公共资料开发回归集 · 3 题",
+  "required_document_scope": "public",
+  "reference_status": "source_grounded_draft",
+  "description": "来自现有开发检查题，参考答案依据原文章节整理，尚未经独立人工复核。用于链路验证和策略对比，不代表独立测试集准确率；原文事实未在本次构建中外部核验。",
+  "test_cases": [
+    {
+      "query": "虚拟内存和物理内存到底有什么区别？",
+      "ground_truth": "虚拟内存是进程可用的地址空间，物理内存是实际存储硬件；页表把虚拟页映射到物理页。不同进程可将相同虚拟地址映射到不同物理页以实现隔离，TLB 缓存地址映射以降低翻译开销。",
+      "reference_contexts": [
+        "32 位进程的地址空间上限是 4GB，64 位进程则大得多，但这两个数字都只是“可用地址范围”，与机器实际内存无关。操作系统把地址空间切成固定大小的页（常见 4KB），物理内存同样切页，页表记录“虚拟页 → 物理页”的映射。进程访问一个变量时，CPU 拿到的是虚拟地址，必须经过页表翻译才能落到真实内存。\n\n这样做的好处是隔离：两个进程可以把同一个虚拟地址映射到不同物理页，互相读写不到对方的数据；坏处是每次地址翻译都要查表。为了不让查表拖慢一切，CPU 里有 TLB 缓存最近的映射，命中时几乎无开销，未命中才走多级页表。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "source_article": "03-虚拟内存与内存管理.md",
+        "reference_section": "进程看到的地址并不是物理地址",
+        "source_sha256": "ef7d375b3cf0724d0e537f6851a7bbcb93b0c2934e4516f1ed20a18ceb58312e",
+        "reference_status": "source_grounded_draft"
+      }
+    },
+    {
+      "query": "Redis 加锁为什么必须带唯一值和过期时间？",
+      "ground_truth": "Redis 锁的唯一随机值用于标识持有者，释放时必须原子校验值后删除，避免误删其他客户端的锁；过期时间用于持有者崩溃后自动释放，避免永久死锁。SET NX PX 可以实现有过期时间的互斥获取。",
+      "reference_contexts": [
+        "Redis 官方文档给出的单实例范式是：\n\n```text\nSET resource_name <唯一随机值> NX PX 30000\n```\n\n`NX` 保证只在键不存在时设置，`PX` 给出过期时间避免死锁，值是每个客户端生成的唯一随机串。释放时不能直接 `DEL`——那可能删掉别人后来获得的锁——必须校验值后再删。旧版本用 Lua：\n\n```lua\nif redis.call(“get”, KEYS[1]) == ARGV[1] then\n    return redis.call(“del”, KEYS[1])\nelse\n    return 0\nend\n```\n\nRedis 8.4 之后官方提供了 `DELEX key IFEQ <value>` 这类原子命令，语义相同。\n\n（代码为示意，未在本文环境执行；上线前请按你的 Redis 版本核对命令支持情况。）"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "source_article": "113-分布式锁的三种实现与失效场景.md",
+        "reference_section": "Redis 实现：加锁、释放、续期",
+        "source_sha256": "3a4536d205d28be28a331fce9b9cfc0f8ceb91f6a02b0c7b727afb8182a61a7b",
+        "reference_status": "source_grounded_draft"
+      }
+    },
+    {
+      "query": "投了很多简历却没有回音，问题可能出在哪？",
+      "ground_truth": "通用简历没有把经历转化为岗位关心的能力证据，只写职责却没讲解决的问题和结果。机器先筛关键词、学历、毕业年份和到岗时间，HR 看岗位与城市时间匹配，面试官再深挖技术取舍。单纯增加投递量不能弥补硬条件和岗位匹配不足。",
+      "reference_contexts": [
+        "招聘方判断匹配看三件事：**做过没有、做得深不深、能不能马上上手**。一份通用简历通常只写了“负责什么”，没写“解决了什么问题、结果如何”，于是三类岗位都觉得你不合适：\n\n- 投 Agent 岗：看不到工具调用、状态管理、评测经验；\n- 投后端岗：看不到接口设计、并发、故障处理；\n- 投数据岗：看不到数据量、口径、指标定义。\n\n不是经历不够，而是没有把同一段经历翻译成对方关心的语言。\n\n### 三道关口各自在看什么\n\n1. **机器筛选**：关键词、学历、毕业年份、到岗时间。硬条件不满足，内容再好也到不了人眼。\n2. **HR 初筛**：岗位是否还在招、城市与时间是否匹配、简历是否有明显断层。\n3. **面试官**：项目细节、技术取舍、失败排查。这一关靠包装过不去。\n\n海投的问题在于：它假设三道关口都靠“量”能解决，实际上第一道就被硬条件和关键词过滤掉了。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "source_article": "052-海投为什么无效.md",
+        "reference_section": "为什么同一份简历对谁都不合适：三道筛选关口",
+        "source_sha256": "abc00f3c4a854f0e53d0b14c428d9a14be69d206ff3a186682f6f2cb24f0da54",
+        "reference_status": "source_grounded_draft"
+      }
+    }
+  ]
+}

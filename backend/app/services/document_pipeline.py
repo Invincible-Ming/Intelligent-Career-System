@@ -7,13 +7,19 @@ import base64
 import hashlib
 import io
 import math
+import os
 import re
 import zipfile
 from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, replace
 
-PIPELINE_VERSION = "structure-v5-pdf-headings"
+PIPELINE_VERSION = "structure-v6-pdf-ocr-dpi"
+
+# DPI used when a PDF page is rendered for OCR. 120 keeps printed text fully
+# legible while cutting the PNG payload by roughly a third versus 150, which
+# matters because every scanned page is one request round-trip.
+OCR_RENDER_DPI = int(os.environ.get("PDF_OCR_DPI") or 120)
 
 
 @dataclass
@@ -232,9 +238,10 @@ async def parse_blocks(
                 texts = ["\n".join(line for line, _ in group) for group in groups]
                 text = "\n\n".join(texts)
                 if page_needs_ocr(text, bool(page.get_images())):
-                    if page.rect.width * page.rect.height * (150 / 72) ** 2 > 20_000_000:
+                    if page.rect.width * page.rect.height * (OCR_RENDER_DPI / 72) ** 2 > 20_000_000:
                         raise ValueError("PDF 页面渲染大小超限")
-                    png = await asyncio.to_thread(lambda page=page: page.get_pixmap(dpi=150).tobytes("png"))
+                    png = await asyncio.to_thread(
+                        lambda page=page: page.get_pixmap(dpi=OCR_RENDER_DPI).tobytes("png"))
                     text = await ocr(base64.b64encode(png).decode("ascii"))
                     if not text.strip() or page_needs_ocr(text, False):
                         # 纯图片页（如海报/大图）OCR 也提不出可靠文字：

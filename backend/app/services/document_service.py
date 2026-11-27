@@ -78,6 +78,76 @@ def document_chunk_options(document_type: str, extension: str) -> dict:
     return {"size": size, "overlap": overlap, "document_type": document_type, "extension": extension}
 
 
+def job_description_markdown(content, company_name, job_title):
+    fields = ["# 岗位描述"]
+    if company_name:
+        fields.append(f"公司名称：{company_name}")
+    if job_title:
+        fields.append(f"岗位名称：{job_title}")
+    return "\n\n".join([*fields, content]) + "\n"
+
+
+_preload_tasks: set[asyncio.Task] = set()
+
+
+def _pdf_may_need_ocr(data: bytes, pages: int = 5) -> bool:
+    """Cheap pre-check: would any of the first pages go through OCR?
+
+    Reads the text layer only — no rendering, no model call — so it costs a few
+    milliseconds. Text-layer PDFs skip the preload entirely instead of loading
+    1.2 GB of weights for nothing.
+    """
+    try:
+        import pymupdf
+
+        from app.services.document_pipeline import page_needs_ocr
+    except ImportError:
+        return True  # Cannot judge: prefer warming over a slow first page.
+    try:
+        with pymupdf.open(stream=data, filetype="pdf") as pdf:
+            for index, page in enumerate(pdf):
+                if index >= pages:
+                    break
+                if page_needs_ocr(page.get_text("text"), bool(page.get_images())):
+                    return True
+    except Exception:
+        return True
+    return False
+
+
+def _preload_ocr_if_needed(extension: str, data: bytes = b"") -> None:
+    """Start loading the local OCR model while parsing is still reading text.
+
+    Fire-and-forget on purpose: a scanned page usually arrives a few seconds
+    into parsing, by which point the broker has the weights warm. No-op for
+    non-PDF formats, for providers that do not use the local broker, and for
+    PDFs whose first pages already have a usable text layer.
+    """
+    if extension != ".pdf" or settings.OCR_PROVIDER != "local" or not settings.OCR_PRELOAD_ON_PARSE:
+        return
+    if not _pdf_may_need_ocr(data):
+        return
+    from app.services import ocr_resident
+
+    if not ocr_resident.available():
+        return
+    task = asyncio.create_task(_preload_ocr())
+    _preload_tasks.add(task)
+    task.add_done_callback(_preload_tasks.discard)
+
+
+async def _preload_ocr() -> None:
+    from app.services import ocr_resident
+
+    try:
+        await ocr_resident.warm(keep_alive=settings.OCR_RESIDENT_IDLE_SECONDS)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        # Preparation is optional; the page falls back to on-demand loading.
+        logger.info("OCR 预热未完成，识别时按需加载")
+
+
 class DocumentService:
     """文档上传和知识库入库服务。"""
 
@@ -91,17 +161,17 @@ class DocumentService:
         else:
             stem = re.sub(r'[/\\<>:"|?*]', "-", Path(filename).stem).strip(" .")[:160].strip(" .")
             filename = (stem or label) + ".md"
-        fields = []
-        if company_name:
-            fields.append(f"公司名称：{company_name}")
-        if job_title:
-            fields.append(f"岗位名称：{job_title}")
-        text = "# 岗位描述\n\n" + ("\n\n".join(fields) + "\n\n" if fields else "") + content + "\n"
+        return await self.upload_markdown(
+            session=session, owner_id=owner_id, filename=filename,
+            text=job_description_markdown(content, company_name, job_title), document_type="job_description",
+        )
+
+    async def upload_markdown(self, *, session, owner_id, filename, text, document_type):
         file = UploadFile(filename=filename, file=io.BytesIO(text.encode("utf-8")),
                           headers=Headers({"content-type": "text/markdown; charset=utf-8"}))
         try:
             return await self.upload_document(session=session, owner_id=owner_id, file=file,
-                                              document_type="job_description")
+                                              document_type=document_type)
         finally:
             await file.close()
 
@@ -210,9 +280,6 @@ class DocumentService:
             renamed = original_filename is not None and bool(re.fullmatch(r"tmp_[0-9a-fA-F]+\.[^.]+", existing_doc.filename))
             if renamed:
                 existing_doc.filename = filename
-            if settings.KNOWLEDGE_PROVIDER in ("subscription", "credits"):
-                await self._queue_index(session, owner_id, existing_doc.id)
-            if renamed or settings.KNOWLEDGE_PROVIDER in ("subscription", "credits"):
                 await session.commit()
             # 内容哈希相同：直接复用既有记录，0 Token 消耗、0 重复入库。
             return existing_doc, True
@@ -312,9 +379,8 @@ class DocumentService:
         data = await minio_service.download(document.minio_object_key)
         if not data or len(data) > settings.max_upload_size_bytes:
             raise ValueError("原文件为空或超过大小限制，请重新上传")
-        if settings.KNOWLEDGE_PROVIDER == "milvus":
-            await milvus_service.delete_document(str(document_id))
-            await bm25_service.delete_document(str(document_id))
+        await milvus_service.delete_document(str(document_id))
+        await bm25_service.delete_document(str(document_id))
         await session.execute(delete(DocumentSearchIndex).where(DocumentSearchIndex.document_id == document_id))
         document.status = "processing"
         document.error_message = None
@@ -325,6 +391,8 @@ class DocumentService:
         document_type = document.document_type
         extension = Path(document.filename).suffix.lower()
         try:
+            _preload_ocr_if_needed(extension, data)
+
             async def ocr(*args, **kwargs):
                 if progress:
                     await progress("ocr")
@@ -359,7 +427,7 @@ class DocumentService:
                 raise ValueError("文档切块结果为空")
 
             inserted_count = len(chunks)
-            if settings.KNOWLEDGE_PROVIDER == "milvus" and not settings.DOCUMENT_QUEUE_ENABLED:
+            if not settings.DOCUMENT_QUEUE_ENABLED:
                 vectors = await embed_chunks(chunks)
                 inserted_count = await milvus_service.insert(
                     document_id=str(document_id), owner_id=str(owner_id),
@@ -384,10 +452,10 @@ class DocumentService:
             document.chunk_count = inserted_count
             document.error_message = None
 
-            if settings.KNOWLEDGE_PROVIDER in ("subscription", "credits") or settings.DOCUMENT_QUEUE_ENABLED:
+            if settings.DOCUMENT_QUEUE_ENABLED:
                 await session.flush()
                 await self._queue_index(session, owner_id, document_id)
-                state = await session.get(DocumentSearchIndex, document_id) if settings.DOCUMENT_QUEUE_ENABLED else None
+                state = await session.get(DocumentSearchIndex, document_id)
                 if state is not None and state.status == "pending":
                     document.processing_stage = "indexing"
 
@@ -419,12 +487,11 @@ class DocumentService:
                 await session.commit()
 
             # 清理可能已经写入的部分向量。
-            if settings.KNOWLEDGE_PROVIDER == "milvus":
-                try:
-                    await milvus_service.delete_document(str(document_id))
-                    await bm25_service.delete_document(str(document_id))
-                except Exception as cleanup_error:
-                    logger.warning("文档索引清理失败（%s）", type(cleanup_error).__name__)
+            try:
+                await milvus_service.delete_document(str(document_id))
+                await bm25_service.delete_document(str(document_id))
+            except Exception as cleanup_error:
+                logger.warning("文档索引清理失败（%s）", type(cleanup_error).__name__)
 
             if not isinstance(exc, Exception):
                 raise
@@ -498,10 +565,8 @@ class DocumentService:
 
     async def _queue_index(self, session, owner_id, document_id):
         from app.services.knowledge_index import knowledge_index_service
-        from app.services.knowledge_service import knowledge_service
 
-        if await knowledge_service.provider(session, owner_id) == "milvus":
-            await knowledge_index_service.enqueue_owner(session, owner_id, document_id=document_id)
+        await knowledge_index_service.enqueue_owner(session, owner_id, document_id=document_id)
 
     async def list_documents(
             self,
@@ -540,8 +605,7 @@ class DocumentService:
         # No storage or model call may happen before this transaction commits.
         # The outbox intentionally has no FK to documents: deleting a document
         # cascades its parse/index/work rows but must not discard cleanup work.
-        indexed = await session.get(DocumentSearchIndex, document_id)
-        collection = milvus_service.collection if indexed is not None or settings.KNOWLEDGE_PROVIDER == "milvus" else None
+        collection = milvus_service.collection
         session.add(DocumentDeletion(document_id=document_id, owner_id=owner_id,
             object_key=document.minio_object_key, bucket=minio_service.bucket,
             vector_collection=collection, status="pending"))

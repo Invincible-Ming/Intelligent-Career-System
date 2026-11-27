@@ -67,7 +67,13 @@ async def unload_reranker(client):
 
 
 async def prepare_runtime(kind, *, recovering=False):
+    from app.services import asr_resident
+
     async with asyncio.timeout(settings.LOCAL_INFERENCE_HANDOFF_TIMEOUT):
+        # ASR and TTS both keep a resident model; only the other kinds reclaim
+        # that memory. Retrieval models are still handed off as before.
+        if kind not in ('asr', 'tts') or recovering:
+            await asr_resident.unload()
         async with httpx.AsyncClient(trust_env=False, timeout=settings.LOCAL_INFERENCE_HANDOFF_TIMEOUT) as client:
             # Default to one resident model on 8 GB hosts. Larger-memory hosts
             # may opt into keeping both retrieval models warm between searches.
@@ -82,7 +88,10 @@ async def recover_runtime(kind):
     """On timeout/disconnect, confirm the active HTTP model stopped before reuse."""
     async with asyncio.timeout(settings.LOCAL_INFERENCE_HANDOFF_TIMEOUT):
         async with httpx.AsyncClient(trust_env=False, timeout=settings.LOCAL_INFERENCE_HANDOFF_TIMEOUT) as client:
-            if kind == 'embedding':
+            if kind == 'asr':
+                from app.services import asr_resident
+                await asr_resident.unload()
+            elif kind == 'embedding':
                 await unload_embedding(client)
             elif kind == 'rerank':
                 await unload_reranker(client)

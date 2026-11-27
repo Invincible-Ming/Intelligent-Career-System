@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sys
 import time
 import uuid
@@ -54,6 +55,27 @@ def current_request_id() -> str:
     return request_id_var.get()
 
 
+def redact_url_query(value: str) -> str:
+    # Omit the entire query, including unknown future credential names. Uvicorn
+    # uses separate handlers for HTTP access and WebSocket handshake messages.
+    return re.sub(r"\?[^\s\"']*", "?[redacted]", value)
+
+
+class CredentialLogFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.msg = redact_url_query(str(record.msg))
+        if isinstance(record.args, tuple):
+            record.args = tuple(redact_url_query(v) if isinstance(v, str) else v for v in record.args)
+        elif isinstance(record.args, dict):
+            record.args = {k: redact_url_query(v) if isinstance(v, str) else v for k, v in record.args.items()}
+        if record.exc_info:
+            record.exc_text = redact_url_query(logging.Formatter().formatException(record.exc_info))
+            record.exc_info = None
+        if record.stack_info:
+            record.stack_info = redact_url_query(record.stack_info)
+        return True
+
+
 class RequestIdFilter(logging.Filter):
     """给每条日志补上链路 ID 与操作者。"""
 
@@ -84,6 +106,8 @@ class JsonFormatter(logging.Formatter):
 
         if record.exc_info:
             payload["exc"] = self.formatException(record.exc_info)
+        elif record.exc_text:
+            payload["exc"] = record.exc_text
 
         return json.dumps(payload, ensure_ascii=False)
 
@@ -107,12 +131,17 @@ def configure_logging(*, level: str = "INFO", json_output: bool = False) -> None
     幂等：重复调用不会叠加 handler。
     """
 
+    for name in ("uvicorn", "uvicorn.access", "uvicorn.error", "uvicorn.asgi"):
+        target = logging.getLogger(name)
+        if not any(isinstance(f, CredentialLogFilter) for f in target.filters):
+            target.addFilter(CredentialLogFilter())
     root = logging.getLogger()
     for handler in list(root.handlers):
         root.removeHandler(handler)
 
     handler = logging.StreamHandler(sys.stdout)
     handler.addFilter(RequestIdFilter())
+    handler.addFilter(CredentialLogFilter())
 
     if json_output:
         handler.setFormatter(JsonFormatter())

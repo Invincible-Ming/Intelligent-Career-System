@@ -42,8 +42,9 @@ from app.evaluation.checkpoint import EvaluationCheckpoint, fingerprint
 from app.evaluation.config import ExperimentConfig
 from app.evaluation.llm import evaluation_llm
 from app.evaluation.metrics import RAGAS_VERSION, ragas_metrics
+from app.evaluation.reproducibility import local_model_artifacts, runtime_snapshot
 from app.evaluation.runner import EvaluationRunner
-from app.evaluation.scope import EvaluationScope, _validate_chunk_layout
+from app.evaluation.scope import EvaluationScope, _validate_chunk_layout, document_snapshot, parse_revision
 from app.services.bailian import bailian_service
 from app.services.bm25_service import bm25_service
 from app.services.knowledge_index import knowledge_index_service
@@ -78,6 +79,9 @@ async def run(args):
                                      parsed.chunking_config)], config)
             expected = Counter(chunk["content"] for chunk in parsed.chunks)
             filename = document.filename
+            marker = await session.scalar(select(parse_revision()).where(DocumentParse.document_id == document.id))
+            corpus_snapshot = document_snapshot((document.id, parsed.pipeline_version, parsed.blocks, parsed.chunks,
+                parsed.chunking_config, index.status, index.signature, document.file_hash, marker, index.updated_at))
 
         source = Path(config.test_dataset_path).resolve()
         dataset = json.loads(source.read_text(encoding="utf-8"))
@@ -97,6 +101,7 @@ async def run(args):
             raise ValueError("向量库与当前解析分块不一致，请先重新准备该文件索引")
         await bm25_service.rebuild(rows)
         manifest = {
+            'runtime': runtime_snapshot(), 'local_artifacts': await local_model_artifacts(),
             "owner_id": str(args.owner_id), "document_id": str(args.document_id),
             "corpus": fingerprint(sorted(rows, key=lambda row: row["chunk_id"])),
             "source_dataset_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
@@ -104,8 +109,12 @@ async def run(args):
             "provider": evaluation_llm.provider, "model": evaluation_llm.model,
             "endpoint": fingerprint(settings.MIMO_BASE_URL if evaluation_llm.provider == "mimo"
                                     else settings.BAILIAN_BASE_URL),
-            "embedding": [settings.BAILIAN_EMBEDDING_MODEL, settings.EMBEDDING_DIMENSION],
-            "reranker": [settings.RERANKER_MODEL, settings.RERANKER_MAX_LENGTH],
+            "embedding": [settings.EMBEDDING_PROVIDER,
+                settings.OLLAMA_EMBEDDING_MODEL if settings.EMBEDDING_PROVIDER == 'ollama' else settings.BAILIAN_EMBEDDING_MODEL,
+                settings.EMBEDDING_DIMENSION],
+            "reranker": [settings.RERANKER_PROVIDER,
+                settings.QWEN_RERANK_MODEL if settings.RERANKER_PROVIDER == 'qwen' else settings.RERANKER_MODEL,
+                settings.RERANKER_MAX_LENGTH],
             "prompts": PROMPT_VERSIONS, "ragas": RAGAS_VERSION,
             "output_caps": [settings.MODEL_MAX_OUTPUT_TOKENS, settings.EVALUATION_METRIC_MAX_OUTPUT_TOKENS],
             "implementation": {name: hashlib.sha256((BACKEND / name).read_bytes()).hexdigest()
@@ -127,7 +136,8 @@ async def run(args):
         sample.write_text(json.dumps({**dataset, "test_cases": selected}, ensure_ascii=False, indent=2), encoding="utf-8")
         config.test_dataset_path = str(sample)
         config.max_concurrency = args.concurrency
-        scope = EvaluationScope(str(args.owner_id), (str(args.document_id),))
+        scope = EvaluationScope(str(args.owner_id), (str(args.document_id),),
+            corpus_documents=(corpus_snapshot,), dataset_sha256=hashlib.sha256(sample.read_bytes()).hexdigest())
         checkpoint = EvaluationCheckpoint(output / "progress.json", manifest, resume=args.resume)
         runner = EvaluationRunner(config, owner_id=str(args.owner_id), scope=scope, checkpoint=checkpoint)
         (output / "config.json").write_text(config.model_dump_json(indent=2), encoding="utf-8")

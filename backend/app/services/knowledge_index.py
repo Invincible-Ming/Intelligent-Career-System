@@ -1,4 +1,4 @@
-"""PostgreSQL-backed subscription indexing queue with bounded, restartable workers."""
+"""PostgreSQL-backed retrieval indexing queue with bounded, restartable workers."""
 from __future__ import annotations
 
 import asyncio
@@ -10,7 +10,7 @@ import weakref
 from datetime import UTC, datetime
 
 import anyio
-from sqlalchemy import case, exists, func, or_, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 
 from app.core.config import settings
@@ -22,14 +22,12 @@ from app.core.models import (
     DocumentParse,
     DocumentSearchIndex,
     User,
-    UserKnowledgePreference,
-    UserSubscription,
 )
 from app.services.bailian import bailian_service
 from app.services.bm25_service import bm25_service
 from app.services.credits import InsufficientCredits, billing_scope
 from app.services.document_access import public_document_clause
-from app.services.knowledge_policy import PAID_PLANS
+from app.services.document_projection import chunk_contents
 from app.services.milvus_service import milvus_service
 
 logger = logging.getLogger(__name__)
@@ -41,18 +39,7 @@ class KnowledgeIndexUnavailable(RuntimeError):
 
 
 def eligible_account():
-    if settings.KNOWLEDGE_PROVIDER == "milvus":
-        return User.is_active.is_(True)
-    if settings.KNOWLEDGE_PROVIDER == "credits":
-        selected = exists(select(UserKnowledgePreference.user_id).where(
-            UserKnowledgePreference.user_id == User.id, UserKnowledgePreference.provider == "milvus",
-        ))
-        return User.is_active.is_(True) & selected
-    subscribed = exists(select(UserSubscription.user_id).where(
-        UserSubscription.user_id == User.id, UserSubscription.plan.in_(PAID_PLANS),
-        UserSubscription.expires_at > func.now(),
-    ))
-    return User.is_active.is_(True) & subscribed
+    return User.is_active.is_(True)
 
 
 class KnowledgeIndexService:
@@ -63,13 +50,12 @@ class KnowledgeIndexService:
     def signature(self):
         from app.services.local_models import embedding_identity
         # Immutable document IDs identify the persisted chunks. Model/collection changes invalidate indexes.
+        # Keep the historical salt prefix so existing document_search_indexes rows remain valid.
         config = ["subscription-index-v1", *embedding_identity(),
                   settings.EMBEDDING_DIMENSION, milvus_service.collection]
         return hashlib.sha256(json.dumps(config).encode()).hexdigest()
 
     async def enqueue_owner(self, session, owner_id, *, retry_failed=False, document_id=None):
-        if settings.KNOWLEDGE_PROVIDER not in ("milvus", "subscription", "credits"):
-            return 0
         signature = self.signature()
         conditions = [DocumentSearchIndex.document_id.is_(None), DocumentSearchIndex.signature != signature]
         if retry_failed:
@@ -189,14 +175,14 @@ class KnowledgeIndexService:
         async with self._owner_lock(PUBLIC_BM25_SCOPE):
             if self._bm25_versions.get(PUBLIC_BM25_SCOPE) != public_version:
                 contents = (await session.execute(select(
-                    Document.id, Document.document_type, DocumentParse.chunks,
+                    Document.id, Document.document_type, chunk_contents(),
                 ).join(DocumentParse, DocumentParse.document_id == Document.id).where(
                     Document.id.in_(public_ids), public_document_clause(),
                 ))).all() if public_ids else []
                 if public_ids or PUBLIC_BM25_SCOPE in self._bm25_versions:
                     await bm25_service.replace_owner(PUBLIC_BM25_SCOPE, [
                         {'document_id': str(identifier), 'document_type': kind,
-                         'chunks': [chunk['content'] for chunk in chunks]} for identifier, kind, chunks in contents
+                         'chunks': chunks} for identifier, kind, chunks in contents
                     ])
                 self._bm25_versions[PUBLIC_BM25_SCOPE] = public_version
         rows = [row for row in rows if row[0] not in public_ids]
@@ -207,13 +193,13 @@ class KnowledgeIndexService:
                 # Only load chunk bodies when the lightweight index version actually changed.
                 ids = [identifier for identifier, _, _ in rows]
                 contents = (await session.execute(select(
-                    Document.id, Document.document_type, DocumentParse.chunks,
+                    Document.id, Document.document_type, chunk_contents(),
                 ).join(DocumentParse, DocumentParse.document_id == Document.id).where(
                     Document.owner_id == owner_id, Document.id.in_(ids), Document.status == "ready",
                 ))).all() if ids else []
                 await bm25_service.replace_owner(str(owner_id), [
                     {"document_id": str(identifier), "document_type": kind,
-                     "chunks": [chunk["content"] for chunk in chunks]} for identifier, kind, chunks in contents
+                     "chunks": chunks} for identifier, kind, chunks in contents
                 ])
                 self._bm25_versions[str(owner_id)] = version
         return allowed_ids
@@ -221,7 +207,7 @@ class KnowledgeIndexService:
     async def process_one(self, document_id=None, before_commit=None):
         async with AsyncSessionLocal() as session:
             # Locks are held through the bounded job. A crash rolls back to pending; another worker skips it meanwhile.
-            query = select(Document, DocumentParse, DocumentSearchIndex).join(
+            query = select(Document, chunk_contents(), DocumentSearchIndex).join(
                 DocumentParse, DocumentParse.document_id == Document.id,
             ).join(DocumentSearchIndex, DocumentSearchIndex.document_id == Document.id).join(
                 User, User.id == Document.owner_id,
@@ -234,7 +220,7 @@ class KnowledgeIndexService:
                 .with_for_update(of=(DocumentSearchIndex, Document), skip_locked=True))).first()
             if row is None:
                 return False
-            document, parsed, state = row
+            document, chunks, state = row
             token = invocation_budget.set(InvocationBudget(
                 time.monotonic() + settings.KNOWLEDGE_INDEX_TIMEOUT, settings.KNOWLEDGE_INDEX_MAX_CALLS,
             ))
@@ -243,7 +229,6 @@ class KnowledgeIndexService:
             try:
                 with billing_scope(document.owner_id, "knowledge_index"), anyio.fail_after(settings.KNOWLEDGE_INDEX_TIMEOUT):
                     await milvus_service.initialize()
-                    chunks = [chunk["content"] for chunk in parsed.chunks]
                     if not chunks or not all(isinstance(chunk, str) and chunk.strip() for chunk in chunks):
                         raise ValueError("missing chunks")
                     vectors = []

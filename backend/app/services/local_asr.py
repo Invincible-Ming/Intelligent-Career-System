@@ -1,7 +1,7 @@
-"""Bounded WAV-only speech recognition in a short-lived, credential-free process.
+"""Bounded WAV-only speech recognition in a credential-free local process.
 
-ASR, TTS, embedding and reranking share one FIFO and inference lease.
-Resident HTTP models are unloaded before this short-lived MLX process starts.
+ASR, TTS, embedding and reranking share one FIFO and inference lease. The local
+broker can retain prepared weights; without it the original one-shot path works.
 """
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ import anyio
 from fastapi import HTTPException
 
 from app.core.config import settings
+from app.services import asr_resident
 from app.services.local_inference import LOCAL_MLX_LEASE as LOCAL_MLX_LEASE
 from app.services.local_inference import LocalInferenceBusy, local_inference
 
@@ -54,11 +55,21 @@ async def transcribe(data):
         raise HTTPException(503, "本地语音识别尚未配置，可以先用文字回答")
     try:
         async with local_inference('asr', execution_seconds=settings.ASR_TIMEOUT):
+            if asr_resident.available():
+                result = await asr_resident.transcribe(data)
+                text = str(result.get('text', '')).strip()
+                if not text or len(text) > 6000:
+                    raise HTTPException(422, '没有识别到有效语音，请重录或使用文字回答')
+                return {'text': text, 'audio_seconds': round(duration, 2), 'provider': 'local_mlx',
+                        'model_reused': bool(result.get('reused'))}
+            await asr_resident.unload()
             return await _transcribe(data, duration)
     except LocalInferenceBusy as exc:
         raise HTTPException(429, str(exc), headers={"Retry-After": "5"}) from None
     except TimeoutError:
         raise HTTPException(504, "本地语音识别超时，请缩短录音后重试") from None
+    except asr_resident.ResidentUnavailable:
+        raise HTTPException(503, '本地语音识别服务未完成处理，请稍后重试') from None
 
 
 async def _transcribe(data, duration):

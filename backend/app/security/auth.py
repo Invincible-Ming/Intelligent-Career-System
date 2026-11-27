@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import hmac
 import secrets
+import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
@@ -63,6 +64,10 @@ def rate_limit_message(key, ceiling, remaining):
         return "系统今日的生成、上传或检索次数已达到上限，请在配额重置后重试"
     if category in ("auth-ip", "login-name"):
         return f"登录或注册尝试过于频繁，请在 {remaining} 秒后重试"
+    if category == "registration-ip-day":
+        return f"该网络今日注册数量已达上限（{ceiling} 个），请明日再试或联系管理员"
+    if category == "registration-global-day":
+        return "今日注册名额已用完，请明日再试或联系管理员"
     return f"请求过于频繁，请在 {remaining} 秒后重试"
 
 
@@ -90,6 +95,31 @@ async def anonymous_auth_limit(request: Request):
     address = request.client.host if request.client else "unknown"
     key = hashlib.sha256(address.encode()).hexdigest()
     await consume_limits([(f"auth-ip:{key}", 60, settings.AUTH_REQUESTS_PER_MINUTE)])
+
+
+async def registration_limit(request: Request):
+    if not settings.AUTH_REGISTRATION_ENABLED:
+        raise HTTPException(403, "当前未开放注册")
+    address = request.client.host if request.client else "unknown"
+    key = hashlib.sha256(address.encode()).hexdigest()
+    # Read-only on purpose: failed signups (name taken, weak password…) must not
+    # burn the daily quota. The counters are consumed after a successful commit.
+    now = datetime.now(UTC)
+    checks = [
+        (f"registration-ip-day:{key}", 86400, settings.AUTH_REGISTRATIONS_PER_IP_DAY),
+        ("registration-global-day", 86400, settings.AUTH_REGISTRATIONS_PER_DAY),
+    ]
+    async with AsyncSessionLocal() as session:
+        for full_key, seconds, ceiling in checks:
+            timestamp = int(now.timestamp())
+            start = datetime.fromtimestamp(timestamp - timestamp % seconds, UTC)
+            count = (await session.scalar(select(RateLimitBucket.count).where(
+                RateLimitBucket.key == full_key, RateLimitBucket.window_start == start)))
+            if count is not None and count >= ceiling:
+                remaining = seconds - timestamp % seconds
+                raise HTTPException(429, rate_limit_message(full_key, ceiling, remaining),
+                                    headers={"Retry-After": str(remaining)})
+    request.state.registration_key = key
 
 
 async def get_current_user(request: Request,
@@ -142,7 +172,15 @@ async def operation_user(request: Request, user: Annotated[User, Depends(get_cur
             await session.commit()
             lease_id = lease.id
     try:
-        with billing_scope(user.id, request.url.path):
+        parts = request.url.path.strip('/').split('/')
+        execution = None
+        if len(parts) >= 3 and parts[1] in ('interview-sessions', 'documents', 'runs'):
+            try:
+                identifier = uuid.UUID(parts[2])
+                execution = {'interview-sessions': 'practice', 'documents': 'document', 'runs': 'run'}[parts[1]] + ':' + str(identifier)
+            except ValueError:
+                pass
+        with billing_scope(user.id, request.url.path, execution_id=execution):
             yield user
     finally:
         if lease_id:

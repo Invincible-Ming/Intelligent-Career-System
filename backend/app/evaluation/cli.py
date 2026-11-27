@@ -18,7 +18,7 @@ import asyncio
 import sys
 import uuid
 
-from app.core.database import close_database
+from app.core.database import AsyncSessionLocal, close_database
 from app.evaluation.config import (
     EvaluationConfig,
     ExperimentConfig,
@@ -29,7 +29,8 @@ from app.evaluation.llm import evaluation_llm
 from app.evaluation.metrics import ragas_metrics
 from app.evaluation.runner import EvaluationRunner
 from app.services.bailian import bailian_service
-from app.services.bm25_service import bm25_service
+from app.services.chat_prefetch import chat_retrieval_profile
+from app.services.knowledge_index import knowledge_index_service
 from app.services.local_models import close_local_models
 from app.services.milvus_service import milvus_service
 from app.services.redis_pool import close_pool
@@ -63,95 +64,22 @@ def create_quick_experiment() -> ExperimentConfig:
 
 
 def create_full_experiment() -> ExperimentConfig:
-    """创建完整评测实验配置（多配置对比）。"""
-
-    baseline = EvaluationConfig(
-        name="baseline",
-        search=SearchConfig(
-            top_k=5,
-            search_mode="hybrid",
-            chunk_size=800,
-            chunk_overlap=100,
-            enable_reranker=True,
-        ),
-        reflection=ReflectionConfig(
-            enable_reflection=False,
-        ),
-    )
-
-    variants = [
-        # Top-K 对比
-        EvaluationConfig(
-            name="top_k_10",
-            search=SearchConfig(
-                top_k=10,
-                reranker_top_k=10,
-                search_mode="hybrid",
-                chunk_size=800,
-                chunk_overlap=100,
-                enable_reranker=True,
-            ),
-            reflection=ReflectionConfig(
-                enable_reflection=False,
-            ),
-        ),
-        # 检索模式对比
-        EvaluationConfig(
-            name="dense_only",
-            search=SearchConfig(
-                top_k=5,
-                search_mode="dense",
-                chunk_size=800,
-                chunk_overlap=100,
-                enable_reranker=False,
-            ),
-            reflection=ReflectionConfig(
-                enable_reflection=False,
-            ),
-        ),
-        EvaluationConfig(
-            name="bm25_only",
-            search=SearchConfig(
-                top_k=5,
-                search_mode="bm25",
-                chunk_size=800,
-                chunk_overlap=100,
-                enable_reranker=False,
-            ),
-            reflection=ReflectionConfig(
-                enable_reflection=False,
-            ),
-        ),
-        EvaluationConfig(
-            name="without_reranker",
-            search=SearchConfig(enable_reranker=False),
-        ),
-        # Reflection 对比
-        EvaluationConfig(
-            name="with_reflection",
-            search=SearchConfig(
-                top_k=5,
-                search_mode="hybrid",
-                chunk_size=800,
-                chunk_overlap=100,
-                enable_reranker=True,
-            ),
-            reflection=ReflectionConfig(
-                enable_reflection=True,
-                max_iterations=2,
-            ),
-        ),
-    ]
-
+    """Four component groups with one current RAG reference policy."""
+    policy = chat_retrieval_profile()
+    final_k = min(policy['top_k'], policy['reranker_top_k'])
+    common = {**policy, 'top_k': final_k, 'reranker_top_k': final_k,
+              'rerank_min_score': None, 'rerank_keep_ratio': 0}
+    groups = [EvaluationConfig(name=name, search=SearchConfig(**{
+        **common, 'search_mode': mode, 'enable_reranker': rerank}),
+        reflection=ReflectionConfig(enable_reflection=False))
+        for name, mode, rerank in [('bm25', 'bm25', False), ('dense', 'dense', False),
+            ('hybrid', 'hybrid', False), ('hybrid_rerank', 'hybrid', True)]]
     return ExperimentConfig(
-        experiment_name="full_ab_test",
-        baseline=baseline,
-        variants=variants,
-        test_dataset_path="app/evaluation/test_dataset_30.json",
-        max_concurrency=5,
-        timeout_seconds=120,
+        experiment_name='full_ab_test', design='retrieval_ablation',
+        baseline=groups[0], variants=groups[1:],
+        test_dataset_path='app/evaluation/test_dataset_30.json',
+        max_concurrency=5, timeout_seconds=120,
     )
-
 
 async def run_evaluation(
         experiment_config: ExperimentConfig,
@@ -169,10 +97,12 @@ async def run_evaluation(
     try:
         ragas_metrics.ensure_available()
         # CLI runs in its own process, outside FastAPI's startup lifecycle.
-        # Populate only this owner's BM25 corpus before evaluating it.
+        # Match the Web's current owner/public BM25 snapshot. The experiment's
+        # immutable allowlist still restricts every retrieval to its own scope.
         await milvus_service.initialize()
-        rows = await milvus_service.list_chunks(owner_id=runner.owner_id)
-        await bm25_service.rebuild(rows)
+        async with AsyncSessionLocal() as session:
+            await knowledge_index_service.prepare_search(session, uuid.UUID(runner.owner_id),
+                require_complete=experiment_config.document_scope == 'owner')
         report_data = await runner.run()
 
         # 生成 HTML 报告

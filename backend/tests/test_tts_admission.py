@@ -4,10 +4,14 @@ Run explicitly: RUN_TTS_DB_TESTS=1 python -m pytest tests/test_tts_admission.py 
 Never creates accounts or leases in the application's public schema.
 """
 import asyncio
+import base64
+import io
+import json
 import os
 import uuid
 import wave
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -139,6 +143,49 @@ async def test_speech_api_requires_valid_owned_ticket_and_active_owner(db, monke
     assert await lease_counts(db) == (0, 0)
 
 
+async def test_voice_preview_uses_admission_and_only_accepts_a_preset(db, monkeypatch):
+    who = await owner(db)
+    app = FastAPI()
+    app.include_router(api.router, prefix="/api")
+    monkeypatch.setattr(tts, "provider", lambda: "qwen")
+    calls = []
+
+    async def fake_audio(text, voice):
+        assert await lease_counts(db) == (1, 1)
+        calls.append((text, voice))
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as audio:
+            audio.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+            audio.writeframes(b"\x01\x00" * 100)
+        return buffer.getvalue()
+
+    async def fake_stream(text, voice):
+        yield await fake_audio(text, voice)
+
+    def unexpected_asr_prewarm(_):
+        pytest.fail("Voice preview must not prepare the microphone transcription model")
+
+    monkeypatch.setattr(tts, "synthesize", fake_audio)
+    monkeypatch.setattr(tts, "stream", fake_stream)
+    monkeypatch.setattr(api.asr_resident, "prepare_after_tts", unexpected_asr_prewarm)
+    path = "/api/interview-sessions/voice-preview"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        assert (await client.post(path, json={"voice": "vivian"})).status_code == 401
+        app.dependency_overrides[auth.operation_user] = lambda: SimpleNamespace(id=who)
+        assert (await client.post(path, json={"voice": "unknown"})).status_code == 422
+        assert (await client.post(path, json={"voice": "serena", "text": "arbitrary"})).status_code == 422
+        response = await client.post(path, json={"voice": "serena"})
+        assert response.status_code == 200
+        assert response.headers["content-type"] == "audio/wav"
+        assert response.content.startswith(b"RIFF")
+        response = await client.post(path, json={"voice": "vivian"}, headers={"Accept": "application/x-ndjson"})
+        assert response.status_code == 200
+        assert [json.loads(line)["type"] for line in response.text.splitlines()] == ["start", "audio", "done"]
+    assert [voice for _, voice in calls] == ["serena", "vivian"]
+    assert calls[0][0] == calls[1][0]
+    assert await lease_counts(db) == (0, 0)
+
+
 @pytest.mark.parametrize("low_memory", [True, False])
 async def test_native_worker_receives_memory_mode_and_returns_valid_wav(db, monkeypatch, low_memory):
     monkeypatch.setattr(settings, "QWEN_TTS_LOW_MEMORY", low_memory)
@@ -205,4 +252,97 @@ async def test_native_worker_interruption_reaps_child_and_releases_lease(db, mon
     with pytest.raises(asyncio.CancelledError if interruption == "cancel" else qwen_tts.QwenTtsError):
         await task
     assert process.returncode == -9 and process.reaped
+    assert await lease_counts(db) == (0, 0)
+
+
+async def test_stream_route_keeps_admission_and_checks_ticket_before_streaming(db, monkeypatch):
+    who, practice = await owner(db), uuid.uuid4()
+    async with db() as session:
+        session.add(MockInterviewSession(id=practice, owner_id=who, title='测试',
+                                        questions=[], turns=[], status='active', version=0))
+        await session.commit()
+    app = FastAPI()
+    app.include_router(api.router, prefix='/api')
+    monkeypatch.setattr(tts, 'provider', lambda: 'qwen')
+    observations = []
+    buffer = io.BytesIO()
+    with wave.open(buffer, 'wb') as wavefile:
+        wavefile.setnchannels(1)
+        wavefile.setsampwidth(2)
+        wavefile.setframerate(24000)
+        wavefile.writeframes(b'\0\0' * 24)
+
+    async def chunks(*_):
+        observations.append(await lease_counts(db))
+        yield buffer.getvalue()
+
+    monkeypatch.setattr(tts, 'stream', chunks)
+    ticket = tts.issue_ticket(user_id=who, session_id=practice, text='题目', voice='uncle_fu')
+    url = f'/api/interview-sessions/{practice}/speech?ticket={ticket}'
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+        response = await client.post(url, headers={'accept': 'application/x-ndjson'}, json={'text': '题目'})
+        assert response.status_code == 200
+        assert response.headers['x-accel-buffering'] == 'no'
+        assert [json.loads(line)['type'] for line in response.text.splitlines()] == ['start', 'audio', 'done']
+        assert observations == [(1, 1)]
+        assert await lease_counts(db) == (0, 0)
+        response = await client.post(url, headers={'accept': 'application/x-ndjson;version=2'}, json={'text': '题目'})
+        events = [json.loads(line) for line in response.text.splitlines()]
+        assert events[0]['version'] == 2
+        assert events[1]['seq'] == 0 and events[1]['offset'] == 0
+        assert events[-1] == {'type': 'done', 'chunks': 1, 'samples': 24}
+        assert observations == [(1, 1), (1, 1)]
+        assert await lease_counts(db) == (0, 0)
+        response = await client.post(url, headers={'accept': 'application/x-ndjson'}, json={'text': '偷换题目'})
+        assert response.status_code == 401
+        # Admission rejects before HTTP 200 streaming headers are sent.
+        async with tts_admission.speech_admission(who), tts_admission.speech_admission(who):
+            response = await client.post(url, headers={'accept': 'application/x-ndjson'}, json={'text': '题目'})
+            assert response.status_code == 429
+    assert await lease_counts(db) == (0, 0)
+
+
+async def test_worker_stream_chunk_is_delivered_before_process_exit(db, monkeypatch):
+    entered, release = asyncio.Event(), asyncio.Event()
+    observed = []
+    buffer = io.BytesIO()
+    with wave.open(buffer, 'wb') as output:
+        output.setnchannels(1)
+        output.setsampwidth(2)
+        output.setframerate(24000)
+        output.writeframes(b'\0\0' * 24)
+    audio = buffer.getvalue()
+
+    class Process:
+        returncode = None
+        stdout = asyncio.StreamReader()
+
+        async def wait(self):
+            await release.wait()
+            self.returncode = 0
+
+        def kill(self):
+            self.returncode = -9
+            release.set()
+
+    process = Process()
+
+    async def launch(*command, **kwargs):
+        assert '--stream-events' in command
+        await asyncio.to_thread(Path(command[command.index('--output') + 1]).write_bytes, audio)
+        process.stdout.feed_data((json.dumps({'type': 'audio', 'sample_rate': 24000,
+            'pcm': base64.b64encode(b'\0\0' * 24).decode()}) + '\n').encode())
+        process.stdout.feed_eof()
+        return process
+
+    async def on_chunk(chunk):
+        observed.append(chunk)
+        entered.set()
+
+    monkeypatch.setattr(qwen_tts.asyncio, 'create_subprocess_exec', launch)
+    task = asyncio.create_task(qwen_tts.synthesize_local('题目', 'uncle_fu', on_chunk=on_chunk))
+    await asyncio.wait_for(entered.wait(), 5)
+    assert observed == [audio] and not task.done()
+    release.set()
+    assert await task == audio
     assert await lease_counts(db) == (0, 0)

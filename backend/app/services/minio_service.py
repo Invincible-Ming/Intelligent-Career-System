@@ -9,12 +9,20 @@ from __future__ import annotations
 import asyncio
 import io
 import re
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 from minio import Minio
 from minio.error import S3Error
 
 from app.core.config import settings
+
+
+def _close_minio_response(response) -> None:
+    try:
+        response.close()
+    finally:
+        response.release_conn()
 
 
 class MinioService:
@@ -111,8 +119,35 @@ class MinioService:
         try:
             return response.read()
         finally:
-            response.close()
-            response.release_conn()
+            _close_minio_response(response)
+
+    async def open_stream(
+            self,
+            object_key: str,
+            *,
+            chunk_size: int = 65536,
+    ) -> tuple[AsyncIterator[bytes], int | None]:
+        """Open a chunked download stream and verify object readability before headers flush."""
+        import anyio
+
+        response = await asyncio.to_thread(self.client.get_object, self.bucket, object_key)
+        raw_length = None
+        if hasattr(response, "headers") and response.headers is not None:
+            raw_length = response.headers.get("Content-Length") or response.headers.get("content-length")
+        content_length = int(raw_length) if raw_length and str(raw_length).isdigit() else None
+
+        async def _chunks() -> AsyncIterator[bytes]:
+            try:
+                while True:
+                    chunk = await asyncio.to_thread(response.read, chunk_size)
+                    if not chunk:
+                        break
+                    yield chunk
+            finally:
+                with anyio.CancelScope(shield=True):
+                    await asyncio.to_thread(_close_minio_response, response)
+
+        return _chunks(), content_length
 
     async def delete(
             self,

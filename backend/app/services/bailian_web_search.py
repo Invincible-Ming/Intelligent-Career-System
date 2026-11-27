@@ -54,7 +54,7 @@ async def native_search(query, count=5):
     try:
         stream = await bailian_service.chat_client.responses.create(
             model=settings.BAILIAN_CHAT_MODEL, input=messages, tools=[{'type': 'web_search'}],
-            max_tool_calls=1, max_output_tokens=cap, stream=True, store=False,
+            tool_choice='required', max_tool_calls=1, max_output_tokens=cap, stream=True, store=False,
             extra_body={'enable_thinking': False}, timeout=model_request_timeout(),
         )
         async for event in stream:

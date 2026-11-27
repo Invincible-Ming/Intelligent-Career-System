@@ -34,6 +34,10 @@ class SandboxUnavailable(RuntimeError):
     """
 
 
+class SandboxBusy(SandboxUnavailable):
+    """Retryable resource admission refusal, not a broken document."""
+
+
 async def parse_document(*, owner_id: uuid.UUID, run_id: uuid.UUID, data: bytes,
                          extension: str, ocr, max_chars: int) -> list[Block]:
     if not settings.SANDBOX_DOCUMENTS_ENABLED:
@@ -60,6 +64,8 @@ async def parse_document(*, owner_id: uuid.UUID, run_id: uuid.UUID, data: bytes,
                     message = json.loads(line)
                     if message.get("type") == "start":
                         session_id = message["session_id"]
+                    elif message.get("type") == "busy":
+                        raise SandboxBusy("解析资源繁忙，文档将继续排队")
                     elif message.get("type") == "ocr":
                         if not session_id:
                             raise RuntimeError("OCR 会话无效")

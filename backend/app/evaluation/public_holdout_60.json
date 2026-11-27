@@ -1,0 +1,1602 @@
+{
+  "name": "公共知识库 · 60 题留出验证",
+  "required_document_scope": "public",
+  "reference_status": "source_verified_pending_human_review",
+  "description": "从与 20 题开发集不同的 60 份已入库公共资料出题。直接定位、口语改写、跨段综合、易混区分各 15 题。每题附参考答案、原文片段及章节和行号，已核对原文，待独立人工复核。用于固定留出对照。",
+  "test_cases": [
+    {
+      "query": "同一个进程的多个线程，哪些内存资源共享，哪些执行状态各自保留？",
+      "ground_truth": "线程共享所属进程的代码段、堆和全局变量，各自保留栈、寄存器和线程局部存储。不同进程有独立的虚拟地址空间。",
+      "reference_contexts": [
+        "创建进程时，操作系统为它建立独立的虚拟地址空间、文件描述符表和页表；两个进程即使把同一个变量名放在同一个地址，也互不影响。线程则共享所属进程的代码段、堆和全局变量，只有栈、寄存器和线程局部存储是私有的。\n\n隔离带来安全：一个进程访问非法地址，通常只会被内核杀掉自己；共享带来效率：线程间传一个指针就能读到同一份数据，不必序列化。但要小心，共享也意味着一个线程改了全局状态，其他线程立刻受影响。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "direct",
+        "source_article": "02-进程与线程.md",
+        "reference_section": "进程给的是隔离，线程给的是共享",
+        "source_sha256": "a6eba9b13c1ea8306b78b52e879141381d60051a5c20a506fc0490d9f87521f7",
+        "source_evidence": [
+          {
+            "section": "进程给的是隔离，线程给的是共享",
+            "start_line": 7,
+            "end_line": 9,
+            "excerpt_sha256": "0764ac988c8c4ea6248b5ed5a6b3a825602b6f8b71134a34e037b85220ece50f"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-001"
+      }
+    },
+    {
+      "query": "一批客户端碰到同个故障后会在同一秒再次打请求，怎么把这股流量摊开？",
+      "ground_truth": "采用有上限的指数退避，每次失败后逐步延长等待时间，同时加入随机抖动打散各客户端的重试时刻，避免固定间隔导致请求再次齐发。",
+      "reference_contexts": [
+        "固定间隔重试会让所有客户端在同一时刻再次冲击，形成脉冲。AWS 的做法是：\n\n- **指数退避**：每次失败后等待时间指数增长；\n- **封顶**：设置最大等待时间，避免退避过长；\n- **抖动（jitter）**：在等待时间上加随机量，打散重试时刻。\n\n文章还提醒：抖动不只用于重试，定时任务、周期作业也应加抖动，避免整点齐发。但同一主机上的抖动应保持一致（而不是每次随机），否则故障模式难以复现。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "paraphrase",
+        "source_article": "106-重试与退避的边界.md",
+        "reference_section": "退避与抖动",
+        "source_sha256": "653ba00d247c9d534ae0d8d4d70e37391627175a537e8438796bcd72c1539a74",
+        "source_evidence": [
+          {
+            "section": "退避与抖动",
+            "start_line": 25,
+            "end_line": 31,
+            "excerpt_sha256": "2ebb84c33ea3cad28c97ad9a719a1dcf739fb8c931bb2cf94c6d3f588c8ec080"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-002"
+      }
+    },
+    {
+      "query": "一次支付超时后客户端重发，而两个请求又可能同时到达。客户端和数据库各需要什么机制避免重复执行？",
+      "ground_truth": "客户端为同一业务意图生成并在重试中复用稳定幂等键。数据库用唯一约束或原子状态迁移裁决并发，首次执行并保存结果，重复请求返回原结果。单靠先查再插入会发生竞争。",
+      "reference_contexts": [
+        "用户点两次“支付”是一个意图，产生了两个请求；网络超时后客户端重试，也是一个意图。幂等设计的第一步，是让客户端生成一个稳定的幂等键（业务单号、UUID），随请求一起发送。\n\n服务端用这个键做唯一约束或去重表：\n\n- 第一次请求：创建资源，记录幂等键与结果；\n- 重复请求：直接返回第一次的结果，不再执行业务逻辑。\n\n关键点：幂等键必须由客户端生成并保持不变，不能由服务端每次请求重新生成，否则永远无法识别重复。",
+        "常见错误写法是“先查有没有，再插入”：\n\n```text\nif not exists(order_no):\n    insert(order_no, ...)\n```\n\n两个并发请求会同时查到“不存在”，然后都插入。正确做法是让数据库唯一约束来裁决：\n\n- 唯一索引：插入冲突时捕获错误，返回已存在的结果；\n- 条件更新：`UPDATE ... WHERE status = 'pending'`，受影响行数为 0 说明已被处理；\n- 状态机：只允许合法状态迁移，重复事件自然被拒绝。\n\n应用层判断只能作为优化，不能作为正确性保证。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "multi",
+        "source_article": "105-幂等设计的思维模型.md",
+        "reference_section": "请求不等于意图 / 存储层兜底，而不是靠应用层判断",
+        "source_sha256": "8bb1e0af47e21b4170840df5a4d1b11688fa37c2bca1b77c754e3893bb1fe6aa",
+        "source_evidence": [
+          {
+            "section": "请求不等于意图",
+            "start_line": 17,
+            "end_line": 24,
+            "excerpt_sha256": "80b57c1f967ccff94eac6d383e1264347582929530352e2dce4267d0fc05dd9b"
+          },
+          {
+            "section": "存储层兜底，而不是靠应用层判断",
+            "start_line": 28,
+            "end_line": 41,
+            "excerpt_sha256": "3559be28fe392275e255d7909b75e59390a96abbec8cd309775a8891493e8261"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-003"
+      }
+    },
+    {
+      "query": "看到“AI 岗位增长 455%”，能不能据此断言高薪算法岗位也同比增加了这么多？",
+      "ground_truth": "不能。低起点会放大相对增速，统计口径覆盖应用、交付、运营、评测等全产业链。高薪算法岗只是其中一部分，需另看该子类的分母和绝对数。",
+      "reference_contexts": [
+        "455% 这个数字最容易被误读成“AI 岗位遍地，随便投都能进”。实际上有两层折扣：\n\n1. **分母小**：高增长往往发生在低基数上。基数小的时候，翻几倍也只对应有限的绝对岗位数；\n2. **口径宽**：它统计的是“全产业链”，包含算法、应用开发、交付、运营、评测等一整条链，而真正高薪的是链上很窄的一段。\n\n所以同一天你会看到两个都“来自同一份报告”的结论：AI 岗位大涨 455%，同时普通本科 AI 应用岗月薪中位只有 15k–28k。两者不矛盾，只是层级不同。\n\n还有一个更细的信号：缺口最大的方向里，**AI 智能体排在第一**。这意味着企业要的不是“会调模型的人”，而是**能把模型接进业务系统、设计编排与评测兜底的人**——价值在“最后一公里”。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "hard",
+        "source_article": "002-AI岗455%增速的正确读法.md",
+        "reference_section": "解读：先问分母和口径",
+        "source_sha256": "52ee1508d5ab4a018b66828e517ff6ad9e52516dc3296080f32b7d39cb3673da",
+        "source_evidence": [
+          {
+            "section": "解读：先问分母和口径",
+            "start_line": 20,
+            "end_line": 27,
+            "excerpt_sha256": "3978d117134cb77655b33f3cc30e14cc299f215e4962e3b43cd9470bff437cb7"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-004"
+      }
+    },
+    {
+      "query": "TCP 建连时，服务端回的 SYN+ACK 分别在做哪两件事？",
+      "ground_truth": "SYN 带上服务端自己的初始序列号，ACK 确认客户端的初始序列号。客户端随后再发 ACK，确认服务端的初始序列号。",
+      "reference_contexts": [
+        "RFC 9293 第 3.5 节把三次握手定义为建立连接的过程：客户端发送 SYN 并带上初始序列号（ISN），服务端回复 SYN+ACK（自己的 ISN 加对客户端 ISN 的确认），客户端再发 ACK 确认。核心目的有三个：\n\n1. 双方各自告知对方自己的起始序号，后续按字节编号保证顺序；\n2. 确认双方的发送与接收能力都正常；\n3. 防止历史连接的旧报文被当成新连接的数据。\n\n初始序列号不是从 0 开始，而是随时间变化，RFC 9293 第 3.4.1 节专门讨论了 ISN 的选择，避免旧连接的四元组复用造成串数据。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "direct",
+        "source_article": "05-TCP连接管理.md",
+        "reference_section": "三次握手在交换什么",
+        "source_sha256": "fc94da2ec211953109dda53a5edbc0a280cafa690ba9ff0c189569edafb9e835",
+        "source_evidence": [
+          {
+            "section": "三次握手在交换什么",
+            "start_line": 7,
+            "end_line": 13,
+            "excerpt_sha256": "fa145ab59b3cbee7e92b1355763395d2cefbaa0e849ea5d52b3ece73ee966b81"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-005"
+      }
+    },
+    {
+      "query": "网关都放弃等结果了，数据库还在执行原请求。整条链路的等待上限该怎么配？",
+      "ground_truth": "从网关到应用、下游、数据库逐层递减，给上层的序列化和可能重试预留时间。资料示例为网关 1.8 秒、应用 1.5 秒、下游 1 秒、数据库 0.8 秒。",
+      "reference_contexts": [
+        "一条请求可能经过网关、应用、下游服务、数据库。超时应该逐层递减：\n\n```text\n网关 1.8s → 应用 1.5s → 下游 1s → 数据库 0.8s\n```\n\n每一层都比上一层短，留出重试与序列化的余量。如果下层超时比上层还长，上层早就放弃了，下层还在做无用功。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "paraphrase",
+        "source_article": "107-超时设置为什么总是错的.md",
+        "reference_section": "超时要覆盖整条链路",
+        "source_sha256": "fdf2d7ebb5e484cd27e9eca3467b4144233956972cd0109cbbbaae4babf7b378",
+        "source_evidence": [
+          {
+            "section": "超时要覆盖整条链路",
+            "start_line": 29,
+            "end_line": 35,
+            "excerpt_sha256": "6f3ff2bcd37b09b06de0e20f602eb3d4e39c06dac0b6d043b67b3b735edacff6"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-006"
+      }
+    },
+    {
+      "query": "搜索请求突增时，如何一边限制下游压力，一边尽量给用户结果？请分别设计限流与降级。",
+      "ground_truth": "先在请求入口或下游边界按全局、用户或接口限流，可用令牌桶允许短突发，或用漏桶平滑保护下游。继续服务的请求可降级为粗排或只搜索部分候选，降低计算成本并保住主流程。",
+      "reference_contexts": [
+        "限流维度包括全局、按用户、按接口、按租户。粒度越细越公平，实现也越复杂。\n\n常见算法：\n\n- **令牌桶**：允许突发，适合面向用户的接口；\n- **漏桶**：平滑输出，适合保护下游；\n- **滑动窗口**：统计更精确，但有状态成本。\n\nSRE 手册还给了客户端自适应限流的做法：客户端统计近期请求数与后端接受数，当请求数超过接受数的 K 倍时，按概率在本地拒绝，不再发到网络。手册建议 K 取 2 左右，决策完全基于本地信息，没有额外依赖。",
+        "SRE 手册对降级响应的定义是：返回不那么精确、数据更少但更容易计算的结果。例子包括：只搜索候选集的一部分，或用本地副本代替全量查询。\n\n工程上要提前列清单：\n\n- 推荐降级为热门列表；\n- 搜索降级为粗排；\n- 评论降级为只读；\n- 报表改为异步生成。\n\n没有清单时，故障现场只能临时拍脑袋，通常会砍错。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "multi",
+        "source_article": "108-限流与降级的决策顺序.md",
+        "reference_section": "限流：先保自己，再谈公平 / 降级：牺牲非核心，保住主流程",
+        "source_sha256": "513204a5c40cde7ca2ffe9c84448855bc92af55a7bd7a4da15e58de591b75f4c",
+        "source_evidence": [
+          {
+            "section": "限流：先保自己，再谈公平",
+            "start_line": 18,
+            "end_line": 26,
+            "excerpt_sha256": "d56e38fbbb2543a9973d788f08950f54ac5fd0a35b1b297223170bfb15de13af"
+          },
+          {
+            "section": "降级：牺牲非核心，保住主流程",
+            "start_line": 30,
+            "end_line": 39,
+            "excerpt_sha256": "707298e4bc2020af747ff15b98f5ef1ece0041bcdfde9921725abdda7bfacc32"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-007"
+      }
+    },
+    {
+      "query": "把校招时那套“学习快、有热情”的话术原样用到社招，最容易缺哪种证明？",
+      "ground_truth": "容易缺针对岗位的领域经验和可验证结果。文中强调社招并非只认大厂经历，中小厂或产业侧同样可用经验和实际结果证明能力。",
+      "reference_contexts": [
+        "- **“社招话术放校招也一样”**：校招讲“我学得快、我有热情”有效，讲“我把 P99 降了 40%”反而像在浪费面试官时间；反过来社招讲“我热爱技术”基本等于没答；\n- **“校招只要学历好就行”**：37.56% 的校招岗已带 AI 要求，学历只是门票，AI 协作与项目深挖才是分水岭；\n- **“社招就只看大厂经历”**：领域经验与可验证结果同样有效，尤其在中小厂与产业侧（见 057 篇）。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "hard",
+        "source_article": "056-校招与社招的打法差异.md",
+        "reference_section": "三个常见误读",
+        "source_sha256": "09d8264f4f6274cae15d9d22948a4bb41fd9561bbf57636a9c535c91db514476",
+        "source_evidence": [
+          {
+            "section": "三个常见误读",
+            "start_line": 28,
+            "end_line": 30,
+            "excerpt_sha256": "171722067b1a546ae5c7e099846ee446f3ff63a21627041ef8ffcb4f82dc1481"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-008"
+      }
+    },
+    {
+      "query": "用户设备问递归解析器，和解析器查根或权威服务器，各自通常用什么查询方式？",
+      "ground_truth": "用户设备到递归解析器通常走递归，由解析器返回最终结果或错误。解析器向根、顶级或权威服务器查询通常走迭代，按返回的下一站线索继续查。",
+      "reference_contexts": [
+        "递归查询是“你帮我查到底”，被问方负责返回最终答案或错误；迭代查询是“你告诉我下一步问谁”，被问方只返回 referrals。客户端到递归解析器通常是递归，递归解析器到根/顶级/权威通常是迭代。把两者混为一谈，会在排查“为什么解析器超时”时找不到方向。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "direct",
+        "source_article": "09-DNS解析.md",
+        "reference_section": "递归与迭代的区别",
+        "source_sha256": "e921fd35e986264e08109ca3777fa22b170f96e76fe4c61dcc595d09b7aa2c9b",
+        "source_evidence": [
+          {
+            "section": "递归与迭代的区别",
+            "start_line": 26,
+            "end_line": 26,
+            "excerpt_sha256": "9e5eef94613437f920c9c513d4226df0d90246a3dde0f4abf4c98827d1647634"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-009"
+      }
+    },
+    {
+      "query": "Redis 加节点时，能不能只搬一部分数据，不重新算全体 key 到哪个节点？",
+      "ground_truth": "Redis Cluster 把键映射到固定 16384 个槽，主节点分担槽。扩缩容时迁移一部分槽及其中的键，不按新节点数重新给全部键取模。",
+      "reference_contexts": [
+        "Redis 集群规范给的是另一种实现：键空间被划分为 **16384 个槽**，`HASH_SLOT = CRC16(key) mod 16384`；每个主节点负责一部分槽。\n\n好处是映射规则固定（只与 16384 有关），节点增减只需移动槽，而不是重算所有键：\n\n- 扩容：把部分槽从旧节点迁到新节点；\n- 缩容：把待删节点的槽迁走，再下线；\n- 迁移以槽为单位，客户端按槽路由。\n\n规范还定义了两种重定向：**MOVED** 表示槽已永久由另一节点服务，客户端应更新本地映射；**ASK** 只把下一次查询重定向到目标节点，迁移期间使用。另有哈希标签（`{user1000}.following` 与 `{user1000}.followers` 落同一槽），用于让相关键共置。\n\n规范还解释了 16384 这个数字的取舍：它足以覆盖建议的约 1000 个节点规模，同时让节点间交换槽位图的开销可控；槽数再多，心跳包会变大。槽数固定也带来限制：单节点能承载的槽数有限，超大集群通常要拆成多个集群，而不是无限加节点。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "paraphrase",
+        "source_article": "109-一致性哈希的直觉.md",
+        "reference_section": "Redis Cluster 的哈希槽",
+        "source_sha256": "e298e52ca3eb257b51f543142a83a55f024916793c1430245c7aac5c01a292ad",
+        "source_evidence": [
+          {
+            "section": "Redis Cluster 的哈希槽",
+            "start_line": 23,
+            "end_line": 33,
+            "excerpt_sha256": "115f65bc4f0b3dca2e594bf4489abaa28bf28fa3b5202836c0d5fcea4cea973e"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-010"
+      }
+    },
+    {
+      "query": "用户发布内容后立刻读不到。怎样确认是不是主备延迟，确认后有哪些读路径可选？",
+      "ground_truth": "比较主库生成和备库接收、应用的 WAL 位置，检查复制积压。对写后读可直接路由主库、暂时让同一会话粘在主库，或携带写入 LSN 等待备库追平。三者分别权衡主库压力、粘性窗口与实现复杂度。",
+      "reference_contexts": [
+        "文档 26.2.5.2 节给出的监控思路是：延迟的关键指标是“主库已生成、但备库尚未应用的 WAL 量”，通过比较主库的 `pg_current_wal_lsn` 与备库的 `pg_last_wal_receive_lsn` 等位置来估算。\n\n延迟的常见来源：\n\n- **网络传输**：跨机房、跨地域的带宽与 RTT；\n- **备库应用速度**：单线程重放、大事务、DDL、锁等待都会拖慢；\n- **主库写入峰值**：批量导入、大更新会瞬间产生大量 WAL；\n- **备库负载**：备库同时承担大量只读查询时，应用 WAL 会被挤占。\n\n所以“延迟”不是固定值，要看 P99 与峰值时段的曲线。",
+        "用户写完立刻刷新页面，读请求被路由到备库，可能看不到刚写的数据。三种处理方式：\n\n1. **关键读走主库**：写后跳转的详情页、支付结果页，直接读主；\n2. **会话粘性**：同一会话在写入后一段时间内固定读主库；\n3. **按 LSN 等待**：客户端带上写入的 LSN，备库等到应用到位再返回（需要应用与驱动支持）。\n\n第一种最简单，代价是主库读压力；第二种实现容易，但要设置合理的粘性窗口；第三种最精确，改造成本最高。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "multi",
+        "source_article": "110-读写分离与主从延迟.md",
+        "reference_section": "复制延迟从哪来 / 读己之写怎么保证",
+        "source_sha256": "dfc71a93705b3717a29abb1ee12e10abec6cf745c41db9314a1952ee172e46e9",
+        "source_evidence": [
+          {
+            "section": "复制延迟从哪来",
+            "start_line": 17,
+            "end_line": 26,
+            "excerpt_sha256": "0ee848e4029f89608cf817d8b4afca8223307405751e9601f82e8b5b02ead38c"
+          },
+          {
+            "section": "读己之写怎么保证",
+            "start_line": 30,
+            "end_line": 36,
+            "excerpt_sha256": "37ed85f0e184cfb35ae28b28c7c134507a4aca15534b3fa368289ea5ce5eeb63"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-011"
+      }
+    },
+    {
+      "query": "我是 2028 届，可以长期实习。写着“2027 届优先”的实习和只收 2027 届的校招，应该一视同仁地放弃吗？",
+      "ground_truth": "可以考虑实习岗位，尤其是日常或长期通道，说明毕业时间和可稳定实习的日期与时长。校招若明确毕业年份不符且无实习通道，按文章建议优先放弃。",
+      "reference_contexts": [
+        "**日常实习**：多数不限年份，甚至欢迎大一、大二（成本低、可培养）。JD 里写年份往往是因为系统模板没改。**这类放心投**。\n\n**暑期实习**：通常明确要求“次年毕业”（因为它本质是提前锁定即将毕业的人）。你差一届，大概率会被筛掉——但**可以看它有没有“长期实习”通道**。\n\n**校招**：年份几乎不可谈。它涉及毕业时间、报到时间、社保起缴，企业改不了。\n\n判断方法很简单：**看 JD 标题是“实习”还是“校园招聘”**。前者年份松，后者年份硬。\n\n还有一个实用技巧：如果岗位写“2027 届”，但你在 2028 届且能长期实习（比如能实习一年），可以直接投并说明——**“虽然我是 2028 届，但能实习 12 个月，稳定性上比短期实习生更好”**。这个理由对很多团队是有说服力的，因为他们培训实习生的成本主要在前期。",
+        "有三种情况，投入产出比太低，建议放弃：\n\n**校招年份明确不符，且没有实习通道**。这是硬规则，没有例外。\n\n**异地 + 到岗要求高 + 只能远程**。三者叠加意味着你无法满足它的核心需求，即使拿到 offer 也很难做出成果。\n\n**岗位要求全职到岗，而你的论文节点无法调整**。这种情况强行去，结果通常是两头都不好——实习做不深，论文也赶不上。\n\n判断标准可以简化为一句：**如果这段实习的 80% 时间都要用在“协调我到不了岗”上，就不要去**。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "hard",
+        "source_article": "N11-毕业年份或到岗时间不匹配怎么判断.md",
+        "reference_section": "年份不匹配：什么情况可以投 / 什么情况应该直接放弃",
+        "source_sha256": "8f092960647e5f56bf4f19c3dd328f84f95665c777cf41515459f8dabec670cb",
+        "source_evidence": [
+          {
+            "section": "年份不匹配：什么情况可以投",
+            "start_line": 17,
+            "end_line": 25,
+            "excerpt_sha256": "4aec1393f948fe5ac0864bda8e55d264a3f2bda33bccb50aad4c1123840d5925"
+          },
+          {
+            "section": "什么情况应该直接放弃",
+            "start_line": 43,
+            "end_line": 51,
+            "excerpt_sha256": "9a51a65578bb06acfe1b909bb095285686b63e9c0f3861e0d868966c424d4dde"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-012"
+      }
+    },
+    {
+      "query": "PostgreSQL 查询所需列全在索引里，决定能否省掉堆表访问的标记是什么？",
+      "ground_truth": "看可见性映射（visibility map）。索引包含所需列后可以走 index-only scan，但页面可见性仍需确认，大量更新后仍可能访问堆表。",
+      "reference_contexts": [
+        "在 PostgreSQL 中，索引项通常指向堆表位置，查询需要其他列时要回表读取。如果查询列都在索引里，可能走 index-only scan，但仍需检查 visibility map：表刚大量更新后，可能仍要回表。MySQL 的聚簇索引与二级索引行为不同，不能直接套用。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "direct",
+        "source_article": "11-数据库索引与B+树.md",
+        "reference_section": "回表与覆盖索引",
+        "source_sha256": "3bd903efe757dc9fe11dcb52ab92ce9d940d999a1a8e0f467a69cb8edcaba532",
+        "source_evidence": [
+          {
+            "section": "回表与覆盖索引",
+            "start_line": 36,
+            "end_line": 36,
+            "excerpt_sha256": "5cd04e2f7967dfd9e3f88319e0a770bfb3c3df23962accfa06c0c453dca57c17"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-013"
+      }
+    },
+    {
+      "query": "商品详情特别热门，一过期请求全打到库上。怎样只让少量请求回源？",
+      "ground_truth": "用互斥重建令一个请求回源，其他请求等待或读旧值；也可用逻辑过期，在值中保存过期时间，由后台刷新，读请求先使用旧值。前者要处理锁问题，后者容忍短暂旧数据。",
+      "reference_contexts": [
+        "某个键访问量极大，过期瞬间大量并发同时回源，数据库瞬时压力飙升。\n\n两种解法：\n\n- **互斥重建**：只让一个请求去加载，其他请求等待或返回旧值；\n- **逻辑过期**：缓存不设物理过期，值里带一个过期时间，后台异步刷新，读请求先返回旧值。\n\n互斥实现简单，但要处理锁超时与死锁；逻辑过期用户体验好，但要接受短暂旧数据。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "paraphrase",
+        "source_article": "13-缓存穿透击穿雪崩.md",
+        "reference_section": "击穿：一个热点键突然过期",
+        "source_sha256": "011583caf1e0be0f7b8cda3ea28cb122257d5e16410f4a427f7f1c84afeeb422",
+        "source_evidence": [
+          {
+            "section": "击穿：一个热点键突然过期",
+            "start_line": 18,
+            "end_line": 25,
+            "excerpt_sha256": "4db6476670a2aca2c852781b67f9c4a45ce503ae0f3cc2afcf73543db2a6718d"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-014"
+      }
+    },
+    {
+      "query": "两个服务已分开部署，仍因同一个连接池耗尽而一起超时。怎样拆隔离域，并证明拆分有效？",
+      "ground_truth": "对下游或业务划分独立线程池、连接池，避免一个池占满拖累另一条链路。预先定受影响范围和错误率验收标准，再注入单实例、慢下游或单故障域故障，记录实际影响，并反馈到复盘。",
+      "reference_contexts": [
+        "物理隔离做得再好，一条共享的连接池就能把整套隔离抹平。典型场景：\n\n1. **共享线程池与连接池**：一个慢下游占满所有连接，快接口跟着排队。舱壁模式（bulkhead）就是按下游切分资源池，一个池满了不牵连其他池。\n2. **共享数据库**：多业务共库，一条大查询把 IO 打满，所有业务一起变慢。分库或只读副本是把故障域切开的手段。\n3. **共享配置与开关**：一份配置推错，全量实例同时生效。配置中心本身也要支持分批推送。\n4. **重试风暴**：下游只是轻微抖动，上游集体重试把它彻底压死。重试必须有预算和退避，否则重试本身就是故障放大器。\n\n判断逻辑故障域的办法很朴素：画依赖图，给每个共享节点标注“它挂了会影响谁”，再看这些影响是否落在核心链路上。",
+        "隔离设计最常见的失败不是没做，而是以为做了。混沌工程的价值就在这里：主动注入单点故障，看它是否真的只影响预期范围。可执行的做法：\n\n- 每季度做一次单可用区或单实例演练，记录实际受影响面；\n- 演练前先定义通过标准，例如错误率上升不超过 1 个百分点；\n- 把演练发现写回依赖图，而不是只写在复盘文档里。\n\n没有演练的隔离方案，只是纸面上的隔离。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "multi",
+        "source_article": "114-为什么要区分故障域.md",
+        "reference_section": "更常见的是逻辑故障域 / 隔离必须被演练验证",
+        "source_sha256": "5dd63da6b6bb079eaccd1ac02dcb0c7b3bfb0d69103ffcbcbd965d7a9571ddef",
+        "source_evidence": [
+          {
+            "section": "更常见的是逻辑故障域",
+            "start_line": 29,
+            "end_line": 36,
+            "excerpt_sha256": "cf2742d6dcdf6d69a0d5abd055c0b5271d5f6e093e836322665174a57ce9dd47"
+          },
+          {
+            "section": "隔离必须被演练验证",
+            "start_line": 48,
+            "end_line": 54,
+            "excerpt_sha256": "595d8e3503b57fef7594b383ab32f026e233e33c497f11e2aac4768c06372d5e"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-015"
+      }
+    },
+    {
+      "query": "把“请发货”改名为“请发货事件”，是不是就解耦了生产者和消费者？",
+      "ground_truth": "事件描述已发生的事实，命令要求特定方执行动作。若流程必须等发货消费者执行，它仍是命令并保留依赖，仅改名称会隐藏耦合；事件信封的标准化也不改变业务语义。",
+      "reference_contexts": [
+        "一个关键区分：\n\n- **事件**：已经发生的事实，例如“订单已创建”“支付已成功”，生产者不关心谁消费；\n- **命令**：请求对方做某事，例如“请发货”，有明确的接收方与期望。\n\n把命令伪装成事件（“请发货事件”）会导致隐性耦合：生产者以为自己在广播，实际上某个消费者必须存在，否则流程卡住。\n\nCloudEvents 的定义是“用通用方式描述事件数据”的规范，目标是让不同来源的事件有一致的描述方式，便于跨服务、跨平台传递。它的价值不是“规定业务语义”，而是统一信封。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "hard",
+        "source_article": "112-事件驱动架构的隐性成本.md",
+        "reference_section": "事件是事实，不是命令",
+        "source_sha256": "6e992b20d12ed5f4f6fea8db3b1adf3c9976ad0bad4f572cc8d9e997a0c47a59",
+        "source_evidence": [
+          {
+            "section": "事件是事实，不是命令",
+            "start_line": 7,
+            "end_line": 14,
+            "excerpt_sha256": "be00a7a00fa46a0b0c51b069d8ae7819b1f8d9a8b7f5150f74181ab3b482f715"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-016"
+      }
+    },
+    {
+      "query": "RabbitMQ 要让消息在 broker 重启后仍可用，发布端和队列侧分别要配置什么？",
+      "ground_truth": "交换机和队列要声明为 durable，消息发布时标记为 persistent，broker 还需采用相应的落盘和确认策略。仅设置 durable 队列不够。",
+      "reference_contexts": [
+        "一个常见误解是“队列 durable 就不会丢”。文档指出：仅把消息发到 durable exchange、或路由到 durable queue，并不等于消息持久化，还取决于消息本身的持久化模式。要同时满足：\n\n1. exchange 与 queue 声明为 durable；\n2. 发布消息时标记为 persistent；\n3. broker 侧有合适的落盘策略（如持久化队列 + 磁盘确认）。\n\n三者缺一，重启后仍可能丢。代价是性能：文档明确说持久化会影响吞吐。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "direct",
+        "source_article": "14-消息队列与投递语义.md",
+        "reference_section": "持久化的三个条件",
+        "source_sha256": "223052469bcb01ba846bd4330b7dc75e48a3ac3161ddbc93ed0bda59dec0a00f",
+        "source_evidence": [
+          {
+            "section": "持久化的三个条件",
+            "start_line": 26,
+            "end_line": 32,
+            "excerpt_sha256": "6329db62b711ff893d71d05d9dded3cd83015bb8fbaa41a6420fc87ea30f555e"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-017"
+      }
+    },
+    {
+      "query": "我想让函数收任何能 len() 的对象，又不想让这些类继承同一个基类，类型层怎么表达？",
+      "ground_truth": "定义 Python Protocol，声明所需的 __len__ 方法。满足结构的对象可被静态类型检查接受，无需显式继承。运行时可用 runtime_checkable 检查成员存在，但不验证完整签名。",
+      "reference_contexts": [
+        "PEP 484 最初采用名义子类型：只有显式继承，才被当作子类型。这不适合 Python 的鸭子类型风格。PEP 544 引入 `Protocol`，允许“只要实现了所需方法，就视为子类型”，文档称之为结构化子类型（静态鸭子类型）。\n\n```python\nfrom typing import Protocol\n\nclass Sized(Protocol):\n    def __len__(self) -> int: ...\n\ndef total(items: Sized) -> int:\n    return len(items)\n```\n\n任何实现 `__len__` 的类都能通过检查，不需要继承。配合 `@runtime_checkable` 还能在运行时做 `isinstance`，但运行时检查只看方法是否存在，不校验签名。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "paraphrase",
+        "source_article": "22-类型系统与类型检查.md",
+        "reference_section": "Protocol：结构化子类型",
+        "source_sha256": "a825c776d492bf056d7ffdeeed438fc977898637b5568ee7669e21a71f787882",
+        "source_evidence": [
+          {
+            "section": "Protocol：结构化子类型",
+            "start_line": 40,
+            "end_line": 52,
+            "excerpt_sha256": "c2c38ebf261e7f1237431a88964043bddac431d5325da6a3f542e76f9fcb11c0"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-018"
+      }
+    },
+    {
+      "query": "想用一次请求 ID 查清 P99 抖动，聚合看板和请求明细系统各该保存什么？",
+      "ground_truth": "看板用低基数的接口、状态码等标签记录延迟分位数，负责发现抖动。用带 trace_id 的日志与 spans 记录请求 ID 和调用路径，定位单次慢请求；不要把请求 ID 做成聚合指标标签。",
+      "reference_contexts": [
+        "- **指标（metrics）**：对一段时间内的数值做聚合，例如错误率、CPU 使用率、请求速率。便宜、适合告警和看趋势，但聚合必然丢细节。\n- **日志（logs）**：带时间戳的离散消息。OpenTelemetry 特别指出它的短板——日志通常缺少上下文，比如“这行是谁调用的”，所以单靠日志追不清执行路径。\n- **追踪（traces）**：一次请求穿过多个服务时留下的路径，由若干 span 组成。每个 span 带名字、时间信息和属性（如 `http.request.method`、`http.response.status_code`、`http.route`），父子关系构成瀑布图。\n\n分工可以这样记：告警看指标，定位到某次请求看追踪，确认“到底报了什么错”看日志。三者用同一个 trace_id 串起来，才叫一套，而不是三套。",
+        "用户 ID、订单号、请求 ID 这类高基数维度，一旦做成指标标签，标签组合数会随维度取值相乘爆炸，写入和查询成本都失控。工程上的通行做法是：\n\n- 指标只保留低基数、可枚举的标签：服务名、接口路由、状态码、区域；\n- 高基数信息放进日志字段和 span 属性，按需检索；\n- 需要“按用户查”时，用追踪或日志检索，而不是新加一个指标。\n\n这不是理论洁癖。指标系统的成本模型是按时间序列数计费的，一个用户 ID 标签就能把序列数抬到不可承受。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "multi",
+        "source_article": "116-可观测性不是加日志.md",
+        "reference_section": "三种信号各管一段，别互相替代 / 高基数维度放日志和追踪，不要做指标标签",
+        "source_sha256": "90ea65e6f2c4e27d1ca89483ce3942c941470caf4612841c3f01c31218824ca4",
+        "source_evidence": [
+          {
+            "section": "三种信号各管一段，别互相替代",
+            "start_line": 13,
+            "end_line": 17,
+            "excerpt_sha256": "c4511ff3bfbdd2ec5ddc7ea5ed367c01b962062ae53287b0fdc8fa15c674b076"
+          },
+          {
+            "section": "高基数维度放日志和追踪，不要做指标标签",
+            "start_line": 21,
+            "end_line": 27,
+            "excerpt_sha256": "be77ccf9692cb0d68872e51896ed2403c785bffc103d060925b23275eb53f4b6"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-019"
+      }
+    },
+    {
+      "query": "核心转化上涨了，但 P99 和投诉率也恶化。为什么只看上涨的核心指标容易误判？",
+      "ground_truth": "核心指标衡量可影响的长期用户价值，还需以错误率、P99、投诉率等护栏约束副作用。应为护栏规定阈值和超过阈值后的暂停、回滚或人工评审动作。",
+      "reference_contexts": [
+        "北极星指标的作用是让所有团队朝同一个方向发力。两个筛选条件：\n\n- **与用户长期价值强相关**，而不是与短期收入强相关；\n- **团队能影响**，否则它只是个观察值，不能指导行动。\n\n常见的坏北极星是“注册用户数”——它同时受投放、渠道质量、产品体验影响，团队无法归因；换成“周活跃且完成核心动作的用户数”，既贴近价值，又能拆到具体功能。",
+        "护栏指标的定义是“无论北极星怎么涨，它都不能变差”。典型四项：\n\n- 稳定性：崩溃率、错误率、P99 延迟；\n- 体验：投诉率、退款率、客服工单量；\n- 商业健康：获客成本、履约成本、毛利；\n- 安全与合规：异常调用、越权访问、敏感数据访问量。\n\n每条护栏都要写清**阈值与动作**：超过多少触发告警，触发后是暂停发布、回滚，还是进入人工评审。只写“关注一下”，等于没有护栏。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "hard",
+        "source_article": "135-指标设计：北极星与护栏.md",
+        "reference_section": "北极星：方向要单一，但必须可影响 / 护栏：不能恶化的底线",
+        "source_sha256": "2d56f74fbc298adbd6eaf662e78b02c247e2334804b582c320fe7e375504d99f",
+        "source_evidence": [
+          {
+            "section": "北极星：方向要单一，但必须可影响",
+            "start_line": 7,
+            "end_line": 12,
+            "excerpt_sha256": "76f924ee00e22cb9ddb19f4d9034e59b83d25ee8cec73b672cb89ed95cdf445a"
+          },
+          {
+            "section": "护栏：不能恶化的底线",
+            "start_line": 16,
+            "end_line": 23,
+            "excerpt_sha256": "975ab23bdbae72d98d18db8b8145cec6f23eea8d24fefb536ad4f872c605dee0"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-020"
+      }
+    },
+    {
+      "query": "回溯枚举含重复元素的组合时，排序后的跳过规则针对同一层还是不同层？",
+      "ground_truth": "规则只跳过同层重复分支。排序后，相同元素相邻，结合前一个元素是否已被使用判断是否同层；不同层仍可使用相同值，保留合法的重复组合。",
+      "reference_contexts": [
+        "“子集/组合总和”这类题，输入常有重复元素，要求结果不重复。错误做法是用 set 在最后对结果去重——能过但慢，且掩盖逻辑问题。\n\n标准做法两步：**先排序**让相同元素相邻；再在同一层循环里跳过“与前一个相同且前一个未使用”的分支。\n\n关键在“同一层”这个限定。`nums[i] == nums[i-1]` 单独看不够——**跨层允许重复**（否则 [1,1] 这种合法组合会被误杀），只有同层重复才意味着两条分支产出相同结果。判断条件要结合 `used` 数组区分两者。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "direct",
+        "source_article": "42-回溯与剪枝.md",
+        "reference_section": "去重：为什么排序后跳过同层重复",
+        "source_sha256": "e1220f45afbf587f5a0526714a948d1760a8ea9d7ed8182130d4f9934fdb9933",
+        "source_evidence": [
+          {
+            "section": "去重：为什么排序后跳过同层重复",
+            "start_line": 30,
+            "end_line": 34,
+            "excerpt_sha256": "a50c5774fc2aa4e3382286c16d3444605fef49aa39a97856c0599a171e140b30"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-021"
+      }
+    },
+    {
+      "query": "我们想给用户承诺页面够快，怎么区分测得的数值与设定的服务目标？",
+      "ground_truth": "从用户视角衡量页面加载表现的数值是 SLI。把该度量与业务价值绑定、设定希望达到的可靠性目标就是 SLO。",
+      "reference_contexts": [
+        "文档给出两个定义：\n\n- **SLI（Service Level Indicator）**：对服务行为的度量，最好从用户视角出发，例如网页加载速度；\n- **SLO（Service Level Objective）**：把 SLI 与业务价值绑定，用来向组织沟通可靠性目标。\n\n没有 SLI 时，“系统稳不稳定”只能靠感觉；有了 SLI，才能讨论“这个月错误预算还剩多少”。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "paraphrase",
+        "source_article": "28-日志指标与链路追踪.md",
+        "reference_section": "SLI 与 SLO：把可靠性说清楚",
+        "source_sha256": "89cfdc29fe0e4a10d5399854c297e804f6348e6622671f2baac6fb31dafbb47c",
+        "source_evidence": [
+          {
+            "section": "SLI 与 SLO：把可靠性说清楚",
+            "start_line": 25,
+            "end_line": 30,
+            "excerpt_sha256": "dbdac88ce2e4a3b2ec58c9b0d3eee1ef18d0717933da2eede2623dc8dccaf35f"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-022"
+      }
+    },
+    {
+      "query": "页面可靠性目标怎么从用户体验选出来，选好以后如何用错误预算决定能承受多少故障？",
+      "ground_truth": "先以用户关注的可用性、延迟或正确性选可代表体验的 SLI，再设 SLO。保留目标与 100% 之间的容错余量，按天或周追踪消耗，以此平衡变更速度和风险。",
+      "reference_contexts": [
+        "SRE 书里反复强调这一点：从“容易测量”出发，会得到没用的 SLO。按服务类型分类，关注点不同：\n\n- 面向用户的在线服务：可用性、延迟、吞吐；\n- 存储系统：延迟、可用性、持久性；\n- 数据处理管道：吞吐、端到端延迟；\n- 所有系统都要看正确性——返回的是不是正确答案。\n\n还有一条容易被忽略：能测的指标不要都当 SLI。指标太多会失焦，太少会漏掉关键行为，通常几个代表性指标就够。书里甚至给了一个刻薄但实用的判据——如果你从没靠引用某个 SLO 在优先级讨论里赢过，那这个 SLO 可能不值得存在。",
+        "SRE 书明确说：坚持 100% 达成既不现实也不可取，它会拖慢创新与部署，或者要求昂贵而保守的方案。可用的替代是错误预算——按天或按周跟踪，管理层可以按月或按季度看。\n\n书里还有个反直觉的建议：**不要超额达成**。用户会按你实际的水平建立依赖，而不是按你宣称的目标。Google 的 Chubby 就因为“太可用”，团队不得不在真实故障不足以消耗预算的季度里，人为安排一次受控停机，让不合理的依赖尽早暴露。\n\n配套的是安全边际：对内定的 SLO 比对外宣称的更严一点，留出处理慢性问题的空间；也留出“用一点性能换成本或可维护性”的余地。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "multi",
+        "source_article": "117-SLO与错误预算怎么定.md",
+        "reference_section": "先想用户在意什么，再想你能测什么 / 100% 不是目标：错误预算与“不要超额达成”",
+        "source_sha256": "11d1cdf2706c7fa306acd6981651c373ccc8c63f77cfc47b851d3b5447ad8861",
+        "source_evidence": [
+          {
+            "section": "先想用户在意什么，再想你能测什么",
+            "start_line": 15,
+            "end_line": 22,
+            "excerpt_sha256": "34f6ff21cc3e4b35d0e34213c07ac2d1581047a3a82301e1099525d4303f3b4b"
+          },
+          {
+            "section": "100% 不是目标：错误预算与“不要超额达成”",
+            "start_line": 38,
+            "end_line": 42,
+            "excerpt_sha256": "b08c52e65efb09464df2b12fd33542220d671671a0e189a157947d615c4d5bc2"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-023"
+      }
+    },
+    {
+      "query": "标签全是随机的，模型评了 0.76。先在全数据选特征再切分为什么会产生这样的高分？",
+      "ground_truth": "全量特征选择已经利用测试标签，可能筛中偶然相关特征，造成数据泄漏。先划分数据，在训练集 fit 预处理和特征选择，对测试集只 transform；原文示例这样处理后接近 0.5。",
+      "reference_contexts": [
+        "scikit-learn 的文档里有个很干脆的实验：200 个样本、10,000 个随机特征、标签完全随机。这种情况下任何模型的准确率都该在 0.5 左右。\n\n- **错误做法**：先在全量数据上做特征选择（`SelectKBest` 取 25 个），再切分训练/测试。结果准确率 **0.76**——因为特征选择“看过”测试集，挑出来的恰好是与测试标签偶然相关的那些列。\n- **正确做法**：先切分，只在训练集上 `fit`，测试集只 `transform`。结果回到 **0.5**。\n\n文档特别强调，这个风险不只属于特征选择：`StandardScaler`、`SimpleImputer`、`PCA` 等几乎所有变换都一样。规则只有一句——**永远不要在测试数据上调用 `fit`**。用 `Pipeline` 是最省事的防线，它保证 `fit` 只发生在训练子集上。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "hard",
+        "source_article": "137-特征穿越.md",
+        "reference_section": "预处理也会泄漏：一个 0.76 的例子",
+        "source_sha256": "e3d49112f9591e65cebfe24963bbe939d3f0938365f2d1450dec91ca7121368b",
+        "source_evidence": [
+          {
+            "section": "预处理也会泄漏：一个 0.76 的例子",
+            "start_line": 13,
+            "end_line": 18,
+            "excerpt_sha256": "e2b3102f192d189fd248b71d6f4b597375f8ea8689d813db1dfd14ee721acfcf"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-024"
+      }
+    },
+    {
+      "query": "支持删除的布隆过滤器对每个槽保存什么，删除时怎么操作？",
+      "ground_truth": "计数布隆过滤器用小计数器替代单比特。插入时增加对应槽计数，删除时减少计数，代价是空间增加并需处理计数溢出。直接清除普通布隆过滤器的位会影响共享该位的元素。",
+      "reference_contexts": [
+        "标准布隆过滤器**不支持删除**。因为一个位可能被多个元素共享，把它清 0 会连带影响其他元素，制造出“假阴性”——而假阴性恰恰是它唯一承诺不出现的东西。\n\n要支持删除，得换成**计数布隆过滤器**：把每个位换成一个小计数器，插入时加一、删除时减一。代价是空间成倍增加（通常每个槽 4 bit 起），而且计数溢出仍会带来问题。\n\n所以选型时要先问：**这个集合会发生删除吗？** 会，就一开始用计数版本或换结构；不会（如历史 URL 去重），标准版足够。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "direct",
+        "source_article": "45-布隆过滤器.md",
+        "reference_section": "不能删除",
+        "source_sha256": "5f2c82d5279341241b6b8bea7d58131938029ce10014a5565a2b46f3fe479e7d",
+        "source_evidence": [
+          {
+            "section": "不能删除",
+            "start_line": 28,
+            "end_line": 32,
+            "excerpt_sha256": "978829cff38ce6e62215355e59799353fa4a3561d24b33731c9e92096c6be76e"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-025"
+      }
+    },
+    {
+      "query": "一维 0/1 背包把容量循环从小到大写，为什么结果会像能重复拿这件物品？",
+      "ground_truth": "正序时，当前物品刚更新的较小容量状态会在同一轮再次被较大容量引用，等同重复选了它。容量应逆序遍历，确保转移读到上一轮状态。",
+      "reference_contexts": [
+        "如果 `dp[i]` 只依赖 `dp[i-1]`（或最近几行），就没必要保留整张表，用两行甚至一行滚动即可。经典例子是 0/1 背包的一维写法：容量维度必须**逆序**遍历，否则同一件物品会被重复使用，变成了完全背包。\n\n这个细节很能检验理解程度：**逆序是为了让“本层刚更新的值”不被本层再次引用**。写成顺序也能跑出结果，但答案是错的，且小样例常常看不出。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "paraphrase",
+        "source_article": "40-动态规划.md",
+        "reference_section": "状态压缩：滚动数组",
+        "source_sha256": "f25311ab948ce002415fa74aa93565b8ae6b88c7b68320eb46efcd8ad8f5f251",
+        "source_evidence": [
+          {
+            "section": "状态压缩：滚动数组",
+            "start_line": 34,
+            "end_line": 36,
+            "excerpt_sha256": "2cd8df705b1f6a78706e15d4f035603b6bbb1ac8b4ab982a48dfd9676c947ad2"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-026"
+      }
+    },
+    {
+      "query": "A/B 实验每天看结果，一有显著就停止，会改变什么？如果运营必须早停，应怎样设计？",
+      "ground_truth": "反复查看并在首次显著时停止会抬高误报率，因为入选样本受停止规则影响。可预先固定样本量，或者预定少量检查点并进行序贯或多点校正，也可事先采用贝叶斯停止规则。",
+      "reference_contexts": [
+        "所有显著性计算都隐含一个前提：**样本量是事先定好的**。一旦改成“跑到显著为止”，这个前提就没了。\n\nMiller 用两个检查点（200 与 500 次观测）说明问题：如果固定跑到 500，四种可能结果里显著的比例就是 5%；但如果“200 次时显著就停”，原本会在 500 次时回归不显著的那些实验被提前截断，显著结果在最终集合里的占比被系统性放大。计算本身没做错，是**停止规则**改变了样本的构成。\n\n### 数字有多吓人\n\n设真实转化率 50%、新版本其实毫无作用，每来一个观测就检一次，显著就停，误报率不是 5%，而是 **26.1%**。\n\n偷看次数与名义显著性的对照更实用：\n\n| 偷看次数 | 想得到真实的 5%，报告值需要达到 |\n|---|---|\n| 1 次 | 2.9% |\n| 2 次 | 2.2% |\n| 3 次 | 1.8% |\n| 5 次 | 1.4% |\n| 10 次 | 1.0% |\n\n也就是说，如果每天打开看一次、连看十天，你以为的 1% 显著性，实际只有 5% 的水平。看板越方便，这个问题越严重。",
+        "如果业务确实需要“有效就赶紧上”，正确做法不是偷看，而是换设计：\n\n- **序贯检验**：事先设定若干检查点，在检查点上做决策，显著性水平按多点校正；\n- **贝叶斯设计**：允许随时停止并给出有效推断，代价是需要先验与不同的解释框架。\n\n两者都比“肉眼盯着看板”严谨得多。没有这类设计时，最稳的纪律仍然是：定好样本量，跑完再看。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "multi",
+        "source_article": "134-A-B实验的陷阱.md",
+        "reference_section": "偷看为什么会让显著性失效 / 想早停又想正确：序贯与贝叶斯",
+        "source_sha256": "0e4d5bea43520a569da97f1deae418e3e27cc8cd990116fe611ede1ee61b067a",
+        "source_evidence": [
+          {
+            "section": "偷看为什么会让显著性失效",
+            "start_line": 7,
+            "end_line": 25,
+            "excerpt_sha256": "c05919e39047ee5ee846f636df3536659f08ed648e878b76fe81994079c0a957"
+          },
+          {
+            "section": "想早停又想正确：序贯与贝叶斯",
+            "start_line": 62,
+            "end_line": 67,
+            "excerpt_sha256": "f0785c336b5c134212f4cbc206d23cfc1926f7d92df29663ae57c6a5b52fc35c"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-027"
+      }
+    },
+    {
+      "query": "离线特征已按事件时间回溯，为什么事后回填仍可能给历史训练数据泄漏未来信息？",
+      "ground_truth": "事件时间符合过去时点，但回填记录的创建或可用时间可能更晚。点时间连接还应约束可用时间不超过样本时间，并按每条样本的时间计算 TTL，取当时可见的版本。",
+      "reference_contexts": [
+        "Feast 这类特征平台的关键机制叫 point-in-time join：给一张“实体 + 时间戳”的表，为每一行回溯到那个时间点，取当时可用的特征值。\n\n两个细节值得记住：\n\n- **回溯最多到 TTL**。超时没有可用值就不 join，而不是拿一个很旧的值凑数；\n- **TTL 是相对每一行的时间戳**，不是相对“现在执行查询的时刻”。这一点搞错，历史样本会取到完全无关的特征。\n\n它解决的是“训练样本必须还原当时的世界状态”这个根本问题。没有这层机制，用最新分区 join 历史标签，等于把未来信息喂给模型。",
+        "Feast 文档里还有一段很容易被忽略的说明：默认的点时间 join 只约束特征的**事件时间**；如果数据源带 `created_timestamp`，它只用于去重（同一事件时间取创建时间最新的那行），**并不会阻止“后来修正过的值”被取到**。\n\n也就是说，一个在样本时间之后才回填、修正的特征值，仍然可能出现在训练集里。要避免这一点，需要显式开启 `filter_by_created_timestamp=True`，给 join 加上 `created_timestamp <= entity_timestamp` 条件。\n\n这条对做数据回刷的团队尤其重要：**回刷是好事，但它会改变“当时能看到什么”**。训练集要的是当时可见的版本，不是修正后的版本。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "hard",
+        "source_article": "138-离线在线一致性.md",
+        "reference_section": "点时间 join 在做什么 / 回填数据是更隐蔽的泄漏",
+        "source_sha256": "b02e3682c17f16e35d625f2285e1c7fa3a79eb7b10d01a5d8deea0644d6e0777",
+        "source_evidence": [
+          {
+            "section": "点时间 join 在做什么",
+            "start_line": 19,
+            "end_line": 26,
+            "excerpt_sha256": "76fc8f72064fa88106691c60e729b67f125fc3bd5b9cd227dd6e9ad34feaa747"
+          },
+          {
+            "section": "回填数据是更隐蔽的泄漏",
+            "start_line": 30,
+            "end_line": 34,
+            "excerpt_sha256": "84b14b6c3741c9bd388b2308a7b11f90e7a9c60e32d9b3493048f8682b11b7d6"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-028"
+      }
+    },
+    {
+      "query": "一个特征在逻辑回归里的系数是 β，特征加一单位会怎样改变对数几率和几率？",
+      "ground_truth": "其他条件不变时，对数几率增加 β，事件发生的几率乘以 exp(β)。例如 exp(β)=1.5 时，几率变成原来的 1.5 倍。",
+      "reference_contexts": [
+        "这是它在风控、医疗等场景被偏好的原因：系数 β 表示该特征增加一个单位时**对数几率增加 β**；指数化后 exp(β) 就是几率比。\n\n若某特征 exp(β) = 1.5，则它每增加一个单位，事件发生的几率变为原来的 1.5 倍。这种“方向 + 幅度”的解释，在向业务方或监管说明模型时非常有用。\n\n前提仍是**特征标准化**，否则“一个单位”在不同特征间不可比（见 50 篇）。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "direct",
+        "source_article": "51-逻辑回归.md",
+        "reference_section": "系数就是对数几率的变化",
+        "source_sha256": "a5b4c09804ace81d672a4ef17c5e29ac2dd3b8c501b33a5dabf123b819939cad",
+        "source_evidence": [
+          {
+            "section": "系数就是对数几率的变化",
+            "start_line": 15,
+            "end_line": 19,
+            "excerpt_sha256": "b684335918671e96a561e8308aa8b172458d434813a9b625acf168255f754278"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-029"
+      }
+    },
+    {
+      "query": "有个词在某类的训练数据里一次都没出现，新文本一带它，那一类的分数就被归零。如何修？",
+      "ground_truth": "朴素贝叶斯的似然连乘中，只要一项为零就会压垮整体。用拉普拉斯平滑给计数加伪计数，通常加 1，使未观测特征的估计概率仍非零。",
+      "reference_contexts": [
+        "似然是连乘的。如果某个特征在某个类别的训练样本里从未出现，它的似然就是 0，**连乘后整个概率变成 0**——不管其他特征多支持这个类别。\n\n拉普拉斯平滑的做法是给每个计数加一个小的伪计数（通常加 1），保证没有零概率。参数 α 控制平滑强度：α 越大越平滑，越小越接近原始频率。\n\n这不是可选的优化，而是**必需品**——不加平滑的朴素贝叶斯在真实数据上几乎必然遇到零概率。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "paraphrase",
+        "source_article": "65-朴素贝叶斯.md",
+        "reference_section": "拉普拉斯平滑：零概率的灾难",
+        "source_sha256": "ac0d8c32fdbfc069886b45022bd6c1b42631984d49544779323a8d56c7d0014b",
+        "source_evidence": [
+          {
+            "section": "拉普拉斯平滑：零概率的灾难",
+            "start_line": 23,
+            "end_line": 27,
+            "excerpt_sha256": "c555e2e13b644e50cfa2bd3fb08900679222cad7a22f069655b553513374f34a"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-030"
+      }
+    },
+    {
+      "query": "同一知识库回答变差，如何做两组受控对照，分别判断是搜索漏料还是模型没有用好证据？",
+      "ground_truth": "固定生成提示和同批问题，只改检索并测上下文精确率和召回率，分析噪声和漏料。另固定已验证的正确材料，只换提示或生成模型，再看忠实度与相关性，用两组分别定位问题。",
+      "reference_contexts": [
+        "RAGAS 这类框架把检索质量拆成两个互补的指标：\n\n- **Context Recall（上下文召回）**：标准答案所需的信息，有多少出现在了检索结果里。低，说明漏了；\n- **Context Precision（上下文精度）**：检索结果里有多少是真正相关的。低，说明噪声多。\n\n两者一起看才有意义：召回高、精度低，是“塞了一堆，其中有一句对的”；精度高、召回低，是“每条都对，但缺关键那条”。前者会让模型分心，后者会让模型答不全。",
+        "想知道问题出在哪一侧，就把另一侧固定住：\n\n1. **固定检索结果，只评生成**：拿一批已经确认“材料正确”的样本，只换 prompt 或模型，看忠实度与相关性变化。这能排除检索波动。\n2. **固定生成 prompt，只评检索**：用同一套 prompt、同一批问题，只改切块、embedding、Top-K，看召回与精度变化。\n\n两种做法交替使用，才能把“改了什么导致变化”归因清楚。混在一起调，最常见的结局是两边都改了一点、整体没动，然后不知道哪一步起了作用。\n\n### 三个可落地的观测点\n\n- **记录每次回答引用了哪些片段**（citation id）：出问题时能立刻回到材料，而不是重跑一遍；\n- **单独统计“检索到但没答对”的样本**：这是提升最快的一类，通常指向上下文组装或 prompt 约束；\n- **把检索指标与生成指标画在同一张趋势图上**：版本迭代时，两者的相对变化比绝对值更有信息量。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "multi",
+        "source_article": "144-检索质量与生成质量的耦合.md",
+        "reference_section": "检索侧：该出现的有没有出现 / 拆分评估的两种固定法",
+        "source_sha256": "8b2172dcafa69c92bf1b80d152276cde063b06b977d6e2e3c7faa97fb3ee5b04",
+        "source_evidence": [
+          {
+            "section": "检索侧：该出现的有没有出现",
+            "start_line": 13,
+            "end_line": 18,
+            "excerpt_sha256": "9b20b3789eec3252d6b50f49736fb73b3cd67bc29b896c978ea131372614a7c9"
+          },
+          {
+            "section": "拆分评估的两种固定法",
+            "start_line": 32,
+            "end_line": 43,
+            "excerpt_sha256": "681d3cf40486de3bf78598f2cdffcfc74bcf834c74f3642fcfe5f289afd84af1"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-031"
+      }
+    },
+    {
+      "query": "上下文窗口更大，能不能把草稿、旧版本和无关材料一起塞进去，以提高答案质量？",
+      "ground_truth": "资料列出三项代价：关键证据的注意力被稀释，推理成本和延迟增加，旧稿或无关资料可能与正确答案冲突。优先选择高相关且保留结构的证据。",
+      "reference_contexts": [
+        "三个原因叠加：\n\n1. **注意力被稀释**。无关内容越多，关键句的相对权重越低，模型更容易抓住显眼但不相关的内容。\n2. **成本随长度上升**。长上下文的单次推理成本更高，而且通常不是线性增长，延迟也随之变差。\n3. **干扰与矛盾**。塞进去的旧版本、草稿、无关文档会与正确答案冲突，模型可能引用过期信息。\n\n所以“检索出高相关片段 + 保留结构”往往优于“全都给它看”。这不是复古，而是把有限的位置留给最该看的内容。\n\n顺带一个成本直觉：上下文翻倍，费用大致也翻倍甚至更高，而正确答案需要的证据往往只有几百 token。为“可能用得上”的 90% 内容付费，是长上下文最容易被忽略的浪费。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "hard",
+        "source_article": "142-上下文窗口不是记忆.md",
+        "reference_section": "塞满为什么可能更差",
+        "source_sha256": "57dd9c7845ef5e750281abcbd0819481deda8aedfacfbcf3b6625e93ea54c117",
+        "source_evidence": [
+          {
+            "section": "塞满为什么可能更差",
+            "start_line": 26,
+            "end_line": 34,
+            "excerpt_sha256": "12206cdd680b6a1295f4b87c1916c2a3a59d1260b7023bafabc8886b64a0c788"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-032"
+      }
+    },
+    {
+      "query": "真实序列里出现 0 时，MAPE 在数学上遇到什么问题？",
+      "ground_truth": "MAPE 的相对误差以真实值为分母，真实值为 0 时不可定义，真实值接近 0 时单个样本会放大总指标。可考虑 sMAPE 或 WAPE。",
+      "reference_contexts": [
+        "MAPE 是平均绝对百分比误差，用相对误差衡量，看起来最“业务友好”——“平均误差 5%”任何人都能理解。\n\n但它有一个分母问题：**真实值接近 0 时，相对误差会爆炸**。如果序列里有 0，MAPE 直接不可定义；如果有接近 0 的小值，单个样本就能主导整个指标。\n\n所以在需求预测、流量预测这类常有零值的场景里，MAPE 会给出误导性结果。替代方案是 **sMAPE**（分母用真实值与预测值之和）或 **WAPE**（总绝对误差除以总真实值），后者在零值多时更稳。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "direct",
+        "source_article": "62-回归评估指标.md",
+        "reference_section": "MAPE 的致命缺陷",
+        "source_sha256": "21dcda51bc2562a811cef490606f65cb7e9354fc8ac84617a8bdbf09eb989a45",
+        "source_evidence": [
+          {
+            "section": "MAPE 的致命缺陷",
+            "start_line": 23,
+            "end_line": 27,
+            "excerpt_sha256": "0db738c00caf2e77c54e2732b86b53caffabe1a6616c1ed7007525405ad81b0a"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-033"
+      }
+    },
+    {
+      "query": "只许查自己公司的文档，但向量库先取前几条再筛，结果只剩一条。怎么选过滤顺序？",
+      "ground_truth": "强租户条件可在向量检索前先限定候选集合，避免后过滤切走全局 Top-K 中的大部分结果。弱过滤可以先放大 K 再过滤，前过滤后候选很少时需注意索引效率。",
+      "reference_contexts": [
+        "实际业务几乎都要带过滤条件（如“只看某租户的文档”“只要近一年的”）。这时有两种做法：\n\n**后过滤（post-filter）**：先检索 Top-K，再按条件筛。问题是要筛掉很多，可能筛完只剩几条，召回严重不足。\n\n**前过滤（pre-filter）**：先按条件缩小候选集，再在其中检索。召回好，但如果过滤后剩余很少，索引效率会下降。\n\n实践中常用混合策略：过滤条件强的走前过滤，弱的走后过滤并放大 K。**这是 RAG 系统里最容易被忽略的召回损失来源**——向量检索本身召回 95%，加上过滤后实际可能只有 60%。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "paraphrase",
+        "source_article": "93-向量检索与近似最近邻.md",
+        "reference_section": "过滤与检索的耦合",
+        "source_sha256": "1360426e7bf437d36113fd77409e89b883ebbe1ed2cb1095a77ad7298f9b71e5",
+        "source_evidence": [
+          {
+            "section": "过滤与检索的耦合",
+            "start_line": 33,
+            "end_line": 39,
+            "excerpt_sha256": "f63014c2ca33781e80182a5bd944af747e284d4a7b0e6d185a5be2dc1b3e1244"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-034"
+      }
+    },
+    {
+      "query": "计划替换向量模型，怎样先评估新模型，确认后又要同步更新哪些组件？",
+      "ground_truth": "用覆盖不同类型的代表性查询，标注正确片段并对比 Recall@5、MRR、延迟和成本。切换时需要重建索引、同时更换查询侧模型、记录版本并重跑评测，避免混用不同向量空间。",
+      "reference_contexts": [
+        "不需要标注几千条，抽 50–100 条真实查询即可，关键是**真实**：\n\n1. 从线上日志或客服记录里随机抽 query，覆盖头部与长尾；\n2. 为每条标注 1–3 个“正确片段”（文档 ID + 段落位置）；\n3. 对每个候选模型跑检索，计算 **Recall@5** 与 **MRR**；\n4. 同时记录延迟与单次查询成本。\n\n三条实践提醒：\n\n- **不要只看相似度分数**。不同模型的分数分布不可比，只有排序结果可比。\n- **不要只测头部 query**。头部效果好是必然的，长尾才见差异。\n- **保留一份人工判断**。自动指标会奖励“字面相似但答非所问”的片段。",
+        "换 embedding 模型不是改一行配置：\n\n- **必须重建索引**。向量空间变了，新旧向量不能混用；百万级文档意味着一次全量重算。\n- **必须同步更新查询侧**。索引与查询必须用同一个模型、同一版本。\n- **必须记录版本**。索引元数据里写上模型名与版本号，否则半年后没人知道这份索引是怎么来的。\n- **必须重跑评测**。换模型后召回分布会变，原来的 Top-K 与阈值都需要重新校准。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "multi",
+        "source_article": "146-Embedding模型的选型.md",
+        "reference_section": "自建评测：50–100 条真实 query 就够 / 换模型的隐性成本",
+        "source_sha256": "d9d3603870ecdefae398e5f9b64826cf7b2fb79e801396a34f63533dadd8f451",
+        "source_evidence": [
+          {
+            "section": "自建评测：50–100 条真实 query 就够",
+            "start_line": 27,
+            "end_line": 38,
+            "excerpt_sha256": "4359a713043ace55f5474370e70d8ac8bf1464586c4f4a4b0952cac8fb30fbc1"
+          },
+          {
+            "section": "换模型的隐性成本",
+            "start_line": 42,
+            "end_line": 47,
+            "excerpt_sha256": "07dfabea1ced172204ec4fff858a1d641ac3e3b1d328e13b8f8e2ce99244aa76"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-035"
+      }
+    },
+    {
+      "query": "看到 250 token 加 125 重叠时召回更高，可以把同一重叠比例当成所有模型的默认值吗？",
+      "ground_truth": "不能直接推广。该小上下文模型示例中召回从无重叠的 0.771 提升到 0.824；在文中另一条件下，重叠冗余可能损害精度。应结合实际模型与块大小评测。",
+      "reference_contexts": [
+        "重叠不是越多越好。同一研究显示，在小上下文模型（all-MiniLM-L6-v2）上：\n\n- TokenText 250 + 重叠 125：召回 **0.824**（该组最高）；\n- 同样 250 但无重叠：降到 **0.771**。\n\n也就是说，模型上下文能力较弱时，重叠是保住召回的必需品；而在大模型、块大小 400 以内时，重叠带来的冗余反而拖累精确率与 IoU。判断依据是“你的模型 + 你的块大小”，不是通用规则。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "hard",
+        "source_article": "147-长文档切块的十种策略.md",
+        "reference_section": "重叠什么时候必要",
+        "source_sha256": "d80d0a950c735354ee57d5bb247b12393129de1f55117d20e63e0489ec8d4766",
+        "source_evidence": [
+          {
+            "section": "重叠什么时候必要",
+            "start_line": 51,
+            "end_line": 56,
+            "excerpt_sha256": "526b9c1d5621fe03127bd1744cbbbbf1d6516cd165ecd4d91f62ee5a2e1d8d70"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-036"
+      }
+    },
+    {
+      "query": "Transformer 自注意力如果没有位置信息，打乱词序会对输出造成什么变化？",
+      "ground_truth": "自注意力对顺序本身不敏感，输入元素重新排列时结果随之置换。需要额外注入位置信息，例如固定正弦位置编码或可学习位置嵌入。",
+      "reference_contexts": [
+        "自注意力是对所有位置做加权求和，**它天生对顺序不敏感**——打乱输入顺序，结果只是跟着置换。\n\n所以必须额外注入位置信息。两种主流做法：**正弦位置编码**（固定的、可外推到更长序列）与**可学习位置嵌入**（灵活但受训练长度限制）。\n\n“去掉位置编码模型就无法区分词序”不是理论推测，是可以直接验证的：把位置编码清零，模型在需要顺序信息的任务上性能会立刻崩掉。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "direct",
+        "source_article": "78-Transformer架构.md",
+        "reference_section": "位置编码：自注意力本身无序",
+        "source_sha256": "be44762c46c3242c09c29e7deb498785578198cb277b32e05c7ae12583ea3a93",
+        "source_evidence": [
+          {
+            "section": "位置编码：自注意力本身无序",
+            "start_line": 26,
+            "end_line": 30,
+            "excerpt_sha256": "0729eace1adaae2fa9c918922284c2ac680d7a35919d6fb3301342efcc542e3c"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-037"
+      }
+    },
+    {
+      "query": "审批点停在那儿，刷新后要把审批意见送回原任务，需要保留哪些信息？",
+      "ground_truth": "用 checkpointer 保存中断时的状态，恢复时使用同一个 thread_id 找回对应任务。批准、拒绝或修改意见作为 resume 值传入。",
+      "reference_contexts": [
+        "interrupt 必须配**checkpointer** 才有意义。没有检查点，中断后的状态无处保存，就无法恢复。\n\n三个概念要分清：\n\n**checkpointer**：负责持久化状态的组件（内存、SQLite、Postgres 等后端）。\n\n**thread_id**：标识一次会话/一条流程。恢复时必须用同一个 thread_id，否则找不到对应状态。\n\n**resume 值**：审核人给出的结果（批准/拒绝 + 修改意见），恢复时作为输入传入。\n\n```python\n# 示意：中断与恢复的形态\ndef approval_node(state):\n    decision = interrupt({\"question\": \"是否批准这笔退款？\", \"amount\": state[\"amount\"]})\n    return {\"approved\": decision[\"approved\"]}\n\n# 恢复（伪代码）\ngraph.invoke(Command(resume={\"approved\": True}), config={\"configurable\": {\"thread_id\": \"t-123\"}})\n```\n\n（上面是形态示意，`interrupt` 与 `Command(resume=...)` 的具体 API 以 LangGraph 当前版本文档为准。）"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "paraphrase",
+        "source_article": "N20-LangGraph人工审核与恢复执行.md",
+        "reference_section": "恢复执行的关键：检查点",
+        "source_sha256": "fd07487b4740340bb2c4b1fd5776fcf08e45990cf67527a64dc583b4d50449ba",
+        "source_evidence": [
+          {
+            "section": "恢复执行的关键：检查点",
+            "start_line": 29,
+            "end_line": 49,
+            "excerpt_sha256": "2621812ef75875234c13bddc11eb326b82ca72fc740172391f359c42b74cb82a"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-038"
+      }
+    },
+    {
+      "query": "一次批量工具调用有成功项、超时项和 403 项，怎样决定重试和返回内容？",
+      "ground_truth": "保留并反馈已经成功的明细，不重放成功项。只有暂时失败且可幂等的超时项进入有次数和时间上限的退避重试。403 属权限问题，停止重试并说明原因或换授权路径。",
+      "reference_contexts": [
+        "同一个“失败”背后是完全不同的处理逻辑，混在一起写就是灾难。\n\n**可重试的失败**：超时、连接中断、限流（429）、临时不可用（503）。这类失败有共同点——**再试一次可能成功**，且重复执行不会产生额外副作用（幂等）。\n\n**不可重试的失败**：参数错误（400）、权限不足（403）、资源不存在（404）。这类失败再试还是错，**必须改输入或换路径**。\n\n**部分成功**：批量操作里一部分成功、一部分失败。这类最容易被漏掉——代码里写 `try/except` 一把抓，结果把“成功了 8 条”也当失败上报了。\n\n分类的价值在于：**可重试的交给重试器，不可重试的交给模型改参数，部分成功的要把明细交回去**。",
+        "重试不是“再试一次”这么简单，三个约束缺一不可：\n\n**幂等**。重试的前提是重复执行安全。查询天然幂等；创建、支付类必须带幂等键（见 N17）。**没做幂等的操作不能自动重试**——否则一次超时会导致重复扣费。\n\n**退避**。失败后立刻重试几乎一定再失败（限流窗口还没过）。要指数退避加随机抖动：0.5s、1s、2s、4s，加 ±20% 随机量避免多个请求同时重试（惊群）。\n\n**上限**。必须设最大重试次数（通常 2–3 次）和总时长上限。无限重试等于把一次失败放大成一次事故。\n\n一句话原则：**重试只用于“临时性、幂等”的失败，其余一律不重试。**"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "multi",
+        "source_article": "N21-Agent工具失败恢复.md",
+        "reference_section": "先把失败分三类 / 重试的三个约束",
+        "source_sha256": "e090cbf4242c4eba2c7d03146b9262e5af8ccb360424aabb98f9c1aab8499251",
+        "source_evidence": [
+          {
+            "section": "先把失败分三类",
+            "start_line": 7,
+            "end_line": 15,
+            "excerpt_sha256": "88e7447c975efdf0887a6744165363f93a62ffe463b7239184aa718b19d3bec7"
+          },
+          {
+            "section": "重试的三个约束",
+            "start_line": 19,
+            "end_line": 27,
+            "excerpt_sha256": "5546f8e1ed27fdafc7abf3881e9aef2d811e4c101a4e30ad7d4df0d05d620fd2"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-039"
+      }
+    },
+    {
+      "query": "同一道题跑十次后，能否把十次记录当成十道独立题，以此缩小评测误差条？",
+      "ground_truth": "同一题的重复测量相互关联。按独立题来计会低估方差、夸大差异；应按题或适当分组统计，报告区间，并在未参与调参的留出集复核。",
+      "reference_contexts": [
+        "三条可执行的做法：\n\n1. **报告置信区间**，而不只是一个点估计。两个模型的区间重叠时，别急着宣布胜出。\n2. **注意样本不独立**。同一道题跑多次、同一用户的多条提问，都不是独立样本；把它们当独立样本会低估方差，让差异看起来比实际显著。\n3. **用留出集**。调 Prompt 时看的那批题，已经“被用过”了；最终结论要在没参与调优的留出集上给出。\n\n再加一条工程纪律：评测集版本化，任何模型或 Prompt 变更都跑回归，记录分数与区间变化。这样“感觉变好了”才会变成可比较的证据。\n\n还有一个容易忽略的效力问题：如果你同时比较五个变体，只挑最好的那个上线，那“最好”里有一部分是运气。变体越多，越需要在留出集上复核，或者一开始就按多重比较来校正预期。这条规则不复杂，但能挡掉大量“发布即回退”的循环。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "hard",
+        "source_article": "149-评测集怎么造才不骗自己.md",
+        "reference_section": "分数要带误差条",
+        "source_sha256": "23925aa79dceb5ee4434e340b90b46974119224877a05e037691513d5cba46ca",
+        "source_evidence": [
+          {
+            "section": "分数要带误差条",
+            "start_line": 49,
+            "end_line": 57,
+            "excerpt_sha256": "d5758b4d4c7631724dbea65308bf26846a5eae4e01c61e707c42c2402569abd6"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-040"
+      }
+    },
+    {
+      "query": "同一套工具要由 IDE、Web 和命令行共享，MCP 把工具部署在哪里？",
+      "ground_truth": "把工具抽成独立 MCP Server，通过协议与各个 Host 通信，让多个客户端复用同一套工具；相应增加进程通信、部署与故障点。",
+      "reference_contexts": [
+        "MCP 把工具从应用里抽出来，变成独立的 Server，通过协议与 Host 通信。\n\n解决的是函数调用的三个隐含假设：工具与调用方同进程、只有一个调用方、权限由调用方自己管。当这三条中有一条不成立时，MCP 才开始有价值。\n\n典型场景：\n\n- 同一套工具要给 IDE、Web、命令行同时用；\n- 工具需要独立部署、独立凭证（比如访问生产数据库）；\n- 要接入别人写好的工具服务。\n\n代价是**多一层进程通信、多一套部署、多一处故障点**。如果只是单应用内部的三五个函数，上 MCP 是给自己找麻烦（N16 篇有更详细的边界讨论）。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "direct",
+        "source_article": "N15-工具调用的三种实现怎么选.md",
+        "reference_section": "MCP：标准化与复用",
+        "source_sha256": "6eabc5c366080ca0eff52236a26c0a2348f328bcdab9a0dd47d4832c89af3e0a",
+        "source_evidence": [
+          {
+            "section": "MCP：标准化与复用",
+            "start_line": 17,
+            "end_line": 27,
+            "excerpt_sha256": "6b42e505c3c1ff9ab82b946c7ffd0280f59009a8dfd9c9f706467a73c5a13af3"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-041"
+      }
+    },
+    {
+      "query": "面试官点引用时翻到 PDF 对不上页，两个相邻引用还分成两截，怎么改？",
+      "ground_truth": "明确区分 PDF 物理页和文内逻辑页码，必要时保存映射。把偏移绑定到持久化或可复现的解析文本，对相邻块的引用合并连续区间。",
+      "reference_contexts": [
+        "用户最想要的是“第几页”。但页码有个陷阱：**PDF 的物理页 ≠ 逻辑页码**（有封面、目录、罗马数字页码时不一致）。\n\n所以要么明确标注“PDF 第 N 页”（物理页），要么在解析时记录逻辑页码映射。**含糊地说“第 12 页”，用户翻到第 12 页发现不对，信任就没了。**\n\n偏移定位的两个实现要点：\n\n**偏移要基于解析后的文本**，并且这个文本要能持久化（存起来或可复现）。如果每次查询都重新解析，偏移会漂移。\n\n**跨块引用要合并区间**。如果一个答案引用了相邻的两个块，应该合并成一个连续区间展示，而不是给两段割裂的引用。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "paraphrase",
+        "source_article": "N27-引用溯源怎么做.md",
+        "reference_section": "页码与偏移：定位到原文",
+        "source_sha256": "eaa53867e4b751bb593abf858f2bfb71fe106904812e69cad5961c585c7c7b86",
+        "source_evidence": [
+          {
+            "section": "页码与偏移：定位到原文",
+            "start_line": 37,
+            "end_line": 45,
+            "excerpt_sha256": "de3f17166f78f3235e088cb6559f908b9130efa87d8837c7cb5c5df3f9ffc211"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-042"
+      }
+    },
+    {
+      "query": "一个 Agent 既会循环，也会在单步连调许多外部工具。应该限制哪些预算，达到上限时如何结束？",
+      "ground_truth": "同时限制最大步数、总 Token 和工具调用次数，分别管住不收敛、上下文成本及外部压力。耗尽时明确状态，优先返回已完成的部分，高成本继续执行可请求用户确认。",
+      "reference_contexts": [
+        "预算至少要三个维度，因为它们防的东西不同：\n\n**步数（最大迭代次数）**。防循环不收敛。这是最基础的一层，也是唯一必须有的。\n\n**token 总量**。防上下文膨胀与成本失控。长对话里每轮都要带上全部历史，token 消耗是平方级增长的。\n\n**工具调用次数**。防对下游服务的压力。一次 Agent 跑 50 步，可能产生 80 次工具调用，其中很多是重复的。\n\n三层缺一不可：只有步数限制，单步可能调用几十个工具；只有 token 限制，可能有大量廉价但高频的调用。",
+        "关键不是“停下来”，而是**怎么停**。三种做法，效果差别很大：\n\n**硬截断**（直接返回错误）：最省事，但用户拿到的是一个无用的报错。\n\n**优雅收尾**（把已完成的部分整理成答复）：告诉用户“已查到这些，但还没查完”。这是多数场景的最佳选择——**部分结果比没有结果有用**。\n\n**请求确认**（问用户是否继续）：适合高成本任务。但要注意：确认本身也消耗一轮，别让它变成新的循环。\n\n无论哪种，都要**明确告知用户预算已用完**，而不是假装任务完成。这一点和 N21 的兜底话术是同一条原则：**不确定时必须说不确定**。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "multi",
+        "source_article": "N23-Agent执行预算怎么设.md",
+        "reference_section": "三个维度各自防什么 / 超预算时怎么退出",
+        "source_sha256": "7b1a1e1309824919f82453c1a56bb77603de1b97ca867a4186d624a73784d97b",
+        "source_evidence": [
+          {
+            "section": "三个维度各自防什么",
+            "start_line": 19,
+            "end_line": 27,
+            "excerpt_sha256": "f3f8f00148fd488db0450503e9a6f93e73458bced7c74fe9a129e82f2d64801b"
+          },
+          {
+            "section": "超预算时怎么退出",
+            "start_line": 49,
+            "end_line": 57,
+            "excerpt_sha256": "4b07955994f1b5bb5df367438bab877ce478ff077536042be0ca9c3bf333f81e"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-043"
+      }
+    },
+    {
+      "query": "把所有不确定的回答都改成拒答，幻觉率下降，为什么知识助手仍可能更难用？",
+      "ground_truth": "阈值提高会让一部分本可回答的问题也被拒，覆盖和有用性下降。资料建议按场景取舍，高风险任务应有引用与复核，低风险辅助可在明确标注的情况下提供推测。",
+      "reference_contexts": [
+        "这是产品上最需要提前想清楚的一条。让模型“不确定就拒答”，幻觉率确实会降，但大量本可回答的问题会变成“我不知道”；反过来，鼓励它多答，幻觉又会上升。\n\n所以不该追求“零幻觉”，而应该**按场景设权衡点**：\n\n- 医疗、法律、金额计算：宁可拒答，必须带引用与人工复核；\n- 内部知识检索、写作辅助：允许推测，但要标注“以下为推测”；\n- 闲聊与创意：几乎不需要约束。\n\n把这条写进产品文档，比在 prompt 里反复强调“不要编造”有用得多。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "hard",
+        "source_article": "148-幻觉的工程学分类.md",
+        "reference_section": "降低幻觉常常降低有用性",
+        "source_sha256": "65471704ad3402c6fe7cab065070b62798d483298a53b5d5baa89b33a29c0bef",
+        "source_evidence": [
+          {
+            "section": "降低幻觉常常降低有用性",
+            "start_line": 30,
+            "end_line": 38,
+            "excerpt_sha256": "16af6c55a256a2502c75b8c60434ebc7c0bb4e5b683d69c74d5c62f0ff126f6d"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-044"
+      }
+    },
+    {
+      "query": "LangGraph State 同时保存历史消息、工具审计记录和当前状态，Reducer 分别该怎么选？",
+      "ground_truth": "历史消息和审计记录采用追加的 reducer；当前值通常用默认覆盖。保留累积记录所需字段即可，不应把整个状态都改成追加。",
+      "reference_contexts": [
+        "这是最容易设计错的地方。默认行为是**覆盖**：节点返回什么，字段就变成什么。\n\n但很多字段需要的不是覆盖，而是**追加**：\n\n- **对话消息**：每轮要追加，不是替换，否则历史丢失；\n- **工具调用记录**：追加，用于审计；\n- **已收集的发现**：追加，逐步累积。\n\n所以要用 reducer 声明为追加：\n\n```python\n# 示意\nmessages: Annotated[list, add_messages]\n```\n\n**设计要点**：先问每个字段“多次更新后应该变成什么”，再决定用覆盖还是追加。判断标准很直接——**如果这个字段是“历史”，就用追加；如果是“当前值”，就用覆盖。**\n\n一个常见的错误是把 messages 设成覆盖式，结果多轮对话只剩最后一轮，模型完全失忆。\n\n另一个错误是**把整个状态设成追加式**。看起来安全，实际会导致状态无限增长，上下文爆炸。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "direct",
+        "source_article": "N19-LangGraph状态设计.md",
+        "reference_section": "Reducer：决定“新值怎么合并进旧值”",
+        "source_sha256": "b667adfafceac73c1040a3ff1f5103d65b1a2166316828fc18bc13e9653e0dda",
+        "source_evidence": [
+          {
+            "section": "Reducer：决定“新值怎么合并进旧值”",
+            "start_line": 23,
+            "end_line": 42,
+            "excerpt_sha256": "831bd03c462c25e2ec9311179c843efc18b3810c62c03959f6b40deb0dcb49e4"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-045"
+      }
+    },
+    {
+      "query": "两条检索结果看着都像在凑数，我该怎么决定是继续答还是承认缺材料？",
+      "ground_truth": "结合前两名分差、可用的重排相关性分数，以及模型对材料能否支撑回答的判断。可先粗筛，再检查语义依据，最后明确说明缺失的信息。",
+      "reference_contexts": [
+        "判断依据不能只看检索分数——不同查询的分数分布差异很大，固定阈值会误判。\n\n三个更可靠的信号：\n\n**最高分与次高分的差距。** 如果 Top-1 是 0.82、Top-2 是 0.31，说明 Top-1 是真匹配；如果是 0.52 和 0.51，说明都是勉强凑数。\n\n**重排分数**（如果有重排）。交叉编码器给出的相关性分数比向量相似度更可靠。\n\n**让模型自己判断。** 在提示里明确要求“如果提供的材料不足以回答，直接说明缺什么”。这比任何阈值都灵活——**模型能看到语义层面的不匹配，而分数看不到**。\n\n实践做法是三者结合：先用分数粗筛（明显过低的直接拒），再用模型细判（材料是否足够），最后用话术把缺口说清楚。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "paraphrase",
+        "source_article": "N28-检索不到答案时怎么回答.md",
+        "reference_section": "怎么判断“真的没有”",
+        "source_sha256": "3533336137d6987d14edd572d2f03baae42632ee5225c90770ab73058ec411aa",
+        "source_evidence": [
+          {
+            "section": "怎么判断“真的没有”",
+            "start_line": 48,
+            "end_line": 58,
+            "excerpt_sha256": "550bde1a2b07bc6fafee306cc9f2330dcfde64bedc775f763df52dc56a483b17"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-046"
+      }
+    },
+    {
+      "query": "每次改检索参数都要做回归，怎样分别测召回和回答，并让开发者能定位哪道题变差？",
+      "ground_truth": "检索侧测正确证据是否找到及其排位，例如 Recall@K、MRR；生成侧测正确性、忠实度和引用。改动后跑同一测试流程，保存指标对比、退化题目和这些题的实际输出。",
+      "reference_contexts": [
+        "这是最重要的设计决定。**不能只测“最终答案对不对”**，因为无法定位问题；也不能只测“检索对不对”，因为检索对了生成也可能错。\n\n所以要分层：\n\n**检索层**：正确的内容有没有被召回、排在第几位。指标是 Recall@K（正确片段是否在 Top-K 内）和 MRR（正确片段排多靠前）。\n\n**生成层**：在给定正确片段的前提下，答案是否正确、是否忠实于片段（没有编造）、引用是否准确。\n\n分层之后，退化能被定位：Recall 掉了是检索问题，Recall 没变但答案错了是生成问题。",
+        "三个触发时机：\n\n**每次改动 Prompt 或检索参数后**（必跑）。这类改动最频繁，影响面最大。\n\n**换模型或换嵌入模型后**（必跑）。这是系统性变更，所有结果都会变。\n\n**每日定时跑一次**（建议）。防止知识库更新导致的静默退化——文档变了，原本能答的问题可能答不上了。\n\n实现上，一次完整跑要输出四样东西：**总体指标对比、分项指标对比、退化样本清单、以及每个退化样本的实际输出**。最后一项最重要——**光看数字不知道该怎么改，看具体输出才知道**。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "multi",
+        "source_article": "N29-RAG回归测试流水线.md",
+        "reference_section": "回归测试要测什么：分两层 / 流水线怎么跑",
+        "source_sha256": "4a95e4b250335ebd0d5ff09b97e8a58685c5334fe3b0a1cf74e4d365a8c3f363",
+        "source_evidence": [
+          {
+            "section": "回归测试要测什么：分两层",
+            "start_line": 7,
+            "end_line": 15,
+            "excerpt_sha256": "9361ce42bde9bd10680a6d0b8646eae80fe49d213d6a7cff58bc170cfeccd2a2"
+          },
+          {
+            "section": "流水线怎么跑",
+            "start_line": 47,
+            "end_line": 55,
+            "excerpt_sha256": "90d2a87bf004b2fe5486344594f91543d1be7aad534fc14d528e0e186dd8c273"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-047"
+      }
+    },
+    {
+      "query": "输出通过了 JSON Schema，能直接落库一条结束日期早于开始日期的记录吗？",
+      "ground_truth": "结构通过只说明字段格式满足要求。还要验证日期顺序等跨字段规则，以及必要的范围、枚举约束；语义检查通过后才交给下游。",
+      "reference_contexts": [
+        "两者常被混为一谈，差别其实很关键：\n\n- **JSON mode**：只保证输出是合法 JSON，不保证符合你给的字段结构。多个字段、少个字段、类型不对，都可能发生。\n- **Structured Outputs**：保证输出匹配你提供的 JSON Schema。开启 strict 之后，字段名、类型、必填项都按 schema 来。\n\n如果下游是代码解析，这个差别就是“偶尔报错”和“稳定不报错”的差别。",
+        "格式对了、内容荒谬，是比解析失败更危险的情况——因为它不会报错，会直接进入下游。\n\n三类必查：\n\n- **范围**：金额是否为正、比例是否在 0 到 1、日期是否在未来；\n- **枚举**：状态字段是否在约定集合内；\n- **交叉一致性**：明细之和是否等于总额、开始时间是否早于结束时间。\n\n用 Pydantic 或 JSON Schema 做第一层（格式），再用业务规则做第二层（语义）。两层都过，才允许落库或调用下游。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "hard",
+        "source_article": "155-结构化输出的可靠性.md",
+        "reference_section": "JSON mode 与 schema 约束的区别 / 语义校验不能省",
+        "source_sha256": "5f9545b417df3fb7186bb865306128cb031938ea65e968e2afdf928b85160660",
+        "source_evidence": [
+          {
+            "section": "JSON mode 与 schema 约束的区别",
+            "start_line": 7,
+            "end_line": 12,
+            "excerpt_sha256": "e02378bcc4819dfe0b2b7e30c7525395f74274212ca60be5c22ca2840800f4eb"
+          },
+          {
+            "section": "语义校验不能省",
+            "start_line": 38,
+            "end_line": 46,
+            "excerpt_sha256": "846728ac42705bcab06e570a92cc9d97c147cfba6e0c0a2dd593a297c4361351"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-048"
+      }
+    },
+    {
+      "query": "想为实习转正做准备，第一周和之后每两周分别应该做什么？",
+      "ground_truth": "第一周问清转正标准和评估时间。随后每两周同步进展并留存可查记录，为之后展示独立负责的模块和转正答辩积累材料。",
+      "reference_contexts": [
+        "1. **入职第一周问清转正标准与评估时间**，别等到最后才试探；\n2. **每两周同步进展**，留下可查记录，让主管“看得见”你的产出；\n3. **争取一个能独立负责的小模块**，比打杂更能证明能力；\n4. **把实习产出整理成可展示清单**，转正答辩直接复用；\n5. **转正答辩前整理“我解决了什么问题”清单**，用数据说话，而非感受。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "direct",
+        "source_article": "053-实习转正是最稳的入口.md",
+        "reference_section": "怎么做",
+        "source_sha256": "8ed140acd946e0777d3ea347acc1218ac2eeb0c596b833bd8ff83af75aa285ee",
+        "source_evidence": [
+          {
+            "section": "怎么做",
+            "start_line": 41,
+            "end_line": 45,
+            "excerpt_sha256": "2f75b0e02fcc4c4ed2c3f13123453bda43bf9ed8d8af8c4f5f51f123ca51483e"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-049"
+      }
+    },
+    {
+      "query": "面试前我只有半小时，除了翻公司官网，怎么准备能在面试中验证的判断？",
+      "ground_truth": "查看技术博客和公开代码等实际工程材料，尝试与在职员工交流，围绕目标、代码文档和历史决策收集信息。将所得信息写成待验证假设，面试时带着具体假设求证。",
+      "reference_contexts": [
+        "1. **看官网、财报、技术博客、开源仓库**：开源仓库尤其有用——它直接告诉你团队真实的工程水平与关注点；\n2. **找在职员工聊 15 分钟**：校友优先，15 分钟足够问清“这个组现在最头疼的是什么”；\n3. **把答案写成 5 条假设，面试中验证**：用“我理解你们现在主要在解决 X，对吗”开场，既显示准备，又当场验证；\n4. **按 AI 的三类上下文分头收集**：目标、代码与文档、过往决策与理由——照着这个框架，不会漏。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "paraphrase",
+        "source_article": "068-面试前的信息收集清单.md",
+        "reference_section": "怎么做",
+        "source_sha256": "749eab44466fc79f6edef684c5287b56360874d49109e8f902aa99caa4a1c401",
+        "source_evidence": [
+          {
+            "section": "怎么做",
+            "start_line": 38,
+            "end_line": 41,
+            "excerpt_sha256": "06de73d9e71504d501afbbc9f2b45f2f31a17b1c2022ec7e83b66ec14798e9b0"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-050"
+      }
+    },
+    {
+      "query": "两份实习各说自己有转正机会和导师，面试最后怎样问到可核实的比较信息？",
+      "ground_truth": "问上一届共有多少实习生、其中转正多少及最近先例；再问导师实际带几人、负责什么、是否有定期一对一反馈，以区分名义安排和真实带教。",
+      "reference_contexts": [
+        "如果这段实习的目标是转正，那转正率就是第一优先级。但直接问“转正率高吗”得不到真话，因为对方没有动力说实话。\n\n**有效的问法是问具体数字**：“上一届实习生一共有几个，最后转正了几个？”——这个问题无法用“看表现”糊弄过去，要么给数字，要么说明“这是第一批实习生”（那也提供了信息）。\n\n如果对方说“我们没有固定名额，看表现”，可以追问：“那历史上有没有实习生转正过？最近一次是什么时候？”有先例说明通道存在，没有先例基本等于没有。\n\n另一个判断角度是**这个团队为什么招实习生**：如果是补人力缺口（有人离职），转正概率通常高；如果只是“试试看有没有好苗子”，概率低。",
+        "“有导师”和“有人带”是两件事。有的团队名义上配导师，实际上导师自己忙得没时间管你。\n\n判断方法：\n\n**问导师带几个人。** 带 1–2 个说明有时间；带 5 个以上基本只能给你派活。\n\n**问导师的角色。** 是团队的技术负责人（能决定你的任务和评价），还是随便指派的资深同事（说话不算数）？\n\n**问反馈机制。** “多久做一次一对一沟通？”有固定节奏的团队，通常真的在带人；说“有问题随时问”的，往往意味着没人主动管你。\n\n对第一份实习来说，**有人带的边际价值远大于公司名气**。因为你需要的是“做事方法的示范”，而不只是“在大厂待过”这个标签。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "multi",
+        "source_article": "N06-多个实习offer怎么选.md",
+        "reference_section": "转正率：最关键也最容易问错 / 导师：有没有人真的带你",
+        "source_sha256": "156333244c87fc8c34eb216f6792bfc2dbeda0c2b2378bfef205c7b9629abcfb",
+        "source_evidence": [
+          {
+            "section": "转正率：最关键也最容易问错",
+            "start_line": 7,
+            "end_line": 13,
+            "excerpt_sha256": "35f5920487d2a08c434ee0dc3e87e2e17b9cb8f5721c6e15d13711a1d662e293"
+          },
+          {
+            "section": "导师：有没有人真的带你",
+            "start_line": 17,
+            "end_line": 27,
+            "excerpt_sha256": "e0669f8d387b5db948c9d586b935fdb91c34db2d00c69412ce979f93e1b15003"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-051"
+      }
+    },
+    {
+      "query": "向量相似度集中在 0.6–0.9，BM25 却能到 25，能否直接等权相加？RRF 怎样绕开量纲？",
+      "ground_truth": "直接加会让数值范围大的路主导。RRF 使用各路排名，按 1/(k+rank) 累加贡献，使靠前及被多路找到的候选获得更高融合名次，无需直接比较原分数。",
+      "reference_contexts": [
+        "三组数字就能说明问题：向量分数集中在 0.6–0.9，BM25 可能落在 0–25，而某一路的打分器如果输出的是 logits，范围又是另一套。直接相加时，量纲大的那一路事实上拿到了全部话语权。\n\n两种解决思路：\n\n- **归一化后加权**：min-max 或 z-score，把两路压到同一区间；\n- **只用排名，不用分数**：把分数扔掉，只看“排第几”。\n\n后者更稳，因为它对异常分数分布免疫。",
+        "倒数排名融合（Reciprocal Rank Fusion）的公式很短：\n\n```text\nscore(d) = Σ 1 / (k + rank_i(d))\n```\n\n含义是：每个文档在各路结果里的名次取倒数再相加，`k` 是平滑常数。名次越靠前贡献越大，被两路同时命中的文档自然得分更高。\n\n两个可记的默认值：\n\n- Elasticsearch 的 RRF retriever 默认 `rank_constant = 60`；\n- `rank_window_size` 默认等于请求的 `size`，也就是每路只取前 `size` 条参与融合。\n\n它最大的好处是**免调参**，而且官方文档明确指出：RRF 在相关性上优于任何单独一路查询。典型用法就是 BM25 + kNN 这种“评分算法完全独立、分数不可比”的场景。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "hard",
+        "source_article": "157-混合检索的权重怎么定.md",
+        "reference_section": "分数不可比是根本问题 / RRF：只用名次",
+        "source_sha256": "3e0c91937355f9794f40b6e089f490f0435afec24504bbd21bf53d17ee33aeb8",
+        "source_evidence": [
+          {
+            "section": "分数不可比是根本问题",
+            "start_line": 7,
+            "end_line": 14,
+            "excerpt_sha256": "e3fb67cce5fa436c7f7989bad8989bf5a4c19c67b0b64ba189ded2dcb3c15b93"
+          },
+          {
+            "section": "RRF：只用名次",
+            "start_line": 18,
+            "end_line": 31,
+            "excerpt_sha256": "487413aa44057a94ebe7c774242cdf7aa0474bdce4345c36699ad780ea09ef31"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-052"
+      }
+    },
+    {
+      "query": "按 JD 调整简历时，对没有真实经历对应的关键词怎么处理？",
+      "ground_truth": "从 JD 提取核心词并逐个对照真实经历，无法对应的词放弃。能对应的技能写成使用 X 做了 Y，体现真实工作和结果。",
+      "reference_contexts": [
+        "1. **从 JD 抽 10 个核心词，逐个确认能否对应真实经历**：不能对应的词直接放弃，不要靠堆砌补齐；\n2. **把“技能列表”改写成“使用 X 做了 Y”**：一句话同时包含关键词与结果，是机器与人都认可的形式；\n3. **保存 PDF，避免解析乱码**：格式解析失败会让再好的内容也读不出来；\n4. **按投递岗位微调顺序**：同一份简历换一版关键词排序，比重写一份更省力。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "direct",
+        "source_article": "077-简历关键词与筛选系统.md",
+        "reference_section": "怎么做",
+        "source_sha256": "069acf588ebc35449cb8424bf14d1b4494e786e5a706bba3bb6110a301f75bdd",
+        "source_evidence": [
+          {
+            "section": "怎么做",
+            "start_line": 43,
+            "end_line": 46,
+            "excerpt_sha256": "9001ad5d9696d274c9813e8613385399b9b7f2718e5777100542ca6395ea8238"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-053"
+      }
+    },
+    {
+      "query": "谈薪时两个平台给的平均数差很多，怎么确认对自己有用的范围？",
+      "ground_truth": "用招聘平台、校友、猎头三方交叉验证，让数据落到同一个可解释区间。分别记录 base、签字费、股票、年终，结合公司的调薪与发放情况，并提前写下底线和目标。",
+      "reference_contexts": [
+        "1. **用招聘平台 + 校友 + 猎头交叉验证**：三方给出的数字落在同一区间，才算可信；\n2. **记录每家的薪资结构，而不只是总包**：base、签字费、股票、年终数分别记，否则没法比（见 084 篇）；\n3. **设定底线与目标，写下来再去谈**：写下数字能防止临场被氛围带走；\n4. **查目标公司的起薪调整预期与往年 SP 发放情况**：这是“公司能不能给”的客观依据。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "paraphrase",
+        "source_article": "083-谈薪前的信息准备.md",
+        "reference_section": "怎么做",
+        "source_sha256": "55f93151ae7fbb9d23210c5d47b037f72afbcd4ffde4d537281326870eff1bd5",
+        "source_evidence": [
+          {
+            "section": "怎么做",
+            "start_line": 41,
+            "end_line": 44,
+            "excerpt_sha256": "a9e9b46ff26bf4cc47246c93bb9c7acc4e795bceca01cf06b03f18d42783703f"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-054"
+      }
+    },
+    {
+      "query": "用开源贡献证明工程能力时，如何挑一个值得投的 issue，并降低 PR 被搁置的机会？",
+      "ground_truth": "优先选近期有合并、issue 有回应且贡献指南完整的项目，从文档、测试或小修复的 issue 起步。PR 聚焦单点，解释问题和复现，附测试并及时跟进反馈。",
+      "reference_contexts": [
+        "这是最多人走错的一步。自己新建一个仓库写个 demo，简历上写“个人项目”，价值远低于**在一个有人用的项目里合进一个 PR**。\n\n原因很直接：自己的项目里，代码规范和 review 都是自己定的，证明不了协作能力；而在别人的项目里合进代码，等于通过了维护者的质量检验。\n\n怎么找：\n\n- 搜 `good first issue`、`help wanted` 标签；\n- 优先选**文档改进、测试补充、小的 bug fix**——这三类门槛低、维护者愿意接受；\n- 判断仓库健康度：**近 3 个月有合并记录**、issue 有人回复、CONTRIBUTING 文档完整。死仓库（半年没动静）不要碰。\n\n对 AI 方向来说，可以看 LangChain、LlamaIndex、Dify、vLLM 这类活跃项目的文档与示例仓库——它们的“文档改进”类 issue 常年开放。",
+        "四条规则，都来自失败经验：\n\n**小而聚焦。** 一个 PR 只做一件事。同时改了三处不相关的代码，维护者很难 review，通常直接关掉。\n\n**先说清为什么。** PR 描述的第一段不是“我改了什么”，而是“为什么需要改”——复现步骤、期望行为、实际行为。维护者判断要不要合，看的是这个。\n\n**附测试。** 有测试的 PR 合并率明显更高，因为它降低了维护者的验证成本。\n\n**主动跟进。** 提完不要等。一周没响应可以礼貌地 ping 一次；有意见就尽快改。**响应速度本身就是信号**。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "multi",
+        "source_article": "N07-用开源贡献替代实习的6周计划.md",
+        "reference_section": "选题：别从零写项目，去找能合的 issue / PR 怎么写才容易被合",
+        "source_sha256": "e3405809c5e78090f4ee77636881ce40a9dcf5fefff417fd0eb6252df6e78db7",
+        "source_evidence": [
+          {
+            "section": "选题：别从零写项目，去找能合的 issue",
+            "start_line": 17,
+            "end_line": 27,
+            "excerpt_sha256": "5d9b52a1a51fb993a788b626ce9daa66da14845e6623659f4ebabdca1dde4526"
+          },
+          {
+            "section": "PR 怎么写才容易被合",
+            "start_line": 43,
+            "end_line": 51,
+            "excerpt_sha256": "cc375ed80b823540a0546a88a471055c192b1df8c001e91ba660c3f967d06559"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-055"
+      }
+    },
+    {
+      "query": "任务步骤很多，先检索再总结再输出。只因为步骤多就加一个 Supervisor，有哪些代价？",
+      "ground_truth": "此类问题可用单 Agent 加多个工具或固定流程。拆成多 Agent 会引入消息序列化与 Token 开销、错误传播、多条轨迹调试和延迟；需先明确拆分能提供可验证收益。",
+      "reference_contexts": [
+        "**场景一：任务有多个步骤。** “先查资料、再总结、最后写邮件”——这是**流水线**，用单 Agent + 多个工具就能做，甚至用固定的工作流编排更可靠。步骤多不等于需要多个 Agent。\n\n**场景二：任务涉及多个领域。** “既能回答技术问题又能回答财务问题”——这是**路由**问题，用一次分类调用决定走哪条提示词就够了，不需要多个 Agent 各自持有一套工具。\n\n**场景三：想要“专家协作”。** 让“产品经理 Agent”和“工程师 Agent”辩论——听起来很好，但**如果没有明确的、可验证的产出差异**，这只是让两个模型互相附和，成本翻倍。\n\n判断方法：**如果拆成多个 Agent 后，它们之间的通信内容能用一个结构化消息说清，那用函数调用就够了。**",
+        "拆了之后要承担四件事：\n\n**通信开销**。每个子 Agent 的输入输出都要序列化传递，token 消耗成倍增长。\n\n**错误传播**。子 Agent 弄错了，supervisor 未必能发现——它只能看到子 Agent 的报告，而报告可能是错的。\n\n**调试困难**。出问题时你要同时看多个 Agent 的轨迹，定位是哪一环出错。单 Agent 只需要看一条线。\n\n**延迟叠加**。串行的多 Agent 是延迟的累加；并行的多 Agent 要处理结果合并与冲突。\n\n这四项代价都是实打实的，而收益（上下文隔离）只在特定条件下才有价值。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "hard",
+        "source_article": "N22-多智能体编排什么时候需要Supervisor.md",
+        "reference_section": "三种常见但不需要多智能体的场景 / 拆分的代价",
+        "source_sha256": "a5a89cad8467ac44923fa10f3342e23220153285f31be28f385562fed784cd49",
+        "source_evidence": [
+          {
+            "section": "三种常见但不需要多智能体的场景",
+            "start_line": 29,
+            "end_line": 35,
+            "excerpt_sha256": "65c507f3ecb040d118be81422a87cef1ce47db8286bba16c12cac5374a0c3d49"
+          },
+          {
+            "section": "拆分的代价",
+            "start_line": 39,
+            "end_line": 49,
+            "excerpt_sha256": "04700bcbbee8c20ad842579c23b83973ace5b4fd5cbe1613e7925bd24bfa4ee3"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-056"
+      }
+    },
+    {
+      "query": "如果面试官通常只给一两次反问机会，提前该准备几个问题，怎么取舍？",
+      "ground_truth": "准备约 5 个问题并按重要性排序，现场挑最关键的 1–2 个。观察回答具体程度，并与面试前收集的信息相互验证。",
+      "reference_contexts": [
+        "1. **准备 5 个问题，按重要性排序**：面试官通常只给 1–2 个提问机会，挑最关键的；\n2. **观察回答的具体程度，含糊就是信号**：越具体的回答越可信，“我们团队氛围很好”属于无效信息；\n3. **把回答与面试前收集的信息对照**：说法不一致的地方，就是你需要追问或需要谨慎的地方；\n4. **问完记下来**：拿到 offer 后还要靠这些回答来判断，入职前的信息永远比入职后便宜。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "direct",
+        "source_article": "073-反问环节该问什么.md",
+        "reference_section": "怎么做",
+        "source_sha256": "f4fba718c77bad8e83e73efa9be3f8a4913e4be43da2c4e7d6ff2fa887d5ed3a",
+        "source_evidence": [
+          {
+            "section": "怎么做",
+            "start_line": 43,
+            "end_line": 46,
+            "excerpt_sha256": "c6fbc5f94557f07081e90c35563e2f6e2f6fa69c5b23823706bf25fb8c38a2bc"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-057"
+      }
+    },
+    {
+      "query": "投递平台显示 HR 打开过简历，但一直没下文，和压根没打开时该改的地方一样吗？",
+      "ground_truth": "已读无回复更像方向或内容不匹配，优先调整岗位定位和简历内容。几乎没被打开更像关键词未命中或格式解析异常，先检查关键词和版式。",
+      "reference_contexts": [
+        "这两种情况的解法完全不同，先分清：\n\n**没被看到**：简历在筛选阶段就被过滤（关键词不匹配、格式解析失败）。症状是回复率极低但偶尔有，且集中在少数渠道。\n\n**看了不合适**：HR 打开了但没联系。症状是投递平台显示“已查看”但无回复，或者内推后对方说“看了但不太匹配”。\n\n前者改关键词与格式，后者改定位与内容。混在一起改，等于乱吃药。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "paraphrase",
+        "source_article": "N14-简历已读不回先改哪三处.md",
+        "reference_section": "先判断：是“没被看到”还是“看了不合适”",
+        "source_sha256": "0dbcae0ef688b7fd7065eb934c6700a2b7dccddc04b7da68144048b894a64c82",
+        "source_evidence": [
+          {
+            "section": "先判断：是“没被看到”还是“看了不合适”",
+            "start_line": 7,
+            "end_line": 13,
+            "excerpt_sha256": "7a9685cc4d7f07ed54c86e73c47b56bfb69bed5f43be81e153a3e826b7aba2e7"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-058"
+      }
+    },
+    {
+      "query": "面试被追问为什么使用框架或为什么自研，怎样让回答体现做过权衡？",
+      "ground_truth": "简述比较过的做法、与当前约束相关的关键差异、已接受的维护或版本代价，以及未来触发改选方案的条件。已用框架时说明它解决的状态管理或恢复等问题和相应的控制权取舍。",
+      "reference_contexts": [
+        "四句话，60–90 秒：\n\n**第一句，承认评估过。** “我对比了三个方案：直接用现成框架、用框架的某一部分、以及自己实现核心链路。”\n\n**第二句，说清关键差异。** “主要差别在两点：一是这个框架的 X 机制（比如状态管理）我需要定制，改动成本比自研高；二是我们的工具数量只有 5 个，框架的编排能力用不上。”\n\n**第三句，说明代价。** “自研的代价是没有社区支持、遇到问题要自己查，而且后续要自己维护。我接受这个代价是因为核心逻辑不复杂，代码量在可控范围。”\n\n**第四句，给出条件。** “如果工具数量涨到 20 个以上，或者需要多人协作维护，我会换成框架——那时自研的维护成本就超过框架的学习成本了。”\n\n第四句最重要：**它把“选 A”变成了“在什么条件下选 A”**。这是工程判断与个人偏好的分界线。",
+        "这个问题也可能反着问——“为什么用框架，不自己写？”\n\n答法对称：说清框架替你解决了什么（状态管理、中断恢复、可视化调试），以及你为了用它放弃了什么（部分控制权、升级绑定某个版本）。\n\n**注意不要说“因为大家都用”**。流行度不是技术理由，最多是风险理由（“社区活跃意味着遇到问题有人踩过”——这个说法是可以的）。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "multi",
+        "source_article": "N37-被问为什么不用现成框架怎么答.md",
+        "reference_section": "一个可用的答题结构 / 反过来：如果你确实用了框架",
+        "source_sha256": "066508e9a442ac02cc3f19f0df839a1a970d2427eeda9ff83f96a0a672c8d4cc",
+        "source_evidence": [
+          {
+            "section": "一个可用的答题结构",
+            "start_line": 21,
+            "end_line": 31,
+            "excerpt_sha256": "77a9bcbd19850a1131053b6eaec2a107264defcdd3d25781d91b38ff614acbb4"
+          },
+          {
+            "section": "反过来：如果你确实用了框架",
+            "start_line": 45,
+            "end_line": 49,
+            "excerpt_sha256": "0fbbb1c1a1a582eeb54599e119fd3af1ae5e98259ff3253b67ada82986efd35f"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-059"
+      }
+    },
+    {
+      "query": "用同一个模型写答案又当裁判，自动分数不错，还应怎样检查偏差并比较新旧版本？",
+      "ground_truth": "裁判可能偏好自己的风格、答案长度或位置。尽量用不同模型判分，并抽检人工与自动评分的一致性。新旧方案使用同一批问题配对比较差值与区间，保存回答、引用和原始分数。",
+      "reference_contexts": [
+        "RAGAS 的多个指标依赖 LLM 打分。如果评判模型和被评测的回答模型是同一个，容易出现自评偏好：它更认可自己风格的表述。常见的还有位置偏差（更认可排在前面的选项）和长度偏差（更认可更长的回答）。\n\n缓解方式：评判模型尽量与被测模型不同；同一批样本跑两次看分数波动；对关键结论做人工抽检，至少 20–30 条，计算人工与自动评分的一致率。不要把自动分数当作最终结论。",
+        "1. **固定评测集**：从真实日志抽 100–200 条，标注参考答案；没有参考答案的样本只用于评 faithfulness 这类不需要标准答案的指标。\n2. **分层报告**：检索分、生成分、样本数、成功率四栏并列。\n3. **判分校准**：抽 20–30 条人工打分，和自动分对比，一致率过低先修指标口径。\n4. **改动前后配对**：同一批样本跑 baseline 与新配置，记录差值与区间。\n5. **保留原始输出**：每条样本保存回答、引用片段、各指标分数，方便回溯“为什么这条低”。"
+      ],
+      "document_type": "knowledge",
+      "metadata": {
+        "question_type": "hard",
+        "source_article": "N30-RAGAS评测的四个坑.md",
+        "reference_section": "坑二：用同一个模型既当选手又当裁判 / 一套能落地的最小流程",
+        "source_sha256": "908658d4a055798e3f4e8e3faf6f7757d9d5b0004631ec781b4331c256da3e67",
+        "source_evidence": [
+          {
+            "section": "坑二：用同一个模型既当选手又当裁判",
+            "start_line": 23,
+            "end_line": 25,
+            "excerpt_sha256": "a08318154f2301254a501f25a5025f575f6b7233f440fbb61cc9a3bfb9a9b4ea"
+          },
+          {
+            "section": "一套能落地的最小流程",
+            "start_line": 41,
+            "end_line": 45,
+            "excerpt_sha256": "d26fa929c7aa16cd53f3f124926f08e67e102d552043683a4c841f5f794d2860"
+          }
+        ],
+        "reference_status": "source_verified_pending_human_review",
+        "case_id": "holdout-060"
+      }
+    }
+  ]
+}

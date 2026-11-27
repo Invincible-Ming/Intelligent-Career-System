@@ -147,6 +147,12 @@ async def stream_agent_reply(agent, messages, config, evidence):
                                     if names == {"search_web"}
                                     else "我正在打开网页，读取正文…"
                                     if names == {"fetch_web_page"}
+                                    else "我正在翻阅工作区里的完整资料片段…"
+                                    if names <= {"read_workspace_artifact", "grep_workspace_artifact"}
+                                    else "我正在派生并行子任务分头调研…"
+                                    if "delegate_research_subagents" in names
+                                    else "我正在沙箱工作台生成并校验文档排版…"
+                                    if "sandbox_workspace_document" in names
                                     else "我正在查询相关资料…"
                                 )
                                 yield {"kind": "activity", "stage": "lookup", "label": label,

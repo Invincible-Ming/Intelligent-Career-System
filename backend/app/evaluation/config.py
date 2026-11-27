@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.core.prompts import DEFAULT_REFLECTION_FOCUS
 
@@ -16,15 +16,34 @@ class SearchConfig(BaseModel):
 
     top_k: int = Field(default=5, ge=1, le=20)
     search_mode: Literal["dense", "bm25", "hybrid"] = "hybrid"
+    candidate_k: int = Field(default=20, ge=1, le=100)
+    fusion_k: int | None = Field(default=None, ge=1, le=100)
     chunk_size: int = Field(default=800, ge=200, le=2000)
     chunk_overlap: int = Field(default=100, ge=0, le=500)
     enable_reranker: bool = True
     reranker_top_k: int = Field(default=5, ge=1, le=10)
+    pipeline_version: Literal['retrieval-v2'] = 'retrieval-v2'
+    rrf_dense_weight: float = Field(default=1, ge=0, le=10, allow_inf_nan=False)
+    rrf_bm25_weight: float = Field(default=1, ge=0, le=10, allow_inf_nan=False)
+    # Baselines retain their original ranking; explicitly enable this in a
+    # variant to measure the change instead of silently altering all groups.
+    overlap_filter: bool = False
+    overlap_threshold: float = Field(default=0.9, ge=0.5, le=1)
+    rerank_min_score: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
+    rerank_keep_ratio: float = Field(default=0, ge=0, le=1, allow_inf_nan=False)
+    context_mode: Literal['raw', 'chat'] = 'raw'
+    reference_window: Literal['query', 'prefix'] = 'query'
 
     @model_validator(mode="after")
     def valid_chunk_overlap(self) -> SearchConfig:
         if self.chunk_overlap >= self.chunk_size:
             raise ValueError("chunk_overlap 必须小于 chunk_size")
+        if self.candidate_k < self.top_k:
+            raise ValueError("candidate_k 不能小于 top_k")
+        if self.rrf_dense_weight + self.rrf_bm25_weight <= 0:
+            raise ValueError('RRF 两路权重不能同时为 0')
+        if (self.rerank_min_score is not None or self.rerank_keep_ratio) and not self.enable_reranker:
+            raise ValueError('最低重排分只适用于启用重排的配置，不能过滤 RRF 或 BM25 分数')
         return self
 
 
@@ -43,14 +62,17 @@ class EvaluationConfig(BaseModel):
     search: SearchConfig = Field(default_factory=SearchConfig)
     reflection: ReflectionConfig = Field(default_factory=ReflectionConfig)
 
-    class Config:
-        frozen = True
+    model_config = ConfigDict(frozen=True)
 
 
 class ExperimentConfig(BaseModel):
     """A/B 实验配置。"""
 
     experiment_name: str = Field(description="实验名称")
+    design: Literal['custom', 'retrieval_ablation', 'rerank_ablation'] = 'custom'
+    document_scope: Literal["owner", "public"] = "owner"
+    case_limit: int | None = Field(default=None, ge=1, le=100)
+    experiment_timeout_seconds: int = Field(default=14400, ge=60, le=86400)
     baseline: EvaluationConfig
     variants: list[EvaluationConfig] = Field(
         default_factory=list,
@@ -77,4 +99,26 @@ class ExperimentConfig(BaseModel):
         names = [self.baseline.name, *(item.name for item in self.variants)]
         if len(set(names)) != len(names):
             raise ValueError("基线和变体的配置名称必须唯一")
+        if self.design != 'custom':
+            groups = [self.baseline, *self.variants]
+            expected = {('bm25', False), ('dense', False), ('hybrid', False), ('hybrid', True)}
+            switches = [(g.search.search_mode, g.search.enable_reranker) for g in groups]
+            if self.design == 'rerank_ablation' and switches != [('hybrid', False), ('hybrid', True)]:
+                raise ValueError('重排消融要求以 Hybrid 为基线、Hybrid+重排为变体')
+            if self.design == 'retrieval_ablation' and (len(groups) != 4 or set(switches) != expected):
+                raise ValueError('检索消融要求 BM25、Dense、Hybrid、Hybrid+重排四组')
+            common = None
+            for group in groups:
+                search = group.search
+                if search.context_mode != 'chat' or search.reference_window != 'query':
+                    raise ValueError('检索消融必须统一使用 RAG 问题窗口与引用预算')
+                if search.rerank_min_score is not None or search.rerank_keep_ratio != 0:
+                    raise ValueError('检索消融必须关闭相关性阈值；过滤效果请单独对比')
+                if search.reranker_top_k != search.top_k:
+                    raise ValueError('检索消融的最终 Top-K 与重排输出上限必须一致')
+                policy = {'search': search.model_dump(exclude={'search_mode', 'enable_reranker'}),
+                          'reflection': group.reflection.model_dump()}
+                if common is not None and policy != common:
+                    raise ValueError('检索消融除召回方式和重排开关外，其他参数必须一致')
+                common = policy
         return self

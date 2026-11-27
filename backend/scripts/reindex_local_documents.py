@@ -1,4 +1,4 @@
-"""Rebuild local document vectors in a NEW collection before switching back from ima.
+"""Rebuild local document vectors in a NEW collection safely.
 
 Default: read-only preflight. --execute invokes Embedding and writes a new collection;
 existing collections are never renamed, overwritten or removed.

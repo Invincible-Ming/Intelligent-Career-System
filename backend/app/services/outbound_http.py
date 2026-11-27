@@ -11,34 +11,72 @@ import ipaddress
 import socket
 from urllib.parse import urlsplit
 
+import httpx
+
 ALLOWED_SCHEMES = {"http", "https"}
 ALLOWED_PORTS = {80, 443}
+_FAKE_IP_RANGES = (ipaddress.ip_network("198.18.0.0/15"), ipaddress.ip_network("2001:2::/48"))
 
 
 class OutboundBlocked(Exception):
     """地址不满足出站策略。"""
 
 
-def resolve_public_ips(host: str, port: int) -> list[str]:
+def _fake_ip(address):
+    return any(address in network for network in _FAKE_IP_RANGES)
+
+
+def _resolve_via_https(host: str) -> list[str]:
+    # The resolver has a fixed public IP and its certificate is checked
+    # against dns.google. The destination is never sent through a URL proxy.
+    try:
+        with httpx.Client(timeout=4.0, trust_env=False) as client:
+            for record_type in (1, 28):
+                request = client.build_request(
+                    "GET", "https://8.8.8.8/resolve",
+                    params={"name": host, "type": record_type},
+                    headers={"Host": "dns.google", "Accept": "application/dns-json"},
+                    extensions={"sni_hostname": "dns.google"},
+                )
+                response = client.send(request)
+                response.raise_for_status()
+                payload = response.json()
+                if payload.get("Status") != 0:
+                    break
+                addresses = [ipaddress.ip_address(row["data"]) for row in payload.get("Answer", [])
+                             if row.get("type") == record_type]
+                if addresses:
+                    if any(not address.is_global for address in addresses):
+                        raise OutboundBlocked("禁止访问内网或保留地址")
+                    return list(dict.fromkeys(map(str, addresses)))
+    except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    raise ConnectionError("公网 DNS 未返回可连接地址")
+
+
+def resolve_public_ips(host: str, port: int, *, recover_fake_ip: bool = False) -> list[str]:
     """解析域名并要求所有结果都是公网地址，返回去重后的 IP 列表。"""
     try:
         infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
     except socket.gaierror as exc:
         raise OutboundBlocked("域名无法解析") from exc
-    ips: list[str] = []
-    for info in infos:
-        try:
-            address = ipaddress.ip_address(info[4][0])
-        except ValueError as exc:   # 例如带 %scope 的 IPv6 链路本地地址
-            raise OutboundBlocked("地址无效") from exc
-        if not address.is_global:
-            raise OutboundBlocked("禁止访问内网或保留地址")
-        text = str(address)
-        if text not in ips:
-            ips.append(text)
-    if not ips:
+    try:
+        addresses = [ipaddress.ip_address(info[4][0]) for info in infos]
+    except ValueError as exc:
+        raise OutboundBlocked("地址无效") from exc
+    if not addresses:
         raise OutboundBlocked("域名无法解析")
-    return ips
+    blocked = [address for address in addresses if not address.is_global]
+    if blocked:
+        name = host.rstrip(".")
+        if (recover_fake_ip and all(_fake_ip(address) for address in blocked)
+                and "." in name and not name.lower().endswith((".local", ".localhost", ".internal", ".home.arpa"))):
+            try:
+                ipaddress.ip_address(name)
+            except ValueError:
+                return _resolve_via_https(name.encode("idna").decode("ascii"))
+        raise OutboundBlocked("禁止访问内网或保留地址")
+    return list(dict.fromkeys(map(str, addresses)))
 
 
 def _validate_parts(url: str) -> None:
@@ -61,7 +99,7 @@ def validate_url(url: str) -> None:
     resolve_public_ips(parts.hostname, parts.port or (443 if parts.scheme == "https" else 80))
 
 
-def pinned_variants(url: str) -> list[tuple[str, dict[str, str], dict[str, str]]]:
+def pinned_variants(url: str, *, recover_fake_ip: bool = False) -> list[tuple[str, dict[str, str], dict[str, str]]]:
     """校验并把 URL 的主机名换成已校验 IP，返回每个 IP 一个候选。
 
     单次调用即完成静态校验与一次 DNS 解析，调用方不必再单独 `validate_url`，
@@ -75,7 +113,7 @@ def pinned_variants(url: str) -> list[tuple[str, dict[str, str], dict[str, str]]
     port = parts.port or (443 if parts.scheme == "https" else 80)
     authority = parts.netloc.rsplit("@", 1)[-1]
     variants: list[tuple[str, dict[str, str], dict[str, str]]] = []
-    for ip in resolve_public_ips(host, port):
+    for ip in resolve_public_ips(host, port, recover_fake_ip=recover_fake_ip):
         netloc = f"[{ip}]" if ":" in ip else ip
         if parts.port is not None:
             netloc = f"{netloc}:{parts.port}"

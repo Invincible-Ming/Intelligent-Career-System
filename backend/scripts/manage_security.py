@@ -112,7 +112,7 @@ async def main():
                         help='Destructive; requires explicit operator authorization')
     args = parser.parse_args()
     try:
-        await init_database()
+        await init_database()  # Schema is migrated separately via deploy/migrate_database.py.
         if args.delete_unowned:
             await purge_legacy()
         if args.bootstrap_admin:

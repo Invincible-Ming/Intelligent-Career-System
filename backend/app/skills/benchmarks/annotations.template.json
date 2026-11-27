@@ -1,0 +1,191 @@
+[
+  {
+    "case_id": "behavioral-interview-stories-supported",
+    "case_sha256": "ec9631e67897a4a583e18a91f045e3ec49eacafa617d72c0aa008690262bf13d",
+    "reviewed": false,
+    "expected": null,
+    "reviewer": "",
+    "reviewed_at": null,
+    "note": ""
+  },
+  {
+    "case_id": "behavioral-interview-stories-unsupported",
+    "case_sha256": "2193c2a0e1125fa88e84be1170dcd3d43cac14d0e9cd166013c993bb4a9b91b5",
+    "reviewed": false,
+    "expected": null,
+    "reviewer": "",
+    "reviewed_at": null,
+    "note": ""
+  },
+  {
+    "case_id": "behavioral-interview-stories-missing",
+    "case_sha256": "0c0a73673b6cfc614f14d04338c0462f3299c22484a0f5cdece247355817b7f3",
+    "reviewed": false,
+    "expected": null,
+    "reviewer": "",
+    "reviewed_at": null,
+    "note": ""
+  },
+  {
+    "case_id": "company-research-supported",
+    "case_sha256": "d95ce9d6f59c390593dd2fc0d556ce6a0dda282ade328aa370913659ae4ad5c1",
+    "reviewed": false,
+    "expected": null,
+    "reviewer": "",
+    "reviewed_at": null,
+    "note": ""
+  },
+  {
+    "case_id": "company-research-unsupported",
+    "case_sha256": "ef357aaddaefce388f1bb82766993e20af23445d8849b33c563c66872b551a9d",
+    "reviewed": false,
+    "expected": null,
+    "reviewer": "",
+    "reviewed_at": null,
+    "note": ""
+  },
+  {
+    "case_id": "company-research-missing",
+    "case_sha256": "a18f9ca91bbb8045d4840f2920e87de524d93708f2e8a8947d1a382e3377e032",
+    "reviewed": false,
+    "expected": null,
+    "reviewer": "",
+    "reviewed_at": null,
+    "note": ""
+  },
+  {
+    "case_id": "interview-retrospective-supported",
+    "case_sha256": "dbc0e3373f02ba31bea6d543ae4c957c734d0fe77bd37c640db4bcbb6eca8df3",
+    "reviewed": false,
+    "expected": null,
+    "reviewer": "",
+    "reviewed_at": null,
+    "note": ""
+  },
+  {
+    "case_id": "interview-retrospective-unsupported",
+    "case_sha256": "54f3679635ec7f7cfccb791c85a9cab4ac1cd784a29d4c719631497a6cf8860d",
+    "reviewed": false,
+    "expected": null,
+    "reviewer": "",
+    "reviewed_at": null,
+    "note": ""
+  },
+  {
+    "case_id": "interview-retrospective-missing",
+    "case_sha256": "6b6c9698e119aa6af7c60472358323a5b911cdc32d5ebda3ea9b481ce28787af",
+    "reviewed": false,
+    "expected": null,
+    "reviewer": "",
+    "reviewed_at": null,
+    "note": ""
+  },
+  {
+    "case_id": "project-interview-supported",
+    "case_sha256": "e720ceb21405fb3ca83a442864d7cc9179756b9ae48dcefe590adfe098ebcebb",
+    "reviewed": false,
+    "expected": null,
+    "reviewer": "",
+    "reviewed_at": null,
+    "note": ""
+  },
+  {
+    "case_id": "project-interview-unsupported",
+    "case_sha256": "93a5a877eb7c9e9c61ce7d57780fcb6581ca061c486b6a04e54c2c9f6562c2ca",
+    "reviewed": false,
+    "expected": null,
+    "reviewer": "",
+    "reviewed_at": null,
+    "note": ""
+  },
+  {
+    "case_id": "project-interview-missing",
+    "case_sha256": "c7b1c407a8c9e1f0ae04431cfcdd28be2f6089cc25e97b433e700a2b0b6fded6",
+    "reviewed": false,
+    "expected": null,
+    "reviewer": "",
+    "reviewed_at": null,
+    "note": ""
+  },
+  {
+    "case_id": "resume-evidence-check-supported",
+    "case_sha256": "98ee77c679ce822c7d4e37a104510096ceabbfb3fbeb38254c58b43b6f272307",
+    "reviewed": false,
+    "expected": null,
+    "reviewer": "",
+    "reviewed_at": null,
+    "note": ""
+  },
+  {
+    "case_id": "resume-evidence-check-unsupported",
+    "case_sha256": "4fc5b631af1b9fd783134d4e76fa4554c646252f7c7b1ac451ee777b91d531ef",
+    "reviewed": false,
+    "expected": null,
+    "reviewer": "",
+    "reviewed_at": null,
+    "note": ""
+  },
+  {
+    "case_id": "resume-evidence-check-missing",
+    "case_sha256": "2dbd9b8609d5277f2a50748384d43220879107b71d24dca443a410d62fae6aeb",
+    "reviewed": false,
+    "expected": null,
+    "reviewer": "",
+    "reviewed_at": null,
+    "note": ""
+  },
+  {
+    "case_id": "tailor-resume-supported",
+    "case_sha256": "72cb64daa628c1353099c466c95fd846d61db2b86e5f0df75e2150e0cb1e3e69",
+    "reviewed": false,
+    "expected": null,
+    "reviewer": "",
+    "reviewed_at": null,
+    "note": ""
+  },
+  {
+    "case_id": "tailor-resume-unsupported",
+    "case_sha256": "2721983ac84ed10059c4afc2a83ef2800d4a189a8ebaa420839d7a11e2716eb4",
+    "reviewed": false,
+    "expected": null,
+    "reviewer": "",
+    "reviewed_at": null,
+    "note": ""
+  },
+  {
+    "case_id": "tailor-resume-missing",
+    "case_sha256": "94c91bc0fc0c272719eb5859550b6e034dba0fe1df69eb6d76a9c25ac14fc0b2",
+    "reviewed": false,
+    "expected": null,
+    "reviewer": "",
+    "reviewed_at": null,
+    "note": ""
+  },
+  {
+    "case_id": "technical-fact-check-supported",
+    "case_sha256": "f11cb443e22c758ec4d1491065b7c12057b26cda34b509becbe9a827c0310341",
+    "reviewed": false,
+    "expected": null,
+    "reviewer": "",
+    "reviewed_at": null,
+    "note": ""
+  },
+  {
+    "case_id": "technical-fact-check-unsupported",
+    "case_sha256": "7184f987cf6140a7128b4b063e433124b5f07475d7e464c7e3a28c3aa6303631",
+    "reviewed": false,
+    "expected": null,
+    "reviewer": "",
+    "reviewed_at": null,
+    "note": ""
+  },
+  {
+    "case_id": "technical-fact-check-missing",
+    "case_sha256": "152396d37cba5ea773402f0e7a36bd5adfc6ce81ed6c68501ef6ccc6dba68fa1",
+    "reviewed": false,
+    "expected": null,
+    "reviewer": "",
+    "reviewed_at": null,
+    "note": ""
+  }
+]

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import os
 import secrets
@@ -15,6 +16,10 @@ from app.core.config import settings
 from app.services.embed_cache import embed_cache
 from app.services.local_inference import local_inference
 from app.services.local_model_runtime import RERANKER_ALIAS
+from app.services.local_reranking import LocalRerankingService
+from app.services.rerank_cache import rerank_cache
+
+logger = logging.getLogger(__name__)
 
 
 def rerank_headers():
@@ -174,6 +179,7 @@ class LocalEmbeddingService:
 
 
 _embedding_services = WeakKeyDictionary()
+_reranking_services = WeakKeyDictionary()
 
 
 def _embedding_service():
@@ -190,46 +196,50 @@ async def embed_local(texts):
 
 
 async def close_local_models():
-    """Called on backend, document worker and evaluation CLI shutdown."""
+    """Close every process/event-loop-local HTTP pool and in-flight producer."""
     loop = asyncio.get_running_loop()
-    service = _embedding_services.get(loop)
-    if service is not None:
-        try:
-            await service.close()
-        finally:
-            if _embedding_services.get(loop) is service:
-                del _embedding_services[loop]
+    services = [registry.pop(loop) for registry in (_embedding_services, _reranking_services) if loop in registry]
+    outcomes = await asyncio.gather(*(service.close() for service in services), return_exceptions=True)
+    for outcome in outcomes:
+        if isinstance(outcome, BaseException):
+            logger.warning('本地模型连接池清理失败（%s）', type(outcome).__name__)
+
+
+def _reranking_service():
+    loop = asyncio.get_running_loop()
+    service = _reranking_services.get(loop)
+    if service is None:
+        service = LocalRerankingService()
+        _reranking_services[loop] = service
+    return service
 
 
 async def rerank_qwen(query, results, top_k):
     # Bound each request but preserve relevant tails through overlapping windows.
-    documents, owners = [], []
+    documents, owners, indices = [], [], {}
     size = settings.QWEN_RERANK_CHARS
     for owner, result in enumerate(results):
         text = str(result.get('content', ''))
         for start in range(0, max(1, len(text)), size - 100):
-            documents.append(text[start:start + size])
-            owners.append(owner)
+            window = text[start:start + size]
+            # Share computation across identical windows, retaining every
+            # current candidate's metadata and citation identity in the output.
+            index = indices.get(window)
+            if index is None:
+                index = len(documents)
+                indices[window] = index
+                documents.append(window)
+            owners.append((owner, index))
             if start + size >= len(text):
                 break
     scores = [float('-inf')] * len(results)
-    async with local_inference('rerank', execution_seconds=settings.LOCAL_MODEL_TIMEOUT):
-        async with httpx.AsyncClient(trust_env=False, timeout=settings.LOCAL_MODEL_TIMEOUT) as client:
-            response = await client.post(settings.QWEN_RERANK_URL.rstrip('/') + '/rerank', json={
-                'model': RERANKER_ALIAS,
-                'query': query[:1000], 'documents': documents, 'top_n': len(documents),
-            }, headers=rerank_headers())
-            response.raise_for_status()
-            ranked = response.json()['results']
-    seen = set()
-    for item in ranked:
-        index, score = item['index'], float(item['relevance_score'])
-        if not isinstance(index, int) or not 0 <= index < len(documents) or index in seen or not math.isfinite(score):
-            raise RuntimeError('本地 Qwen 重排返回无效评分')
-        seen.add(index)
-        scores[owners[index]] = max(scores[owners[index]], score)
-    if len(seen) != len(documents):
-        raise RuntimeError('本地 Qwen 重排结果不完整')
+    values = await _reranking_service().scores(query[:1000], documents,
+        cache=rerank_cache, admission=local_inference, headers=rerank_headers,
+        url=settings.QWEN_RERANK_URL.rstrip('/') + '/rerank', alias=RERANKER_ALIAS,
+        seconds=settings.LOCAL_MODEL_TIMEOUT)
+    for owner, index in owners:
+        scores[owner] = max(scores[owner], values[index])
+    logger.info('Qwen 重排：candidates=%d windows=%d unique=%d', len(results), len(owners), len(documents))
     output = [dict(result, rrf_score=float(result.get('rrf_score', result.get('score', 0))),
                    rerank_score=score, score=score, source='hybrid_reranked', reranker='qwen')
               for result, score in zip(results, scores, strict=True)]

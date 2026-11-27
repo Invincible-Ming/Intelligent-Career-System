@@ -11,6 +11,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
 from app.core.config import settings
+from app.core.task_contracts import TaskBrief
 
 
 class Schema(BaseModel):
@@ -99,10 +100,15 @@ class JobDescriptionCreate(Schema):
             return value
         value = value.replace("\r\n", "\n").replace("\r", "\n").strip()
         if len(value) > settings.MAX_DOCUMENT_TEXT_CHARS:
-            raise ValueError(f"岗位正文不能超过 {settings.MAX_DOCUMENT_TEXT_CHARS} 字符")
+            raise ValueError(f"资料正文不能超过 {settings.MAX_DOCUMENT_TEXT_CHARS} 字符")
         if any((ord(char) < 32 and char not in "\n\t") or ord(char) == 127 for char in value):
-            raise ValueError("岗位正文包含不支持的控制字符")
+            raise ValueError("资料正文包含不支持的控制字符")
         return value
+
+
+class PastedDocumentCreate(JobDescriptionCreate):
+    document_type: Literal["resume", "job_description", "knowledge"] | None = None
+    title: str = Field(default="", max_length=100)
 
 
 class DocumentTextResponse(Schema):
@@ -307,6 +313,7 @@ class MatchRequest(Schema):
     """岗位匹配请求。"""
 
     resume_document_id: uuid.UUID
+    task_brief: TaskBrief | None = None
     research_approved: bool = Field(default=False, description="是否授权检索公开岗位资料")
     jd_document_id: uuid.UUID | None = None
     jd_text: str | None = Field(
@@ -360,6 +367,7 @@ class InterviewRequest(Schema):
     """根据岗位匹配任务生成面试计划。"""
 
     match_run_id: uuid.UUID
+    task_brief: TaskBrief | None = None
     difficulty: Literal[
         "junior",
         "intermediate",
@@ -393,6 +401,7 @@ class LearningRequest(Schema):
     """根据岗位匹配任务生成学习计划。"""
 
     match_run_id: uuid.UUID
+    task_brief: TaskBrief | None = None
     available_weeks: int = Field(default=4, ge=1, le=24)
     hours_per_week: int = Field(default=10, ge=1, le=80)
 
@@ -460,6 +469,7 @@ class RunResponse(Schema):
     task_type: str
     status: str
     display_title: str | None = None
+    summary_score: float | None = None
     result: dict | None = None
     error_message: str | None = None
     input_data: dict | None = None

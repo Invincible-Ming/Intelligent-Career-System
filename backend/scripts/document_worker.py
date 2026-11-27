@@ -29,13 +29,13 @@ async def run(kind, ready_file=None):
     settings.validate_settings()
     if not settings.DOCUMENT_QUEUE_ENABLED:
         raise RuntimeError("请开启 DOCUMENT_QUEUE_ENABLED 后再启动 Worker")
-    # Migrations belong to backend startup, not to each scalable consumer.
+    # Migrations belong to the separate administrative process, never consumers.
     # In particular, do not repeatedly acquire ALTER TABLE locks or open LangGraph's pool here.
     try:
         async with engine.connect() as connection:
             await connection.execute(select(DocumentJob.document_id).limit(0))
     except Exception:
-        raise RuntimeError("文档任务表不可用，请先启动后端完成数据库初始化") from None
+        raise RuntimeError("文档任务表不可用，请先运行 deploy/migrate_database.py") from None
     stopped = asyncio.Event()
     loop = asyncio.get_running_loop()
     for name in (signal.SIGINT, signal.SIGTERM):
@@ -60,6 +60,9 @@ async def run(kind, ready_file=None):
                     ready_file.parent.mkdir(parents=True, exist_ok=True)
                     ready_file.write_text(str(os.getpid()))
                 logger.info("文档 Worker 已就绪，队列=%s，并发=%s", queue.name, worker_concurrency(kind))
+                logger.info("文档全局执行上限=%s，每用户解析及索引合计上限=%s",
+                    settings.DOCUMENT_PARSE_MAX_ACTIVE if kind == "parse" else settings.DOCUMENT_INDEX_MAX_ACTIVE,
+                    settings.DOCUMENT_MAX_ACTIVE_PER_USER)
                 await stopped.wait()  # Robust connection restores this consumer after a broker reconnect.
                 await queue.cancel(consumer)
             except Exception as exc:

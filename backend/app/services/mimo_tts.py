@@ -8,6 +8,7 @@ share them.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 
@@ -18,6 +19,33 @@ from app.core.config import settings
 
 class MimoTtsError(RuntimeError):
     """Safe, user-facing TTS failure without upstream payloads."""
+
+
+_ORIGINAL_ASYNC_CLIENT = httpx.AsyncClient
+_shared_client: httpx.AsyncClient | None = None
+_shared_loop: asyncio.AbstractEventLoop | None = None
+
+
+def _get_client() -> tuple[httpx.AsyncClient, bool]:
+    global _shared_client, _shared_loop
+    if httpx.AsyncClient is not _ORIGINAL_ASYNC_CLIENT:
+        return httpx.AsyncClient(trust_env=False, follow_redirects=False), True
+    loop = asyncio.get_running_loop()
+    if _shared_client is None or _shared_client.is_closed or _shared_loop is not loop:
+        _shared_client = httpx.AsyncClient(
+            trust_env=False,
+            follow_redirects=False,
+            limits=httpx.Limits(max_connections=8, max_keepalive_connections=4, keepalive_expiry=60),
+        )
+        _shared_loop = loop
+    return _shared_client, False
+
+
+async def close() -> None:
+    global _shared_client, _shared_loop
+    client, _shared_client, _shared_loop = _shared_client, None, None
+    if client is not None and not client.is_closed:
+        await client.aclose()
 
 
 async def synthesize_mimo(text: str, voice: str) -> bytes:
@@ -38,12 +66,14 @@ async def synthesize_mimo(text: str, voice: str) -> bytes:
     }
     url = f"{settings.MIMO_BASE_URL.rstrip('/')}/chat/completions"
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
-    async with httpx.AsyncClient(headers=headers, timeout=settings.MIMO_TTS_TIMEOUT,
-                                trust_env=False, follow_redirects=False) as client:
-        try:
-            response = await client.post(url, json=payload)
-        except httpx.HTTPError as exc:
-            raise MimoTtsError("语音合成服务不可用或超时") from exc
+    client, ephemeral = _get_client()
+    try:
+        response = await client.post(url, headers=headers, json=payload, timeout=settings.MIMO_TTS_TIMEOUT)
+    except httpx.HTTPError as exc:
+        raise MimoTtsError("语音合成服务不可用或超时") from exc
+    finally:
+        if ephemeral:
+            await client.aclose()
     if response.status_code == 401:
         raise MimoTtsError("小米 MiMo 认证失败，请检查后端 MIMO_API_KEY")
     if response.status_code == 429:

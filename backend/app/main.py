@@ -6,7 +6,7 @@
 - LangGraph: Multi-Agent 编排 (Fan-out 并发 + Self-Correction 纠错 + 状态检查点持久化)
 - 阿里云百炼: 大模型服务与 Embedding
 - Milvus & BM25: 混合检索 (Dense + Sparse + RRF + BGE Reranker)
-- PostgreSQL: 关系型持久化存储 (AgentRun / AnalysisResult / LangGraph Checkpoints)
+- PostgreSQL: 关系型持久化存储 (AgentRun / TaskCheckpoint / LangGraph Checkpoints)
 - MinIO: 对象存储 (原始简历/JD/知识库文档)
 - MCP (Model Context Protocol): 容器内受限搜索、共享目录只读访问和聚合统计视图
 
@@ -48,8 +48,10 @@ from app.api.api import router as business_router
 from app.api.auth_api import router as auth_router
 from app.api.chat_api import router as chat_router
 from app.api.credits_api import router as credits_router
+from app.api.executions_api import router as executions_router
 from app.api.mobile_api import router as mobile_router
 from app.api.mock_interview_api import router as mock_interview_router
+from app.api.preparation_api import router as preparation_router
 from app.api.public_pages import router as public_pages_router
 from app.core.access_log import AccessLogMiddleware
 from app.core.config import settings
@@ -66,7 +68,6 @@ from app.services.bm25_service import bm25_service
 from app.services.document_deletions import document_deletions
 from app.services.embed_cache import embed_cache
 from app.services.experiment_store import experiment_store
-from app.services.ima_service import ImaUnavailable, ima_service
 from app.services.knowledge_index import knowledge_index_service
 from app.services.local_models import close_local_models
 from app.services.mcp_tools import mcp_service
@@ -143,8 +144,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # TimeoutError 并产生大量无谓的「缓存不可用」告警。
     await warm_up_redis_pool()
     await analysis_cache.initialize()
-    if settings.KNOWLEDGE_PROVIDER in ("milvus", "subscription", "credits"):
-        await embed_cache.initialize()
+    await embed_cache.initialize()
     await experiment_store.initialize()
     if not await check_runner():
         message = (
@@ -178,6 +178,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         error_msg = f"PostgreSQL 初始化失败: {exc}"
         app.state.startup_errors.append(error_msg)
         logger.error(f"✗ {error_msg}")
+        # Authentication, ownership and budgets all depend on this database.
+        # In particular, never continue serving with a rejected privileged role.
+        raise RuntimeError("数据库初始化或运行账号权限检查未通过，请先完成独立迁移") from None
 
     # Qwen warmup uses the shared DB-backed scheduler; create its tables first.
     # Required warmup still finishes before the API accepts requests.
@@ -215,32 +218,22 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.startup_errors.append(error_msg)
         logger.error(f"✗ {error_msg}")
 
-    # 4/5. 仅初始化所选知识库；ima 模式完全不连接本地向量服务。
-    if settings.KNOWLEDGE_PROVIDER in ("ima", "subscription", "credits"):
-        try:
-            library = await ima_service.library_info()
-            logger.info("✓ ima 知识库连接完成：%s", library["name"])
-        except Exception as exc:
-            reason = str(exc) if isinstance(exc, ImaUnavailable) else "请检查配置及权限"
-            app.state.startup_errors.append(f"ima 知识库连接失败：{reason}")
-            logger.error("ima 初始化失败（%s）：%s", type(exc).__name__, reason)
-    if settings.KNOWLEDGE_PROVIDER in ("milvus", "subscription", "credits"):
-        try:
-            await milvus_service.initialize()
-            logger.info("✓ Milvus 初始化完成")
-        except Exception as exc:
-            error_msg = f"Milvus 初始化失败: {exc}"
-            app.state.startup_errors.append(error_msg)
-            logger.error(f"✗ {error_msg}")
-        if settings.KNOWLEDGE_PROVIDER == "milvus":
-            try:
-                chunks = await milvus_service.list_chunks()
-                await bm25_service.rebuild(chunks)
-                logger.info(f"✓ BM25 索引初始化完成，共加载 {bm25_service.chunk_count} 个 Chunk")
-            except Exception as exc:
-                error_msg = f"BM25 索引初始化失败: {exc}"
-                app.state.startup_errors.append(error_msg)
-                logger.error(f"✗ {error_msg}")
+    # 4/5. 初始化本地 Milvus + BM25 混合检索引擎。
+    try:
+        await milvus_service.initialize()
+        logger.info("✓ Milvus 初始化完成")
+    except Exception as exc:
+        error_msg = f"Milvus 初始化失败: {exc}"
+        app.state.startup_errors.append(error_msg)
+        logger.error(f"✗ {error_msg}")
+    try:
+        chunks = await milvus_service.list_chunks()
+        await bm25_service.rebuild(chunks)
+        logger.info(f"✓ BM25 索引初始化完成，共加载 {bm25_service.chunk_count} 个 Chunk")
+    except Exception as exc:
+        error_msg = f"BM25 索引初始化失败: {exc}"
+        app.state.startup_errors.append(error_msg)
+        logger.error(f"✗ {error_msg}")
 
     from app.services.document_jobs import document_jobs
     app.state.document_deletion_task = asyncio.create_task(document_deletions.run())
@@ -249,7 +242,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.document_reconcile_task = (asyncio.create_task(document_jobs.reconcile_loop())
                                          if settings.DOCUMENT_QUEUE_ENABLED else None)
     app.state.knowledge_index_task = (asyncio.create_task(knowledge_index_service.run())
-                                      if not settings.DOCUMENT_QUEUE_ENABLED and settings.KNOWLEDGE_PROVIDER in ("subscription", "credits") else None)
+                                      if not settings.DOCUMENT_QUEUE_ENABLED else None)
 
     # 6. 🌟 初始化 MCP 外部工具能力子进程
     try:
@@ -275,8 +268,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     yield
 
+    from app.evaluation.api import close_evaluations
+
+    await close_evaluations()
+
     # 服务平滑关闭
     logger.info("智能求职系统正在平滑关闭...")
+    from app.services.asr_resident import close as close_asr_preloader
+    await close_asr_preloader()
     await close_mobile_jobs()
 
     cleanup_task = getattr(app.state, "cleanup_task", None)
@@ -312,14 +311,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await evaluation_llm.close()
     await close_local_models()
     await bailian_service.close()
+    from app.services.chat_intent import close_intent_client
+    from app.services.mimo_tts import close as close_mimo_tts
+    await close_intent_client()
+    await close_mimo_tts()
     await embed_cache.close()
     await experiment_store.close()
     await analysis_cache.close()
     # 共享 Redis 池由这里统一关闭——各服务只丢弃自己的客户端引用。
     await close_pool()
-    await ima_service.close()
-    if settings.KNOWLEDGE_PROVIDER in ("milvus", "subscription", "credits"):
-        await milvus_service.close()
+    await milvus_service.close()
     await close_database()
 
     logger.info("✓ 智能求职系统所有连接已释放并安全关闭")
@@ -333,11 +334,10 @@ app = FastAPI(
     title=settings.APP_NAME,
     version="1.0.0",
     description=(
-        "基于 LangGraph、阿里云百炼、PostgreSQL 和 MinIO，支持 ima 或 Milvus 知识库，"
-        "构建的企业级智能求职 Multi-Agent & RAG 系统。\n\n"
+        "基于 LangGraph、阿里云百炼、PostgreSQL、Milvus 和 MinIO 构建的企业级智能求职 Multi-Agent & RAG 系统。\n\n"
         "核心能力：\n"
-        "- 📄 **文档处理**：沙箱解析、OCR兜底，Milvus 模式生成向量\n"
-        "- 🔍 **知识检索**：ima 内容搜索，或 Milvus + BM25 + RRF + BGE 本地混合检索\n"
+        "- 📄 **文档处理**：沙箱解析、OCR 兜底、语义切分与 Milvus 向量索引\n"
+        "- 🔍 **知识检索**：Milvus + BM25 + RRF + BGE 本地混合检索与重排序\n"
         "- 🎯 **架构并行匹配**：Fan-out 并发抽取 + Self-Correction 自我纠错闭环\n"
         "- ⏸️ **人机协同中断恢复**：支持 PostgreSQL 状态检查点与人工干预/打回\n"
         "- ⚡ **SSE 实时流**：Server-Sent Events 毫秒级推送 Agent 思考与节点流转\n"
@@ -370,6 +370,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+from app.security.web_bridge import WebAPIBridge
+
+app.add_middleware(WebAPIBridge)
+
 
 @app.exception_handler(RequestBodyTooLarge)
 async def oversized_request(request, exc):
@@ -385,6 +389,8 @@ async def invalid_request(request, exc):
 
 app.include_router(auth_router, prefix=settings.API_PREFIX)
 app.include_router(credits_router, prefix=settings.API_PREFIX)
+app.include_router(executions_router, prefix=settings.API_PREFIX)
+app.include_router(preparation_router, prefix=settings.API_PREFIX)
 app.include_router(public_pages_router)
 app.include_router(mobile_router, prefix=settings.API_PREFIX)
 app.include_router(mock_interview_router, prefix=settings.API_PREFIX)

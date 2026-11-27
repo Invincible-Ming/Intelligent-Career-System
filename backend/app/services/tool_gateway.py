@@ -22,9 +22,12 @@ from langchain_core.tools import StructuredTool
 from openai import APIStatusError
 
 from app.core.config import settings
+from app.core.execution_context import execution_context
 from app.core.limits import BudgetExceeded, charge_model_call, check_operation_deadline, invocation_budget
-from app.services.chat_evidence import public_link, tool_payload
+from app.services.chat_evidence import ERROR_LABELS, public_link, tool_payload
+from app.services.context_offload import ContextArtifactStore
 from app.services.credits import InsufficientCredits
+from app.services.execution_tracing import record_timings, trace_span
 from app.services.knowledge_search_policy import KnowledgeSearchPolicy
 from app.services.retrieval_trace import RetrievalTrace
 from app.services.tool_store import ToolQuotaExceeded, ToolStore
@@ -49,8 +52,17 @@ MAP_TOOLS = frozenset(
         "map_weather",
     }
 )
-ALLOWED_TOOLS = MAP_TOOLS | {"search_web", "fetch_web_page", "search_career_knowledge"}
-NETWORK_TOOLS = ALLOWED_TOOLS - {"search_career_knowledge"}
+WORKSPACE_READ_TOOLS = frozenset({"read_workspace_artifact", "grep_workspace_artifact"})
+SUBAGENT_TOOLS = frozenset({"delegate_research_subagents"})
+WORKSPACE_WRITE_TOOLS = frozenset({"sandbox_workspace_document"})
+ALLOWED_TOOLS = (
+    MAP_TOOLS
+    | WORKSPACE_READ_TOOLS
+    | SUBAGENT_TOOLS
+    | WORKSPACE_WRITE_TOOLS
+    | {"search_web", "fetch_web_page", "search_career_knowledge"}
+)
+NETWORK_TOOLS = MAP_TOOLS | {"search_web", "fetch_web_page"}
 TRANSIENT = frozenset(
     {
         "upstream_timeout",
@@ -82,6 +94,11 @@ PERMANENT = frozenset(
         "invalid_parameters",
         "search_key_missing",
         "configuration_error",
+        "challenge_or_layout",
+        "page_verification_required",
+        "page_access_denied",
+        "page_not_found",
+        "page_no_body",
         "upstream_redirect",
         "response_invalid",
         "search_not_executed",
@@ -99,11 +116,13 @@ def failure(code):
     messages = {
         'local_search_timeout': '本轮本地检索超时，资料尚未核实；停止更换关键词重复检索，依据已有资料或通用知识有条件地回答。',
         'local_search_paused': '本轮知识库检索已因超时暂停，不再重试；回答须说明相关信息未能通过本次资料检索核实。',
+        'knowledge_prefetch_sufficient': '已提供与问题相关的参考资料，请依据能支持结论的正文回答。',
         'knowledge_search_exhausted': '一次改写补查已用完，请依据已有资料回答；仍无相关正文则说明本次检索证据不足，不代表整库没有内容。',
         'knowledge_query_rewrite_required': '相同关键词不会再发起新检索；请改写关键词补查一次，保留专业、技能和就业方向等关键信息。',
     }
     return {
-        "error": {"code": code, "message": messages.get(code, "工具未能完成，请依据已有资料回答或说明证据不足")},
+        "error": {"code": code, "message": messages.get(code) or ERROR_LABELS.get(code)
+                  or "工具未能完成，请依据已有资料回答或说明证据不足"},
         "terminal": code in TERMINAL,
         "results": [],
     }
@@ -148,12 +167,15 @@ class ToolGateway:
             except Exception:
                 logger.warning("工具中断记录未完成，将保留未确认的执行尝试")
 
-    def __init__(self, owner_id, *, scope_id=None, scope_type="chat", web_allowed=False, store=None, guard=None):
+    def __init__(self, owner_id, *, scope_id=None, scope_type="chat", web_allowed=False, store=None, guard=None,
+                 allowed_tools=None, artifact_store=None):
         self.owner_id = uuid.UUID(str(owner_id))
         self.scope_id = uuid.UUID(str(scope_id)) if scope_id else uuid.uuid4()
         self.id = uuid.uuid5(self.owner_id, f"{scope_type}:{self.scope_id}")
         self.scope_type, self.web_allowed = scope_type, bool(web_allowed)
+        self.allowed_tools = ALLOWED_TOOLS if allowed_tools is None else ALLOWED_TOOLS.intersection(allowed_tools)
         self.store, self.guard = store or ToolStore(), guard
+        self.artifact_store = artifact_store or ContextArtifactStore(self.owner_id, self.scope_id)
         self.handlers = {}
         self.fallbacks = {}
         self.cache = {}
@@ -232,7 +254,7 @@ class ToolGateway:
             self.ready = True
 
     def register(self, tool, *, provider, fallback=False, retry_safe=True):
-        if tool.name not in ALLOWED_TOOLS:
+        if tool.name not in self.allowed_tools:
             return None  # Remote inventories cannot broaden capabilities.
         target = self.fallbacks if fallback else self.handlers
         target[tool.name] = (tool, provider)
@@ -249,6 +271,17 @@ class ToolGateway:
         )
 
     async def execute(self, name, args, *, config=None):
+        context = execution_context.get()
+        if context and context.owner_id == self.owner_id:
+            async with trace_span(self.owner_id, context.execution_id,
+                                  name if name in ALLOWED_TOOLS else 'unregistered_tool', 'tool') as observation:
+                result = await self._execute(name, args, config=config)
+                observation.cache_hit = result.get('reused') is True
+                observation.failed = bool(result.get('error'))
+                return result
+        return await self._execute(name, args, config=config)
+
+    async def _execute(self, name, args, *, config=None):
         check_operation_deadline()
         if self.guard:
             self.guard()
@@ -261,7 +294,7 @@ class ToolGateway:
             denied = (
                 "permission_denied"
                 if name not in self.handlers
-                or name not in ALLOWED_TOOLS
+                or name not in self.allowed_tools
                 or (name in NETWORK_TOOLS and not self.web_allowed)
                 else "url_blocked"
                 if name == "fetch_web_page" and not public_link(args.get("url"))
@@ -312,6 +345,79 @@ class ToolGateway:
                 policy.observe(args, result)
                 result = {**result, 'knowledge_search': policy.snapshot()}
             return result
+
+    async def _normalize_output(self, name, args, raw):
+        result = tool_payload(raw)
+        if not result and isinstance(raw, str):
+            if raw.startswith("无法读取该网页："):
+                return failure("url_blocked")
+            if raw.startswith("读取失败："):
+                return failure("page_unavailable")
+            result = {"content": raw, "untrusted_content": True}
+        if not result:
+            return failure("response_invalid")
+        if result.get("isError") and not result.get("error"):
+            return failure("tool_unavailable")
+        if result.get("error"):
+            error = result["error"]
+            code = error.get("code") if isinstance(error, dict) else "tool_unavailable"
+            return failure(code if code in TRANSIENT | TERMINAL | PERMANENT else "tool_error")
+        result = {**result, "untrusted_content": True}
+        can_offload = name not in WORKSPACE_READ_TOOLS | WORKSPACE_WRITE_TOOLS | SUBAGENT_TOOLS
+        if can_offload and isinstance(result.get("content"), str):
+            raw_text = result["content"]
+            encoded = raw_text.encode("utf-8")
+            inline_limit = min(settings.TOOL_OFFLOAD_INLINE_BYTES, settings.TOOL_RESULT_MAX_BYTES // 2)
+            if len(encoded) > inline_limit and self.artifact_store is not None:
+                title = result.get("title") or args.get("url") or args.get("query") or name
+                descriptor = await self.artifact_store.offload(
+                    title=str(title),
+                    content=raw_text,
+                    source="web" if name in ("fetch_web_page", "search_web") else "tool",
+                    url=result.get("url") or args.get("url"),
+                )
+                result["content"] = encoded[:inline_limit].decode("utf-8", errors="ignore")
+                result["truncated"] = True
+                result["offloaded"] = {
+                    **descriptor,
+                    "hint": "完整正文已保存到本轮工作区，请使用 read_workspace_artifact 或 grep_workspace_artifact 分段读取。",
+                }
+        if can_offload and self.artifact_store is not None:
+            await self._offload_list_items(name, result)
+        return normalize(name, result)
+
+    async def _offload_list_items(self, name, result):
+        serialized = json.dumps(result, ensure_ascii=False, default=str).encode("utf-8")
+        if len(serialized) <= settings.TOOL_RESULT_MAX_BYTES:
+            return
+        for field, text_key in (("references", "content"), ("results", "snippet")):
+            rows = result.get(field)
+            if not isinstance(rows, list):
+                continue
+            updated = []
+            for item in rows:
+                if not isinstance(item, dict):
+                    updated.append(item)
+                    continue
+                body = item.get(text_key) or (item.get("content") if field == "results" else "")
+                if isinstance(body, str) and len(body.encode("utf-8")) > 900:
+                    meta = item.get("chunk_metadata") or {}
+                    title = item.get("title") or meta.get("title") or item.get("url") or name
+                    descriptor = await self.artifact_store.offload(
+                        title=str(title),
+                        content=body,
+                        source=str(item.get("source") or ("web" if field == "results" else "local")),
+                        url=item.get("url"),
+                        document_id=item.get("document_id"),
+                    )
+                    preview = body.encode("utf-8")[:600].decode("utf-8", errors="ignore")
+                    row = {**item, text_key: preview, "truncated": True, "offloaded": descriptor}
+                    if field == "results" and "content" in row and len(str(row["content"]).encode("utf-8")) > 900:
+                        row["content"] = preview
+                    updated.append(row)
+                else:
+                    updated.append(item)
+            result[field] = updated
 
     async def _perform(self, name, args, digest, cache_key, config):
         # Nonempty KB results always revisit SQL read permissions. Empty
@@ -386,7 +492,7 @@ class ToolGateway:
                     with trace.capture():
                         async with asyncio.timeout(min(timeout, max(0.001, remaining))):
                             raw = await tool.ainvoke(args, config={**(config or {}), "callbacks": []})
-                    last = normalize(name, raw)
+                    last = await self._normalize_output(name, args, raw)
                 except (BudgetExceeded, InsufficientCredits) as exc:
                     call_record.update(status='blocked', error_code='insufficient_credits'
                                        if isinstance(exc, InsufficientCredits) else 'budget_exceeded')
@@ -424,6 +530,10 @@ class ToolGateway:
                     last = failure("invalid_parameters")
                 except Exception:
                     last = failure("tool_error")
+                finally:
+                    context = execution_context.get()
+                    if context and context.owner_id == self.owner_id:
+                        await record_timings(context, trace.timings)
                 code = (last.get("error") or {}).get("code")
                 rows = last.get("references", last.get("results"))
                 count = len(rows) if isinstance(rows, list) else None

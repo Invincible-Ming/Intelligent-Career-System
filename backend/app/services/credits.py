@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -13,12 +14,13 @@ from datetime import UTC, datetime, timedelta, timezone
 import anyio
 from fastapi import HTTPException
 from langchain_core.callbacks import AsyncCallbackHandler
-from sqlalchemy import select, text
+from sqlalchemy import case, func, select, text
 from sqlalchemy.dialects.postgresql import insert
 
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
-from app.core.models import CreditEntry, CreditWallet, User
+from app.core.execution_context import ExecutionContext, execution_context
+from app.core.models import CreditEntry, CreditWallet, ExecutionSpan, User
 from app.services.model_metrics import ModelObservation, usage_metrics
 
 logger = logging.getLogger(__name__)
@@ -29,8 +31,19 @@ BEIJING = timezone(timedelta(hours=8))
 class InsufficientCredits(BaseException):
     """Must escape agent retries, optional-tool fallbacks and model-error wrappers."""
 
+    def __init__(self, message=None):
+        super().__init__(message or "可用积分不足以预留本次模型调用，请签到领取积分后重试，或缩短输入。")
+
+
+class DailyModelBudgetExceeded(InsufficientCredits):
+    """Pre-provider refusal, shared across every billed user and worker."""
     def __init__(self):
-        super().__init__("可用积分不足以预留本次模型调用，请签到领取积分后重试，或缩短输入。")
+        super().__init__("全站今日模型调用预算已用完，请明日重试或联系管理员调整预算。")
+
+
+def utc_day_start():
+    now = datetime.now(UTC)
+    return now.replace(hour=0, minute=0, second=0, microsecond=0)
 
 
 @dataclass(frozen=True)
@@ -61,18 +74,38 @@ credit_actor: ContextVar[CreditActor | None] = ContextVar("credit_actor", defaul
 
 
 @contextmanager
-def billing_scope(owner_id, operation):
-    token = credit_actor.set(CreditActor(uuid.UUID(str(owner_id)), operation[:160]))
+def billing_scope(owner_id, operation, *, execution_id=None):
+    owner = uuid.UUID(str(owner_id))
+    previous = execution_context.get()
+    identity = execution_context.set(ExecutionContext(owner, execution_id)) if execution_id else None
+    if previous and previous.owner_id != owner and identity is None:
+        identity = execution_context.set(None)
+    token = credit_actor.set(CreditActor(owner, operation[:160]))
     try:
         yield
     finally:
         credit_actor.reset(token)
+        if identity is not None:
+            execution_context.reset(identity)
 
 
 async def ensure_wallet(session, owner_id):
     """Old and new accounts receive the gift exactly once, including across workers."""
     owner_id = uuid.UUID(str(owner_id))
+    existing = await session.scalar(select(CreditWallet).where(CreditWallet.user_id == owner_id).with_for_update())
+    if existing is not None:
+        return existing
+    # Serialize gifts across API workers. Recheck after the advisory lock so
+    # two first requests for the same user cannot consume the global allowance twice.
+    await session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended('credits:initial-day',0))"))
+    existing = await session.scalar(select(CreditWallet).where(CreditWallet.user_id == owner_id).with_for_update())
+    if existing is not None:
+        return existing
     initial = settings.CREDITS_INITIAL_POINTS * UNITS
+    gifted = await session.scalar(select(func.coalesce(func.sum(CreditEntry.delta_units), 0)).where(
+        CreditEntry.kind == "initial", CreditEntry.created_at >= utc_day_start()))
+    if gifted + initial > settings.CREDITS_INITIAL_GLOBAL_DAILY_POINTS * UNITS:
+        raise HTTPException(429, "今日新账户赠送额度已达上限，请明日再注册或联系管理员。")
     created = (await session.execute(insert(CreditWallet).values(
         user_id=owner_id, balance_units=initial, reserved_units=0,
     ).on_conflict_do_nothing(index_elements=[CreditWallet.user_id]).returning(CreditWallet.user_id)))
@@ -115,9 +148,26 @@ def credit_rules():
 
 
 async def wallet_info(session, owner_id):
+    owner_id = uuid.UUID(str(owner_id))
+    now = datetime.now(UTC)
+    wallet = await session.scalar(select(CreditWallet).where(CreditWallet.user_id == owner_id))
+    if wallet is not None:
+        expired_id = await session.scalar(
+            select(CreditEntry.id).where(
+                CreditEntry.user_id == owner_id,
+                CreditEntry.status == "pending",
+                CreditEntry.expires_at <= now,
+            ).limit(1)
+        )
+        if expired_id is None:
+            result = wallet_response(wallet, now=now)
+            # Release the read snapshot without incurring a WAL write unless the caller has pending ORM changes.
+            if not (session.new or session.dirty or session.deleted):
+                await session.rollback()
+            return result
     wallet = await ensure_wallet(session, owner_id)
-    await release_expired(session, wallet, datetime.now(UTC))
-    result = wallet_response(wallet)
+    await release_expired(session, wallet, now)
+    result = wallet_response(wallet, now=now)
     await session.commit()
     return result
 
@@ -232,12 +282,15 @@ class ModelCharge:
     usage: tuple[int, int] | None = None
     completed: bool = False
     note: str = ''
+    span_id: uuid.UUID | None = None
+    started: float = field(default_factory=time.monotonic, repr=False)
     summary: BillingSummary | None = field(default=None, repr=False)
 
     @classmethod
     async def begin(cls, model, messages, output_cap, *, extra_input=0):
         charge = cls(input_estimate=estimate_tokens(messages) + extra_input)
         actor = credit_actor.get()
+        context = execution_context.get()
         if actor is None:
             return charge  # Health probes/maintenance are not silently assigned to a random user.
         charge.summary = actor.summary
@@ -250,11 +303,29 @@ class ModelCharge:
             if wallet.balance_units - wallet.reserved_units < held:
                 await session.commit()  # Persist first-time gift and stale-hold recovery even on refusal.
                 raise InsufficientCredits()
+            # One lock protects all users' reservations. Settlement only reduces
+            # this total (actual debit is capped by the hold), so parallel calls
+            # cannot each pass a stale read of the daily budget.
+            await session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended('credits:global-spend-day',0))"))
+            used = await session.scalar(select(func.coalesce(func.sum(case(
+                (CreditEntry.status == "pending", CreditEntry.reserved_units),
+                (CreditEntry.status == "settled", -CreditEntry.delta_units), else_=0)), 0)).where(
+                CreditEntry.kind == "usage", CreditEntry.created_at >= utc_day_start()))
+            if used + held > settings.CREDITS_GLOBAL_DAILY_SPEND_POINTS * UNITS:
+                await session.commit()
+                raise DailyModelBudgetExceeded()
             wallet.reserved_units += held
+            if context and context.owner_id == actor.owner_id:
+                charge.span_id = uuid.uuid4()
+                session.add(ExecutionSpan(id=charge.span_id, owner_id=actor.owner_id,
+                    execution_id=context.execution_id, parent_id=context.span_id, name="model", kind="model",
+                    model=str(model)[:160]))
             session.add(CreditEntry(
                 id=charge.entry_id, user_id=actor.owner_id, idempotency_key=f"model:{charge.entry_id}",
                 kind="usage", status="pending", reserved_units=held, units_per_token=rate,
                 model=str(model)[:160], operation=actor.operation,
+                execution_id=context.execution_id if context and context.owner_id == actor.owner_id else None,
+                span_id=charge.span_id,
                 expires_at=datetime.now(UTC) + timedelta(seconds=max(settings.MODEL_TIMEOUT,
                     settings.MATCH_MODEL_TIMEOUT, settings.PLAN_MODEL_TIMEOUT, settings.KNOWLEDGE_INDEX_TIMEOUT) + 120),
             ))
@@ -307,6 +378,13 @@ class ModelCharge:
             entry.status = "settled" if (actual or self.completed) else "released"
             entry.settled_at = datetime.now(UTC)
             entry.balance_after_units = wallet.balance_units
+            if entry.span_id:
+                span = await session.get(ExecutionSpan, entry.span_id)
+                if span and span.owner_id == self.owner_id:
+                    span.status = "completed" if self.completed else "interrupted"
+                    span.duration_ms = max(0, round((time.monotonic() - self.started) * 1000))
+                    span.input_tokens, span.output_tokens = inputs, outputs
+                    span.ended_at = datetime.now(UTC)
             await session.commit()
             if self.summary is not None:
                 self.summary.settled(entry.id, entry.status, actual)

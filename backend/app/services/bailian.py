@@ -32,6 +32,7 @@ from app.services.credits import ModelCharge
 from app.services.embed_cache import embed_cache
 from app.services.model_cache import DYNAMIC_CONTEXT_MARKER, cache_parameter_error, cached_messages, has_cache_markers
 from app.services.model_metrics import ModelObservation
+from app.services.task_memory import attach_task_memory
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +99,17 @@ class BailianService:
         """MiMo 凭证只保留在后端，不传给文档沙箱。"""
         if settings.OCR_PROVIDER == "bailian":
             return self.chat_client
+        if settings.OCR_PROVIDER == "openai":
+            # Local servers (LM Studio, Ollama, vLLM) usually ignore the key but
+            # the SDK still requires a non-empty string.
+            if self._ocr_client is None:
+                self._ocr_client = AsyncOpenAI(
+                    api_key=settings.OCR_API_KEY.strip() or "local",
+                    base_url=settings.OCR_BASE_URL,
+                    timeout=settings.MODEL_TIMEOUT,
+                    max_retries=0,
+                )
+            return self._ocr_client
         if not settings.MIMO_API_KEY.strip():
             raise OcrServiceError("未配置小米 OCR 密钥，请检查后端 MIMO_API_KEY。")
         if self._ocr_client is None:
@@ -136,6 +148,7 @@ class BailianService:
             temperature: float = 0.2,
             json_mode: bool = False,
             max_output_tokens: int | None = None,
+            output_token_limit: int | None = None,
             model: str | None = None,
             reasoning_effort: str | None = None,
             enable_thinking: bool | None = None,
@@ -147,11 +160,12 @@ class BailianService:
         if not messages:
             raise ValueError("messages 不能为空")
 
+        token_limit = settings.MODEL_MAX_OUTPUT_TOKENS if output_token_limit is None else output_token_limit
         request_params: dict[str, Any] = {
             "model": model or settings.BAILIAN_CHAT_MODEL,
             "messages": messages,
             "temperature": temperature,
-            "max_tokens": min(max_output_tokens or settings.MODEL_MAX_OUTPUT_TOKENS, settings.MODEL_MAX_OUTPUT_TOKENS),
+            "max_tokens": min(max_output_tokens or token_limit, token_limit),
         }
 
         if json_mode:
@@ -211,7 +225,7 @@ class BailianService:
             yield token
 
     async def stream_messages(self, *, messages, temperature=.2, max_output_tokens=None, model: str | None = None,
-                              cache_reuse=False, on_finish=None):
+                              cache_reuse=False, on_finish=None, json_mode=False, reasoning_effort: str | None = None):
         validate_model_input(messages)
         cap = min(max_output_tokens or settings.MODEL_MAX_OUTPUT_TOKENS, settings.MODEL_MAX_OUTPUT_TOKENS)
         model = model or settings.BAILIAN_CHAT_MODEL
@@ -229,6 +243,8 @@ class BailianService:
                     model=model, messages=wire, temperature=temperature,
                     stream=True, stream_options={"include_usage": True}, max_tokens=cap,
                     timeout=model_request_timeout(),
+                    **({'response_format': {'type': 'json_object'}} if json_mode else {}),
+                    **({'reasoning_effort': reasoning_effort} if reasoning_effort else {}),
                 )
                 async for chunk in stream:
                     usage = getattr(chunk, 'usage', None) or usage
@@ -271,8 +287,40 @@ class BailianService:
         """
         使用独立配置的视觉模型提取图片文本。
         """
-        model = model or (settings.MIMO_OCR_MODEL if settings.OCR_PROVIDER == "mimo"
-                          else settings.BAILIAN_OCR_MODEL)
+        if settings.OCR_PROVIDER == "local":
+            from app.services import ocr_resident
+            from app.services.local_ocr import LocalOcrError, recognize
+
+            prompt = settings.OCR_PROMPT_OVERRIDE.strip() or "OCR"
+            raw = ""
+            # Hot path: the broker keeps the MLX child warm, so this costs
+            # inference only. Anything unexpected falls through to a fresh
+            # subprocess rather than failing the page.
+            if ocr_resident.available():
+                try:
+                    raw = await ocr_resident.recognize(base64_image, prompt=prompt)
+                except ocr_resident.ResidentUnavailable:
+                    raw = ""
+            if not raw:
+                try:
+                    raw = await recognize(base64_image)
+                except LocalOcrError as exc:
+                    raise OcrServiceError(str(exc)) from exc
+
+            text = re.sub(r"^\s*<doc>\s*", "", raw.strip())
+            text = re.sub(r"\s*</doc>\s*$", "", text).strip()
+            if not text:
+                raise OcrServiceError("OCR 模型没有识别到文字，请检查图片清晰度。")
+            return text
+
+        if settings.OCR_PROVIDER == "mimo":
+            model = model or settings.MIMO_OCR_MODEL
+        elif settings.OCR_PROVIDER == "openai":
+            model = model or settings.OCR_MODEL
+            if not model:
+                raise OcrServiceError("OCR_PROVIDER=openai 时必须配置 OCR_MODEL。")
+        else:
+            model = model or settings.BAILIAN_OCR_MODEL
         if not base64_image:
             raise ValueError("图片 Base64 数据不能为空")
 
@@ -282,7 +330,8 @@ class BailianService:
                 "content": [
                     {
                         "type": "text",
-                        "text": OCR_PROMPT
+                        "text": settings.OCR_PROMPT_OVERRIDE.strip()
+                        or ("OCR" if settings.OCR_PROVIDER == "openai" else OCR_PROMPT)
                     },
                     {
                         "type": "image_url",
@@ -318,7 +367,16 @@ class BailianService:
         if not content:
             raise OcrServiceError("OCR 模型返回内容为空，请检查图片清晰度。")
 
-        return content.strip()
+        text = content.strip()
+        if settings.OCR_PROVIDER == "openai":
+            # Dedicated OCR models such as xiaomi-ocr wrap the body in <doc>.
+            # The local subprocess provider strips it inside local_ocr.py.
+            text = re.sub(r"^\s*<doc>\s*", "", text)
+            text = re.sub(r"\s*</doc>\s*$", "", text).strip()
+            if not text:
+                raise OcrServiceError("OCR 模型没有识别到文字，请检查图片清晰度。")
+
+        return text
 
     async def structured_chat(
             self,
@@ -330,6 +388,7 @@ class BailianService:
             enable_thinking: bool | None = None,
             validation_context: dict[str, Any] | None = None,
             max_output_tokens: int | None = None,
+            output_token_limit: int | None = None,
             schema_attempts: int = 2,
             max_retries: int | None = None,
             cache_reuse: bool = False,
@@ -342,6 +401,7 @@ class BailianService:
 
         if not 1 <= schema_attempts <= 2:
             raise ValueError("schema_attempts 必须为 1 或 2")
+        user_prompt = attach_task_memory(user_prompt)
         schema = json.dumps(
             response_model.model_json_schema(),
             ensure_ascii=False,
@@ -367,6 +427,7 @@ class BailianService:
                 json_mode=True,
                 max_output_tokens=max_output_tokens,
                 max_retries=max_retries, cache_reuse=cache_reuse,
+                **({"output_token_limit": output_token_limit} if output_token_limit is not None else {}),
                 **({"reasoning_effort": reasoning_effort} if reasoning_effort is not None else {}),
                 **({"enable_thinking": enable_thinking} if enable_thinking is not None else {}),
             )

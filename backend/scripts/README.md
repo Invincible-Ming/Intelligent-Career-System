@@ -6,6 +6,7 @@
 | 文件 | 用途 |
 | --- | --- |
 | `document_worker.py` | 消费 RabbitMQ 的解析和索引队列，上传处理必需 |
+| `task_worker.py` | 独立执行岗位匹配、审核后继续、题库和学习计划；复用 PostgreSQL 节点检查点 |
 | `setup_redis.py` | 一键启动时准备 Redis 配置 |
 | `setup_rabbitmq.py` | 一键启动时准备 RabbitMQ 配置 |
 | `manage_security.py` | 初始化管理员和账号安全管理 |
@@ -17,6 +18,10 @@
 | `benchmark_local_rerankers.py` | 使用相同候选和参考标签对比 Qwen/BGE 延迟、内存和排序指标，不调用云端 |
 | `benchmark_qwen_microbatch.py` | 独立端口按 512→1024→1024→512 顺序对比 Qwen 微批，保持正式配置不变 |
 | `benchmark_embedding_batches.py` | 从公共资料抽样，对比 Embedding 批大小 4/8/16 的吞吐量、内存和向量/检索一致性 |
+| `benchmark_context_projection.py` | 只读对照完整 JSON 与命中上下文投影的返回数据量和数据库耗时，不调用模型 |
+| `benchmark_document_projection.py` | 只读对照完整解析结果、完整分块和正文投影的数据量，核对正文顺序 |
+| `calibrate_chat_relevance.py` | 仅调用本机 Qwen 重排，核对公共参考原文并做受控正负例的阈值校准/留出检查；不调用云端、不自动修改配置 |
+| `benchmark_bm25_postings.py` | 用公共语料和 20 个开发问题对照 BM25 扫描与倒排实现，核对结果并测 CPU 耗时与辅助容器大小 |
 | `benchmark_milvus_layouts.py` | 历史三容器/单容器对比实验；需要原三容器，当前已迁移，日常无需运行 |
 
 2026-11-03 已移除代码单元测试、一次性迁移、旧版语料替换、设备测速和冒烟脚本。
@@ -99,7 +104,7 @@ Milvus 部署对比：先停止后端和 Worker，从 backend 目录执行
 结束后全部停止，保留原数据卷和配置；复用已验证克隆时加 `--reuse-clone`。
 克隆名称为 `career-milvus-embedded-benchmark`，仅绑定回环端口 19531/9092，使用新数据卷、
 同一 Milvus v2.5.14 镜像、内嵌 etcd、本地存储和 RocksMQ。
-数据导出及报告在 `deploy/.local/milvus_ab/comparison_20261104/`（含私有分块，目录限制当前账号访问）。
+运行时将数据导出及报告写入 `deploy/.local/milvus_ab/comparison_20261104/`（含私有分块，目录限制当前账号访问）；历史实验临时产物已清理，正式迁移备份仍在 `deploy/.local/milvus_migration/20261104_single/`。
 2026-11-04 复测：347 份文档、2740 个 1024 维向量，完整数据/向量校验和相同。
 三容器加载集合后的空闲工作内存中位数为 649.33 MiB，单容器为 392.40 MiB；
 检索期间采样峰值分别为 670.50 / 397.20 MiB。20 组带 owner_id 过滤的向量查询 Top5 顺序一致。

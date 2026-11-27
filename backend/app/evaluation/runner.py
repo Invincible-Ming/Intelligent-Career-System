@@ -6,10 +6,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import logging
 import math
+import os
 import statistics
+import tempfile
 import time
 import uuid
 from datetime import datetime
@@ -17,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from app.core.config import settings
-from app.core.limits import BudgetExceeded
+from app.core.limits import BudgetExceeded, InvocationBudget, invocation_budget, operation_actor_is_admin
 from app.core.prompts import PROMPT_VERSIONS
 from app.evaluation.checkpoint import EvaluationCheckpoint
 from app.evaluation.config import EvaluationConfig, ExperimentConfig
@@ -26,9 +27,34 @@ from app.evaluation.executor import rag_executor
 from app.evaluation.llm import evaluation_llm
 from app.evaluation.metrics import OPTIONAL_METRIC_NAMES, RAGAS_METRIC_NAMES, RAGAS_VERSION, ragas_metrics
 from app.evaluation.report import ReportGenerator
-from app.evaluation.scope import EvaluationScope, normalize_owner_id, prepare_evaluation_scope
+from app.evaluation.reproducibility import artifact_drift, build_snapshot, local_model_artifacts, runtime_snapshot
+from app.evaluation.scope import (
+    EvaluationScope,
+    EvaluationSnapshotChanged,
+    normalize_owner_id,
+    prepare_evaluation_scope,
+    validate_scope_access,
+)
+from app.services.credits import InsufficientCredits
+from app.services.execution_manifest import fingerprint
 
 logger = logging.getLogger(__name__)
+
+
+def _write_report(path: Path, html: str):
+    # A failed retry must leave the previous report intact, even on shutdown.
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent,
+                                         prefix='.evaluation-', suffix='.tmp', delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(html)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 class EvaluationResult(dict):
@@ -117,6 +143,9 @@ class EvaluationRunner:
             owner_id: str,
             scope: EvaluationScope | None = None,
             checkpoint: EvaluationCheckpoint | None = None,
+            checkpoint_path: Path | None = None,
+            resume_checkpoint: bool = False,
+            on_progress=None,
     ):
         self.experiment_config = experiment_config
         self.owner_id = normalize_owner_id(owner_id)
@@ -124,9 +153,15 @@ class EvaluationRunner:
             raise ValueError("评测文档范围与当前用户不一致")
         self.scope = scope
         self.checkpoint = checkpoint
+        self.checkpoint_path = checkpoint_path
+        self.resume_checkpoint = resume_checkpoint
+        self.on_progress = on_progress
+        self.finished_cases = 0
         self.test_dataset: TestDataset | None = None
         self.config_results: dict[str, ConfigResult] = {}
         self.experiment_id = str(uuid.uuid4())[:8]
+        self.reproducibility = None
+        self.dataset_sha256 = None
 
     async def run(self) -> dict[str, Any]:
         """
@@ -152,6 +187,22 @@ class EvaluationRunner:
         self.test_dataset = self._load_dataset(
             self.experiment_config.test_dataset_path
         )
+        if self.experiment_config.case_limit:
+            self.test_dataset.test_cases = self.test_dataset.test_cases[:self.experiment_config.case_limit]
+        if self.scope.dataset_sha256 and self.scope.dataset_sha256 != self.dataset_sha256:
+            raise EvaluationSnapshotChanged('评测题库在准备后已变化，请重新创建实验')
+        self.reproducibility = build_snapshot(self.experiment_config, self.test_dataset, self.scope,
+            self.dataset_sha256, await local_model_artifacts())
+        if self.checkpoint_path is not None:
+            # A retry must match the original corpus, selected cases, models,
+            # implementation and settings before any paid request is made.
+            manifest = {'owner_id': self.owner_id,
+                'config': self.experiment_config.model_dump(mode='json'),
+                'endpoint_sha256': fingerprint(settings.MIMO_BASE_URL if evaluation_llm.provider == 'mimo'
+                    else settings.BAILIAN_BASE_URL),
+                'snapshot': self.reproducibility}
+            self.checkpoint = EvaluationCheckpoint(self.checkpoint_path, manifest,
+                resume=self.checkpoint_path if self.resume_checkpoint else None)
 
         logger.info(
             "加载测试数据集：%d 条样本",
@@ -182,6 +233,13 @@ class EvaluationRunner:
             )
 
         # 生成报告
+        self._assert_run_snapshot()
+        after = await local_model_artifacts()
+        if artifact_drift(self.reproducibility['local_artifacts'], after):
+            raise EvaluationSnapshotChanged('本地模型清单摘要在评测期间发生变化，请重新创建实验')
+        self.reproducibility['final_artifact_check'] = after
+        self.reproducibility['fingerprint'] = fingerprint({key: value for key, value in self.reproducibility.items()
+            if key != 'fingerprint'})
         report_data = self._build_report_data()
 
         logger.info(
@@ -205,22 +263,29 @@ class EvaluationRunner:
             self.experiment_config.max_concurrency
         )
 
-        tasks = [
-            self._evaluate_test_case(
-                test_case=test_case,
-                config=config,
-                semaphore=semaphore,
-            )
-            for test_case in self.test_dataset.test_cases
-        ]
-
-        results = await asyncio.gather(
-            *tasks,
-            return_exceptions=True,
-        )
+        async def indexed(index, test_case):
+            try:
+                return index, await self._bounded_test_case(test_case=test_case, config=config, semaphore=semaphore)
+            except (EvaluationSnapshotChanged, BudgetExceeded, InsufficientCredits):
+                raise
+            except Exception as exc:
+                return index, exc
+        tasks = [asyncio.create_task(indexed(index, case)) for index, case in enumerate(self.test_dataset.test_cases)]
+        results = [None] * len(tasks)
+        try:
+            for completed in asyncio.as_completed(tasks):
+                index, result = await completed
+                results[index] = result  # Preserve dataset order despite fail-fast completion.
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
         for result in results:
-            if isinstance(result, BudgetExceeded):
+            if isinstance(result, EvaluationSnapshotChanged):
+                raise result
+            if isinstance(result, (BudgetExceeded, InsufficientCredits)):
                 raise result
             if isinstance(result, Exception):
                 config_result.results.append(
@@ -241,6 +306,37 @@ class EvaluationRunner:
 
         return config_result
 
+    async def _bounded_test_case(self, *, test_case, config, semaphore):
+        # Queue waiting does not consume the per-case inference deadline.
+        async with semaphore:
+            budget_token = invocation_budget.set(InvocationBudget(
+                time.monotonic() + self.experiment_config.timeout_seconds,
+                max_calls=64, model_timeout=settings.EVALUATION_LLM_REQUEST_TIMEOUT,
+            ))
+            actor_token = operation_actor_is_admin.set(False)
+            try:
+                await validate_scope_access(self.scope)
+                self._assert_run_snapshot()
+                result = await self._evaluate_test_case(
+                    test_case=test_case, config=config, semaphore=asyncio.Semaphore(1),
+                )
+                await validate_scope_access(self.scope)
+                self._assert_run_snapshot()
+                self.finished_cases += 1
+                if self.on_progress:
+                    await self.on_progress(self.finished_cases, self.test_dataset.size *
+                                           (1 + len(self.experiment_config.variants)))
+                return result
+            finally:
+                invocation_budget.reset(budget_token)
+                operation_actor_is_admin.reset(actor_token)
+
+    def _assert_run_snapshot(self):
+        if self.reproducibility and fingerprint(runtime_snapshot()) != fingerprint(self.reproducibility['runtime']):
+            raise EvaluationSnapshotChanged('运行配置在评测期间已变化，请重新创建实验')
+        if self.dataset_sha256 and hashlib.sha256(Path(self.experiment_config.test_dataset_path).read_bytes()).hexdigest() != self.dataset_sha256:
+            raise EvaluationSnapshotChanged('评测题库在运行期间已变化，请重新创建实验')
+
     async def _evaluate_test_case(
             self,
             *,
@@ -254,7 +350,12 @@ class EvaluationRunner:
             label = hashlib.sha256(test_case.query.encode()).hexdigest()[:8]
             logger.info("开始样本 %s，配置 %s", label, config.name)
             deadline = time.monotonic() + self.experiment_config.timeout_seconds
-            progress = self.checkpoint.case(config.model_dump(), test_case.model_dump()) if self.checkpoint else None
+            # JSON mode normalises typed defaults (e.g. 1 versus 1.0) across a
+            # config save/load cycle, so an identical Web retry finds its case.
+            progress = self.checkpoint.case(config.model_dump(mode='json'), test_case.model_dump(mode='json')) if self.checkpoint else None
+            completed = progress.get('result') if progress is not None else None
+            if completed is not None and completed.get('status') == 'success':
+                return EvaluationResult(completed)
             rag_result = progress.get("rag_result") if progress is not None else None
             try:
                 # 执行 RAG 查询（带超时）
@@ -265,6 +366,7 @@ class EvaluationRunner:
                             config=config,
                             owner_id=self.owner_id,
                             allowed_document_ids=list(self.scope.document_ids),
+                            public_document_ids=list(self.scope.public_document_ids),
                             document_type=test_case.document_type,
                             progress=progress,
                         ),
@@ -286,7 +388,7 @@ class EvaluationRunner:
                 ), timeout=max(.001, deadline - time.monotonic()))
 
                 logger.info("样本 %s 评测完成", label)
-                return EvaluationResult(
+                result = EvaluationResult(
                     {
                         "status": "success",
                         "query": test_case.query,
@@ -294,14 +396,19 @@ class EvaluationRunner:
                         "answer": rag_result["answer"],
                         "contexts": rag_result["contexts"],
                         "retrieved_count": rag_result["retrieved_count"],
+                        "retrieval_stages": rag_result.get('retrieval_stages', []),
+                        'context_delivery': rag_result.get('context_delivery'),
                         "reflection_iterations": rag_result[
                             "reflection_iterations"
                         ],
                         "metrics": metrics,
                     }
                 )
+                if progress is not None:
+                    progress.save('result', result)
+                return result
 
-            except BudgetExceeded:
+            except (BudgetExceeded, InsufficientCredits):
                 raise
             except TimeoutError:
                 logger.warning("样本 %s 超过总耗时上限 %s 秒", label, self.experiment_config.timeout_seconds)
@@ -311,6 +418,9 @@ class EvaluationRunner:
                         "query": test_case.query,
                         "error": f"查询超时（{self.experiment_config.timeout_seconds}秒）",
                         "completed_metrics": (progress.get("metrics") or {}) if progress is not None else {},
+                        "answer": (rag_result or {}).get('answer'),
+                        "contexts": (rag_result or {}).get('contexts', []),
+                        "retrieval_stages": (rag_result or {}).get('retrieval_stages', []),
                     }
                 )
 
@@ -326,6 +436,10 @@ class EvaluationRunner:
                         "status": "error",
                         "query": test_case.query,
                         "error": str(exc),
+                        "completed_metrics": (progress.get("metrics") or {}) if progress is not None else {},
+                        "answer": (rag_result or {}).get('answer'),
+                        "contexts": (rag_result or {}).get('contexts', []),
+                        "retrieval_stages": (rag_result or {}).get('retrieval_stages', []),
                     }
                 )
 
@@ -342,10 +456,9 @@ class EvaluationRunner:
                 f"测试数据集不存在：{path}"
             )
 
-        with open(dataset_path, encoding="utf-8") as f:
-            data = json.load(f)
-
-        return TestDataset.model_validate(data)
+        raw = dataset_path.read_bytes()
+        self.dataset_sha256 = hashlib.sha256(raw).hexdigest()
+        return TestDataset.model_validate_json(raw)
 
     def _build_report_data(self) -> dict[str, Any]:
         """构建报告数据。"""
@@ -353,7 +466,9 @@ class EvaluationRunner:
         return {
             "experiment_id": self.experiment_id,
             "experiment_name": self.experiment_config.experiment_name,
+            'experiment_design': self.experiment_config.design,
             "timestamp": datetime.now().isoformat(),
+            "reproducibility": self.reproducibility,
             "resume": {"enabled": bool(self.checkpoint and self.checkpoint.resumed),
                        "timing_scope": "current_run_only"},
             "evaluator": {
@@ -365,7 +480,12 @@ class EvaluationRunner:
                 "answer_max_retries": settings.EVALUATION_LLM_MAX_RETRIES,
                 "embedding_model": (settings.OLLAMA_EMBEDDING_MODEL if settings.EMBEDDING_PROVIDER == 'ollama'
                                     else settings.BAILIAN_EMBEDDING_MODEL),
+                "reranker_provider": settings.RERANKER_PROVIDER,
+                "reranker_model": (settings.QWEN_RERANK_MODEL if settings.RERANKER_PROVIDER == 'qwen'
+                                   else settings.RERANKER_MODEL),
                 "metric_max_llm_calls_per_case": settings.EVALUATION_METRIC_MAX_CALLS,
+                "metric_max_output_tokens": min(settings.EVALUATION_METRIC_MAX_OUTPUT_TOKENS,
+                                                settings.MODEL_MAX_OUTPUT_TOKENS),
                 "metric_max_retries_per_request": settings.EVALUATION_METRIC_MAX_RETRIES,
                 "answer_relevancy_strictness": 3,
                 "answer_prompt_version": PROMPT_VERSIONS["rag_answer"],
@@ -375,12 +495,15 @@ class EvaluationRunner:
                 "owner_id": self.owner_id,
                 "document_ids": list(self.scope.document_ids),
                 "document_count": len(self.scope.document_ids),
-                "index_source": "existing_owner_ready_documents",
+                "index_source": "existing_public_ready_documents" if self.scope.public_document_ids
+                                else "existing_owner_ready_documents",
+                "document_scope": self.experiment_config.document_scope,
             },
             "dataset": {
                 "name": self.test_dataset.name,
                 "size": self.test_dataset.size,
                 "description": self.test_dataset.description,
+                "reference_status": self.test_dataset.reference_status,
             },
             "configs": [
                 {
@@ -421,13 +544,13 @@ class EvaluationRunner:
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             output_path = str(
                 output_dir
-                / f"report_{self.experiment_config.experiment_name}_{timestamp}.html"
+                / f"report_{self.experiment_id}_{timestamp}.html"
             )
 
         generator = ReportGenerator()
         html = generator.generate(report_data)
 
-        await asyncio.to_thread(Path(output_path).write_text, html, encoding="utf-8")
+        await asyncio.to_thread(_write_report, Path(output_path), html)
 
         logger.info(
             "HTML 报告已生成：%s",

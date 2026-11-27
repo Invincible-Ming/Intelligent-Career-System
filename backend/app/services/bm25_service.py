@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import heapq
 import logging
 import re
 import time
@@ -27,6 +28,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import jieba
+import numpy as np
 from rank_bm25 import BM25Okapi
 
 logger = logging.getLogger(__name__)
@@ -65,8 +67,9 @@ class BM25Snapshot:
 
     chunks: list[BM25Chunk]
     tokenized_corpus: list[list[str]]
-    token_sets: list[set[str]]
     model: BM25Okapi | None
+    term_positions: dict[str, tuple[int, ...]]
+    document_lengths: np.ndarray
     owner_positions: dict[str, frozenset[int]]
     document_positions: dict[str, frozenset[int]]
     type_positions: dict[str, frozenset[int]]
@@ -81,7 +84,7 @@ class BM25Service:
     """BM25 中文关键词检索服务。"""
 
     def __init__(self) -> None:
-        self._snapshot = BM25Snapshot([], [], [], None, {}, {}, {})
+        self._snapshot = BM25Snapshot([], [], None, {}, np.array([], dtype=np.int64), {}, {}, {})
         # 写入锁覆盖读取基线、构建和发布，防止并发写入丢失更新。
         self._write_lock = asyncio.Lock()
         # 快照锁只保护读者取引用和发布；构建期间读者继续使用旧索引。
@@ -89,8 +92,8 @@ class BM25Service:
         self.lock = asyncio.Lock()
 
     async def rebuild(
-            self,
-            rows: list[dict[str, Any]],
+        self,
+        rows: list[dict[str, Any]],
     ) -> None:
         """使用完整语料替换索引，供启动或独立维护进程使用。
 
@@ -112,22 +115,18 @@ class BM25Service:
             await self._swap_in(chunks)
 
     async def add_document(
-            self,
-            *,
-            document_id: str,
-            owner_id: str,
-            document_type: str,
-            chunks: list[str],
+        self,
+        *,
+        document_id: str,
+        owner_id: str,
+        document_type: str,
+        chunks: list[str],
     ) -> None:
         """将一个文档的文本块加入 BM25 索引。"""
 
         async with self._write_lock:
             async with self.lock:
-                snapshot = [
-                    item
-                    for item in self.chunks
-                    if item.document_id != document_id
-                ]
+                snapshot = [item for item in self.chunks if item.document_id != document_id]
 
             for index, content in enumerate(chunks):
                 content = content.strip()
@@ -150,31 +149,34 @@ class BM25Service:
     async def replace_owner(self, owner_id: str, documents: list[dict]) -> None:
         """Refresh one user's process-local snapshot without disturbing other users."""
         async with self._write_lock:
-            replacing = {document['document_id'] for document in documents}
+            replacing = {document["document_id"] for document in documents}
             async with self.lock:
-                snapshot = [item for item in self.chunks if item.owner_id != owner_id
-                            and item.document_id not in replacing]
+                snapshot = [
+                    item for item in self.chunks if item.owner_id != owner_id and item.document_id not in replacing
+                ]
             for document in documents:
                 for index, content in enumerate(document["chunks"]):
                     if content.strip():
-                        snapshot.append(BM25Chunk(chunk_id=f"{document['document_id']}-{index}",
-                                                  document_id=document["document_id"], owner_id=owner_id,
-                                                  document_type=document["document_type"], content=content.strip()))
+                        snapshot.append(
+                            BM25Chunk(
+                                chunk_id=f"{document['document_id']}-{index}",
+                                document_id=document["document_id"],
+                                owner_id=owner_id,
+                                document_type=document["document_type"],
+                                content=content.strip(),
+                            )
+                        )
             await self._swap_in(snapshot)
 
     async def delete_document(
-            self,
-            document_id: str,
+        self,
+        document_id: str,
     ) -> None:
         """从 BM25 索引中删除一个文档。"""
 
         async with self._write_lock:
             async with self.lock:
-                snapshot = [
-                    item
-                    for item in self.chunks
-                    if item.document_id != document_id
-                ]
+                snapshot = [item for item in self.chunks if item.document_id != document_id]
                 had_document = len(snapshot) != len(self.chunks)
 
             if not had_document:
@@ -183,8 +185,8 @@ class BM25Service:
             await self._swap_in(snapshot)
 
     async def _swap_in(
-            self,
-            chunks: list[BM25Chunk],
+        self,
+        chunks: list[BM25Chunk],
     ) -> None:
         """
         在线程池中构建新模型，构建完成后整体替换引用。
@@ -202,14 +204,14 @@ class BM25Service:
         logger.info("BM25 索引已更新，共%s 个 Chunk", len(chunks))
 
     async def search(
-            self,
-            *,
-            query: str,
-            owner_id: str | None = None,
-            document_type: str | None = None,
-            top_k: int = 5,
-            allowed_document_ids: list[str] | None = None,
-            public_document_ids: list[str] | None = None,
+        self,
+        *,
+        query: str,
+        owner_id: str | None = None,
+        document_type: str | None = None,
+        top_k: int = 5,
+        allowed_document_ids: list[str] | None = None,
+        public_document_ids: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Filter before scoring, preserving the single model's global IDF.
 
@@ -226,7 +228,12 @@ class BM25Service:
         # Tokenization, positional selection, scoring and sorting all run outside
         # the event loop and outside the snapshot lock.
         return await _run_in_pool(
-            _search_snapshot, snapshot, query, owner_id, document_type, top_k,
+            _search_snapshot,
+            snapshot,
+            query,
+            owner_id,
+            document_type,
+            top_k,
             tuple(allowed_document_ids) if allowed_document_ids is not None else None,
             tuple(public_document_ids or ()),
         )
@@ -244,10 +251,6 @@ class BM25Service:
         return self._snapshot.tokenized_corpus
 
     @property
-    def token_sets(self) -> list[set[str]]:
-        return self._snapshot.token_sets
-
-    @property
     def chunk_count(self) -> int:
         """返回当前索引中的 Chunk 数量。"""
 
@@ -260,12 +263,21 @@ def _build_snapshot(chunks: list[BM25Chunk]) -> BM25Snapshot:
     owners: dict[str, set[int]] = {}
     documents: dict[str, set[int]] = {}
     types: dict[str, set[int]] = {}
+    terms: dict[str, list[int]] = {}
     for position, chunk in enumerate(chunks):
         owners.setdefault(chunk.owner_id, set()).add(position)
         documents.setdefault(chunk.document_id, set()).add(position)
         types.setdefault(chunk.document_type, set()).add(position)
+        for term in model.doc_freqs[position] if model is not None else ():
+            terms.setdefault(term, []).append(position)
+    lengths = np.array(model.doc_len if model is not None else [], dtype=np.int64)
+    lengths.flags.writeable = False
     return BM25Snapshot(
-        chunks, tokenized, [set(tokens) for tokens in tokenized], model,
+        chunks,
+        tokenized,
+        model,
+        {term: tuple(positions) for term, positions in terms.items()},
+        lengths,
         {key: frozenset(value) for key, value in owners.items()},
         {key: frozenset(value) for key, value in documents.items()},
         {key: frozenset(value) for key, value in types.items()},
@@ -284,6 +296,12 @@ def _search_snapshot(snapshot, query, owner_id, document_type, top_k, allowed, p
     query_tokens = tokenize(query)
     if not query_tokens:
         return []
+    positions = set()
+    for term in set(query_tokens):
+        positions.update(snapshot.term_positions.get(term, ()))
+    if not positions:
+        return []
+    matched_count = len(positions)
     constraints = []
     if owner_id:
         visible = set(snapshot.owner_positions.get(owner_id, ()))
@@ -295,35 +313,52 @@ def _search_snapshot(snapshot, query, owner_id, document_type, top_k, allowed, p
         constraints.append(snapshot.type_positions.get(document_type, frozenset()))
     if constraints:
         constraints.sort(key=len)
-        positions = set(constraints[0])
-        for constraint in constraints[1:]:
+        for constraint in constraints:
             positions.intersection_update(constraint)
-        # Preserve old stable tie order (original model position).
-        eligible = sorted(positions)
-    else:
-        eligible = range(len(snapshot.chunks))
-    query_set = set(query_tokens)
-    selected = [position for position in eligible if query_set.intersection(snapshot.token_sets[position])]
+    # Preserve the previous stable tie order, including negative BM25 scores.
+    selected = sorted(positions)
     if not selected:
         return []
-    # This uses the original corpus's IDF/avgdl, so scores are identical to
-    # get_scores(query)[selected]. rank_bm25 still constructs a full doc-length
-    # array internally; this optimization avoids whole-corpus term scoring.
-    scores = snapshot.model.get_batch_scores(query_tokens, selected)
-    ranked = sorted(zip(scores, selected, strict=True), key=lambda item: item[0], reverse=True)
-    logger.debug('BM25 提前过滤：total=%s eligible=%s scored=%s duration_ms=%.2f',
-                 len(snapshot.chunks), len(eligible), len(selected), (time.monotonic() - started) * 1000)
-    return [{
-        'document_id': snapshot.chunks[position].document_id,
-        'document_type': snapshot.chunks[position].document_type,
-        'content': snapshot.chunks[position].content,
-        'score': round(float(score), 6),
-        'source': 'bm25',
-    } for score, position in ranked[:top_k]]
+    scores = _batch_scores(snapshot, query_tokens, selected)
+    ranked = heapq.nlargest(top_k, zip(scores, selected, strict=True), key=lambda item: item[0])
+    logger.debug(
+        "BM25 倒排定位：total=%s matched=%s scored=%s duration_ms=%.2f",
+        len(snapshot.chunks),
+        matched_count,
+        len(selected),
+        (time.monotonic() - started) * 1000,
+    )
+    return [
+        {
+            "document_id": snapshot.chunks[position].document_id,
+            "document_type": snapshot.chunks[position].document_type,
+            "content": snapshot.chunks[position].content,
+            "score": round(float(score), 6),
+            "source": "bm25",
+        }
+        for score, position in ranked[:top_k]
+    ]
+
+
+def _batch_scores(snapshot, query_tokens, selected):
+    """rank_bm25's exact formula with the immutable generation's cached lengths.
+
+    Keep corpus-wide IDF/avgdl and repeated query tokens. Only the selected
+    document length slice is allocated per search, rather than a full-corpus array.
+    """
+    model = snapshot.model
+    scores = np.zeros(len(selected))
+    lengths = snapshot.document_lengths[selected]
+    for term in query_tokens:
+        frequencies = np.array([(model.doc_freqs[position].get(term) or 0) for position in selected])
+        scores += (model.idf.get(term) or 0) * (
+            frequencies * (model.k1 + 1) / (frequencies + model.k1 * (1 - model.b + model.b * lengths / model.avgdl))
+        )
+    return scores.tolist()
 
 
 def _build_model(
-        tokenized: list[list[str]],
+    tokenized: list[list[str]],
 ) -> BM25Okapi | None:
     """按分词结果构造 BM25 模型（同步，供线程池调用）。"""
 
@@ -334,14 +369,11 @@ def _build_model(
 
 
 def _tokenize_all(
-        contents: list[str],
+    contents: list[str],
 ) -> list[list[str]]:
     """批量分词并复用缓存。"""
 
-    return [
-        tokenize(content)
-        for content in contents
-    ]
+    return [tokenize(content) for content in contents]
 
 
 def tokenize(text: str) -> list[str]:
@@ -368,7 +400,7 @@ def tokenize(text: str) -> list[str]:
             cut_all=False,
         )
         if token.strip()
-           and re.search(
+        and re.search(
             r"[a-z0-9\u4e00-\u9fff]",
             token,
         )
