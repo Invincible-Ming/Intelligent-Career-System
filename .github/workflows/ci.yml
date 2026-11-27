@@ -110,6 +110,8 @@ jobs:
           cache: npm
           cache-dependency-path: miniprogram/package-lock.json
       - run: npm ci
+      - name: 准备示例本地配置
+        run: test -f miniprogram/config.local.ts || cp miniprogram/config.local.example.ts miniprogram/config.local.ts
       - run: npm run check
 
   frontend:
