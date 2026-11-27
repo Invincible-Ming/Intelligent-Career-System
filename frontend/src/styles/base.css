@@ -1,0 +1,451 @@
+* {
+  box-sizing: border-box;
+}
+
+/* corner-shape is not inherited. Cover component and pseudo-element boxes
+   together, including native dialog top-layer content. Unsupported browsers
+   keep the ordinary border-radius fallback; no JS, masks or clipped focus rings.
+   Rules that intentionally draw circles or capsules opt back into round. */
+@supports (corner-shape: superellipse(1.5)) {
+  *,
+  *::before,
+  *::after {
+    corner-shape: var(--corner-shape);
+  }
+}
+
+body {
+  margin: 0;
+  background-color: var(--bg);
+  background-image: var(--bg-gradient);
+  background-attachment: fixed;
+  color: var(--text);
+}
+
+button,
+input,
+textarea,
+select {
+  font: inherit;
+}
+
+button,
+a,
+input,
+textarea,
+select {
+  -webkit-tap-highlight-color: transparent;
+}
+
+button,
+a {
+  touch-action: manipulation;
+}
+
+button {
+  cursor: pointer;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+}
+
+button:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+button,
+a {
+  transition:
+    background-color var(--duration-fast) var(--ease-out),
+    border-color var(--duration-fast) var(--ease-out),
+    color var(--duration-fast) var(--ease-out),
+    box-shadow var(--duration-fast) var(--ease-out),
+    transform var(--duration-fast) var(--ease-out);
+}
+
+:is(button, a[href], summary):not(:disabled) {
+  scale: var(--button-scale, none);
+}
+
+/* Apple focus treatment: a soft halo rather than a hard solid ring. */
+button:focus-visible,
+a:focus-visible,
+summary:focus-visible {
+  outline: 3px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+h1,
+h2,
+h3,
+h4,
+p {
+  margin: 0 0 0.65em;
+}
+
+h1 {
+  font-family: var(--font-display);
+  font-size: clamp(28px, 2.6vw, 34px);
+  line-height: 1.15;
+  letter-spacing: -0.03em;
+  font-weight: 700;
+}
+
+h2 {
+  font-family: var(--font-display);
+  font-size: 20px;
+  line-height: 1.3;
+  letter-spacing: -0.02em;
+  font-weight: 650;
+}
+
+h3 {
+  font-family: var(--font-text);
+  font-size: 16px;
+  line-height: 1.38;
+  letter-spacing: -0.01em;
+  font-weight: 600;
+}
+
+small {
+  font-size: 12.5px;
+}
+
+p {
+  overflow-wrap: anywhere;
+}
+
+ul {
+  padding-left: 20px;
+  margin: 0.5em 0 1em;
+}
+
+li {
+  margin: 0.45em 0;
+}
+
+svg {
+  flex-shrink: 0;
+}
+
+/* Buttons */
+.button,
+.primary,
+.send {
+  border-radius: var(--control-radius);
+  corner-shape: var(--corner-shape);
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 18px;
+  white-space: nowrap;
+  font-weight: 600;
+  font-size: 14px;
+  line-height: 1.4;
+  min-height: var(--control-height);
+}
+
+.button {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow-xs);
+  font-weight: 550;
+}
+
+.button:hover:not(:disabled) {
+  background: var(--subtle);
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-xs);
+}
+
+/* HIG filled button: flat system colour, no gradient or inset highlight.
+   Solid-fill tokens keep the label above 4.5:1 in both appearances. */
+.primary {
+  background: var(--accent-solid);
+  color: var(--button-fg);
+  border: 1px solid transparent;
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
+.primary:hover:not(:disabled) {
+  background: var(--accent-solid-hover);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--accent) 40%, transparent);
+  border-color: transparent;
+  transform: translateY(-1px);
+}
+
+.primary:active:not(:disabled) {
+  transform: translateY(0);
+  opacity: 0.86;
+}
+
+.icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-sm);
+  corner-shape: var(--corner-shape);
+  width: 36px;
+  height: 36px;
+  flex-shrink: 0;
+  color: var(--text-secondary);
+}
+
+.icon-button:hover:not(:disabled),
+.text-button:hover:not(:disabled) {
+  background: var(--subtle);
+  color: var(--text);
+}
+
+.text-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: var(--radius-sm);
+  corner-shape: var(--corner-shape);
+  padding: 8px 12px;
+  font-size: 13.5px;
+  font-weight: 520;
+  color: var(--accent);
+  min-height: 36px;
+  line-height: 20px;
+}
+
+.text-button.flush-right {
+  padding-right: 2px;
+}
+
+.danger {
+  color: var(--danger) !important;
+}
+
+.danger:hover:not(:disabled) {
+  background: var(--danger-soft) !important;
+}
+
+/* Destructive confirm: red fill, but the same geometry as a normal button.
+   Surface-coloured text keeps contrast right in both themes. */
+.button.danger-primary {
+  background: var(--danger);
+  border-color: transparent;
+  color: var(--surface);
+  box-shadow: var(--shadow-xs);
+}
+.button.danger-primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 88%, var(--text));
+  border-color: transparent;
+  color: var(--surface);
+  box-shadow: var(--shadow-sm);
+}
+
+.positive {
+  color: var(--accent);
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.error {
+  color: var(--danger);
+  background: var(--danger-soft);
+  border: 1px solid color-mix(in srgb, var(--danger) 22%, transparent);
+  padding: 12px 16px;
+  border-radius: var(--radius-sm);
+  corner-shape: var(--corner-shape);
+  font-size: 14px;
+}
+
+.full {
+  width: 100%;
+}
+
+.grow {
+  flex: 1;
+  min-width: 0;
+}
+
+.float-right {
+  float: right;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.spread {
+  justify-content: space-between;
+}
+
+.end {
+  justify-content: flex-end;
+}
+
+.wrap {
+  flex-wrap: wrap;
+}
+
+.two-col {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-5);
+  align-items: stretch;
+}
+
+.m-0 {
+  margin: 0;
+}
+
+.block {
+  display: block;
+}
+
+.mt-2xs {
+  margin-top: 6px;
+}
+
+.mt-xs {
+  margin-top: var(--space-2);
+}
+
+.mt-sm {
+  margin-top: var(--space-3);
+}
+
+.mt-md {
+  margin-top: var(--space-4);
+}
+
+.mt-lg {
+  margin-top: var(--space-6);
+}
+
+.mb-2xs {
+  margin-bottom: var(--space-1);
+}
+
+.mb-xs {
+  margin-bottom: var(--space-2);
+}
+
+.mb-sm {
+  margin-bottom: var(--space-3);
+}
+
+.mb-md {
+  margin-bottom: var(--space-4);
+}
+
+.mb-lg {
+  margin-bottom: 22px;
+}
+
+/* HIG captions keep natural case — no Material-style uppercase tracking. */
+.eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--accent);
+  letter-spacing: -0.01em;
+  text-transform: none;
+  margin-bottom: 10px;
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  background: color-mix(in srgb, var(--muted) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--border-strong) 60%, transparent);
+  border-radius: var(--radius-pill);
+  corner-shape: round;
+  font-size: 11.5px;
+  font-weight: 580;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  color: var(--text-secondary);
+}
+
+.badge.ready,
+.badge.completed,
+.badge.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.badge.pending,
+.badge.processing,
+.badge.paused {
+  background: var(--warning-soft);
+  border-color: color-mix(in srgb, var(--warning) 30%, transparent);
+  color: var(--warning);
+}
+
+.badge.failed {
+  background: var(--danger-soft);
+  border-color: color-mix(in srgb, var(--danger) 30%, transparent);
+  color: var(--danger);
+}
+
+/* HIG touch targets: 44×44pt wherever a finger is the primary pointer.
+   Mouse-driven layouts keep the tighter desktop geometry. */
+@media (hover: none), (pointer: coarse) {
+  .icon-button {
+    width: 44px;
+    height: 44px;
+  }
+  .text-button {
+    min-height: 44px;
+  }
+  .button,
+  .primary,
+  .send {
+    min-height: 44px;
+  }
+  .app-header nav a {
+    min-height: 44px;
+  }
+  input[type="checkbox"],
+  input[type="radio"] {
+    width: 20px;
+    height: 20px;
+  }
+}
+
+/* Multi-select rows speak the same language as the single-select boxes.
+   The :has hook avoids touching a single template. */
+label.row:has(input[type="checkbox"]) {
+  min-height: 40px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--control-radius);
+  corner-shape: var(--corner-shape);
+  background: var(--surface);
+  color: var(--text-secondary);
+  font-size: 13.5px;
+  transition:
+    background-color var(--duration-fast) var(--ease-out),
+    border-color var(--duration-fast) var(--ease-out),
+    color var(--duration-fast) var(--ease-out);
+}
+
+label.row:has(input[type="checkbox"]:checked) {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}

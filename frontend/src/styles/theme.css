@@ -1,0 +1,167 @@
+:root {
+  /* HIG typography: Display for headings, Text for continuous reading. */
+  --font-text:
+    -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-display:
+    -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  font-family: var(--font-text);
+  font-size: 15px;
+  color: var(--text);
+  background: var(--bg);
+  font-synthesis: none;
+  font-size: 15px;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+
+  /* Apple system palette. Kept separate from the brand green so semantic
+     states stay legible in both appearances. */
+  --system-blue: #007aff;
+  --system-green: #34c759;
+  --system-indigo: #5856d6;
+  --system-teal: #30b0c7;
+  --system-orange: #ff9500;
+  --system-red: #ff3b30;
+
+  /* UIKit-style easing. No linear transitions on interactive surfaces. */
+  --ease-out: cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
+  --duration-fast: 0.18s;
+  --duration-normal: 0.28s;
+  --focus-ring: color-mix(in srgb, var(--accent) 42%, transparent);
+
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+
+  --bg: #f2f2f7;
+  --bg-gradient: none;
+  --surface: #ffffff;
+  --surface-elevated: rgba(255, 255, 255, 0.92);
+  --subtle: #f2f2f7;
+  --subtle-hover: #e5e5ea;
+  --text: #000000;
+  --text-secondary: rgba(60, 60, 67, 0.72);
+  --muted: rgba(60, 60, 67, 0.46);
+  --border: rgba(60, 60, 67, 0.14);
+  --border-strong: rgba(60, 60, 67, 0.28);
+  --accent: #007aff;
+  --accent-hover: #0062cc;
+  --accent-soft: rgba(0, 122, 255, 0.1);
+  --accent-border: rgba(0, 122, 255, 0.28);
+  /* Solid fills are slightly deeper so 14px white text clears WCAG AA. */
+  --accent-solid: #0062cc;
+  --accent-solid-hover: #0055b3;
+  --button-fg: #ffffff;
+  --danger: #c24141;
+  --danger-soft: #fbecec;
+  --warning: #b86e14;
+  --warning-soft: #fef4e6;
+  --shadow-xs: 0 1px 3px rgba(0, 0, 0, 0.06), 0 1px 2px rgba(0, 0, 0, 0.04);
+  --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.09), 0 1px 3px rgba(0, 0, 0, 0.05);
+  --shadow: 0 6px 24px rgba(0, 0, 0, 0.11), 0 2px 8px rgba(0, 0, 0, 0.06);
+  --shadow-lg: 0 20px 60px rgba(0, 0, 0, 0.18), 0 6px 20px rgba(0, 0, 0, 0.09);
+  /* Shared iOS-inspired geometry. The superellipse smooths the transition
+     from a straight edge into the corner; it is not an exact UIKit path. */
+  --corner-shape: superellipse(1.5);
+  --radius-2xs: 6px;
+  --radius-xs: 8px;
+  --radius-sm: 12px;
+  --radius-md: 16px;
+  --radius-lg: 24px;
+  --radius-xl: 30px;
+  --radius-pill: 999px;
+  --radius-circle: 50%;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --control-height: 44px;
+  --control-radius: var(--radius-sm);
+  --surface-stroke: 1px;
+  /* Concentric pairs: outer radius = child radius + inset + border.
+     Radius and padding change together at narrow widths. These are explicit
+     component relationships, not an inherited radius applied to every child. */
+  --segment-inset: var(--space-1);
+  --segment-radius: calc(
+    var(--control-radius) + var(--segment-inset) + var(--surface-stroke)
+  );
+  --panel-inset: var(--space-5);
+  --panel-radius: calc(
+    var(--control-radius) + var(--panel-inset) + var(--surface-stroke)
+  );
+  --list-inset: var(--space-4);
+  --list-radius: calc(
+    var(--control-radius) + var(--list-inset) + var(--surface-stroke)
+  );
+  --filter-inset: var(--space-2);
+  --filter-radius: calc(
+    var(--control-radius) + var(--filter-inset) + var(--surface-stroke)
+  );
+  --dialog-inset: var(--space-6);
+  --dialog-radius: calc(
+    var(--control-radius) + var(--dialog-inset) + var(--surface-stroke)
+  );
+  --composer-inset: var(--space-3);
+  --send-size: 36px;
+  --composer-radius: calc(
+    var(--send-size) / 2 + var(--composer-inset) + var(--surface-stroke)
+  );
+  --page-width: 1140px;
+  --page-gutter: var(--space-6);
+
+  /* One source of truth for the sticky header height: the chat page derives
+     its own height from it, so the two can never drift apart. */
+  --header-h: 72px;
+
+  /* Message column and input box are the same width, aligned edge to edge. */
+  --chat-column: 840px;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #000000;
+  --bg-gradient: none;
+  --surface: #1c1c1e;
+  --surface-elevated: rgba(28, 28, 30, 0.94);
+  --subtle: #2c2c2e;
+  --subtle-hover: #3a3a3c;
+  --text: #ffffff;
+  --text-secondary: rgba(235, 235, 245, 0.68);
+  --muted: rgba(235, 235, 245, 0.38);
+  --border: rgba(84, 84, 88, 0.6);
+  --border-strong: rgba(84, 84, 88, 0.8);
+  --system-blue: #0a84ff;
+  --system-green: #30d158;
+  --system-indigo: #5e5ce6;
+  --system-teal: #40c8e0;
+  --system-orange: #ff9f0a;
+  --system-red: #ff453a;
+
+  --accent: #0a84ff;
+  --accent-hover: #3b9bff;
+  --accent-soft: rgba(10, 132, 255, 0.18);
+  --accent-border: rgba(10, 132, 255, 0.34);
+  /* Bright blue needs dark ink to reach AA in dark appearance. */
+  --accent-solid: #0a84ff;
+  --accent-solid-hover: #3b9bff;
+  --button-fg: #0a1929;
+  --danger: #f0827b;
+  --danger-soft: rgba(240, 130, 123, 0.14);
+  --warning: #f0b254;
+  --warning-soft: rgba(240, 178, 84, 0.14);
+  --focus-ring: color-mix(in srgb, var(--accent) 55%, transparent);
+  --shadow-xs: 0 1px 3px rgba(0, 0, 0, 0.36), 0 1px 2px rgba(0, 0, 0, 0.24);
+  --shadow-sm: 0 4px 16px rgba(0, 0, 0, 0.44), 0 1px 4px rgba(0, 0, 0, 0.24);
+  --shadow: 0 12px 40px rgba(0, 0, 0, 0.56), 0 4px 12px rgba(0, 0, 0, 0.28);
+  --shadow-lg: 0 24px 64px rgba(0, 0, 0, 0.72), 0 8px 24px rgba(0, 0, 0, 0.36);
+  color: var(--text);
+  background: var(--bg);
+}

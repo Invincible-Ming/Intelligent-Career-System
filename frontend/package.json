@@ -1,0 +1,40 @@
+{
+  "name": "jianmianzhishuo-web",
+  "private": true,
+  "version": "2.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 8501 --strictPort",
+    "build": "vue-tsc --noEmit && vite build",
+    "preview": "vite preview --host 127.0.0.1 --port 8501 --strictPort",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "dompurify": "^3.2.0",
+    "lucide-vue-next": "^0.468.0",
+    "markdown-it": "^14.1.0",
+    "vue": "^3.5.0",
+    "vue-router": "^4.5.0"
+  },
+  "devDependencies": {
+    "@types/markdown-it": "^14.1.0",
+    "@types/node": "^24.0.0",
+    "@vitejs/plugin-vue": "^6.0.0",
+    "@vue/test-utils": "2.5.1",
+    "jsdom": "^26.1.0",
+    "prettier": "^3.10.1",
+    "typescript": "^5.9.0",
+    "vite": "^7.0.0",
+    "vitest": "^5.1.0",
+    "vue-tsc": "^3.0.0"
+  },
+  "overrides": {
+    "js-beautify": {
+      "glob": "^14.0.6"
+    },
+    "minimatch": "^11.0.8"
+  },
+  "engines": {
+    "node": "^22.18.0 || ^24.12.0 || >=26.0.0"
+  }
+}
