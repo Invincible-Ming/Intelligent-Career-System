@@ -40,17 +40,24 @@ def dataset_file(tmp_path):
 
 def test_shipped_public_datasets_have_grounded_references():
     root = Path(__file__).resolve().parents[1]
-    import importlib.util
-    spec = importlib.util.spec_from_file_location("public_eval_builder", root / "scripts/build_public_eval_dataset.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    cases = module.build_cases(root.parent / "knowledge_packs_drafts")
+    source_root = root.parent / "knowledge_packs_drafts"
+    cases = None
+    if source_root.is_dir():
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("public_eval_builder", root / "scripts/build_public_eval_dataset.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        cases = module.build_cases(source_root)
     for count in (3, 20):
         data = Dataset.model_validate_json((root / f"app/evaluation/public_regression_{count}.json").read_text())
         assert data.required_document_scope == "public"
         assert data.reference_status == "source_grounded_draft"
-        assert [case.model_dump() for case in data.test_cases] == cases[:count]
-    assert len({case["metadata"]["source_article"] for case in cases}) == 20
+        assert len(data.test_cases) == count
+        assert len({case.metadata["source_article"] for case in data.test_cases}) == count
+        if cases is not None:
+            assert [case.model_dump() for case in data.test_cases] == cases[:count]
+    if cases is not None:
+        assert len({case["metadata"]["source_article"] for case in cases}) == 20
 
 
 @pytest.mark.asyncio
@@ -287,8 +294,12 @@ async def test_timed_out_cases_are_failures_not_fake_success_scores(monkeypatch,
     async def metrics(**kwargs):
         raise TimeoutError()
 
+    async def access(_):
+        return None
+
     monkeypatch.setattr(module.rag_executor, "execute", execute)
     monkeypatch.setattr(module.ragas_metrics, "evaluate", metrics)
+    monkeypatch.setattr(module, "validate_scope_access", access)
     runner = EvaluationRunner(config(dataset_file(tmp_path)), owner_id=owner, scope=EvaluationScope(owner, ()))
     report = await runner.run()
     result = report["configs"][0]

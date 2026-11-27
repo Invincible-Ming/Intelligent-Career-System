@@ -207,6 +207,7 @@ async def test_native_worker_receives_memory_mode_and_returns_valid_wav(db, monk
 
         return Process()
 
+    monkeypatch.setattr(qwen_tts, "availability", lambda: {"available": True, "model": "mock-tts"})
     monkeypatch.setattr(qwen_tts.asyncio, "create_subprocess_exec", launch)
     wav = await qwen_tts.synthesize_local("测试题目", "serena")
     command = commands[0]
@@ -244,6 +245,7 @@ async def test_native_worker_interruption_reaps_child_and_releases_lease(db, mon
         assert not any(key.endswith("API_KEY") for key in kwargs["env"])
         return process
 
+    monkeypatch.setattr(qwen_tts, "availability", lambda: {"available": True, "model": "mock-tts"})
     monkeypatch.setattr(qwen_tts.asyncio, "create_subprocess_exec", launch)
     task = asyncio.create_task(qwen_tts.synthesize_local("测试题目", "uncle_fu"))
     await asyncio.wait_for(started.wait(), 5)
@@ -339,6 +341,7 @@ async def test_worker_stream_chunk_is_delivered_before_process_exit(db, monkeypa
         observed.append(chunk)
         entered.set()
 
+    monkeypatch.setattr(qwen_tts, "availability", lambda: {"available": True, "model": "mock-tts"})
     monkeypatch.setattr(qwen_tts.asyncio, 'create_subprocess_exec', launch)
     task = asyncio.create_task(qwen_tts.synthesize_local('题目', 'uncle_fu', on_chunk=on_chunk))
     await asyncio.wait_for(entered.wait(), 5)

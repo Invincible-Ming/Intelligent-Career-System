@@ -67,7 +67,7 @@ jobs:
       - name: 安装测试依赖（CPU，无模型下载）
         run: |
           pip install 'torch>=2.2,<3' --index-url https://download.pytorch.org/whl/cpu
-          pip install -r requirements-test.txt
+          pip install -r requirements-test.txt -r requirements-evaluation.txt
       - name: 配置一次性测试数据库
         run: |
           python - <<'PYCI'

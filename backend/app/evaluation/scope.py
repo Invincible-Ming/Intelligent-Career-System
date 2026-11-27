@@ -138,6 +138,8 @@ async def prepare_evaluation_scope(
 
 async def validate_scope_access(scope: EvaluationScope) -> None:
     """Recheck publication/ownership before each paid case; never expand the snapshot."""
+    if not scope.document_ids and not scope.corpus_documents:
+        return None
     async with AsyncSessionLocal() as session:
         clause = public_document_clause() if scope.public_document_ids else (
             (Document.owner_id == uuid.UUID(scope.owner_id)) & (Document.status == "ready")
