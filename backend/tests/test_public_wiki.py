@@ -1782,6 +1782,8 @@ async def test_wiki_lint_batches_full_catalog_and_repair_auto_resolves_links(db)
 async def test_replace_public_knowledge_document_cleans_stale_quotes_and_requeues_wiki(db, monkeypatch):
     from app.core.models import User
     from app.services import bm25_service as bm25_mod
+    from app.services import document_service as document_mod
+    from app.services.document_pipeline import parse_blocks
     from app.services.minio_service import minio_service
 
     owner = uuid.uuid4()
@@ -1808,7 +1810,11 @@ async def test_replace_public_knowledge_document_cleans_stale_quotes_and_requeue
     async def fake_insert(*, chunks, **_kwargs):
         return len(chunks)
 
+    async def parse_fixture(*, data, extension, ocr, max_chars, **_kwargs):
+        return await parse_blocks(data, extension, ocr, max_chars=max_chars)
+
     monkeypatch.setattr(settings, "DOCUMENT_QUEUE_ENABLED", False)
+    monkeypatch.setattr(document_mod, "parse_document", parse_fixture)
     monkeypatch.setattr(minio_service, "upload", fake_upload)
     monkeypatch.setattr(minio_service, "delete", fake_delete)
     monkeypatch.setattr(milvus_service, "delete_document", noop_async)
@@ -1878,7 +1884,7 @@ async def test_replace_public_knowledge_document_cleans_stale_quotes_and_requeue
                 f"/api/documents/{doc_id}/replace",
                 files={"file": ("os-core.md", updated_md.encode("utf-8"), "text/markdown")},
             )
-            assert resp.status_code == 200
+            assert resp.status_code == 200, resp.text
             body = resp.json()
             assert body["deduplicated"] is False
             assert body["document"]["id"] == str(doc_id)
