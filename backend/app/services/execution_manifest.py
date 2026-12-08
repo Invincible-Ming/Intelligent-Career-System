@@ -38,6 +38,9 @@ def capture_manifest(kind, skill=None):
         value = getattr(settings, name, '')
         if value:
             models[name.removesuffix('_BASE_URL') + '_HOST'] = urlsplit(value).hostname or 'configured'
+    if settings.CHAT_LLM_PROVIDER == 'mimo':
+        models.update(CHAT_LLM_PROVIDER='mimo', MIMO_CHAT_MODEL=settings.chat_model,
+                      MIMO_HOST=urlsplit(settings.MIMO_BASE_URL).hostname or 'configured')
     packages = {}
     for package in ('langgraph', 'langchain-openai'):
         try:

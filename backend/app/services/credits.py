@@ -89,6 +89,16 @@ def billing_scope(owner_id, operation, *, execution_id=None):
             execution_context.reset(identity)
 
 
+@contextmanager
+def maintenance_no_charge():
+    """后台或管理员离线知识库维护调用不扣减个人钱包积分与全局应用积分预算。"""
+    token = credit_actor.set(None)
+    try:
+        yield
+    finally:
+        credit_actor.reset(token)
+
+
 async def ensure_wallet(session, owner_id):
     """Old and new accounts receive the gift exactly once, including across workers."""
     owner_id = uuid.UUID(str(owner_id))
@@ -248,6 +258,20 @@ def estimate_tokens(messages):
             total += len(str(content).encode("utf-8"))
         total += 32
     return total
+
+
+async def available_model_tokens():
+    """Read the current wallet without placing a model hold."""
+    actor = credit_actor.get()
+    if actor is None:
+        return None
+    async with AsyncSessionLocal() as session:
+        wallet = await wallet_info(session, actor.owner_id)
+    return round(wallet["available"] * UNITS) // settings.CREDITS_UNITS_PER_TOKEN
+
+
+def estimate_tool_schema_tokens(tools):
+    return len(json.dumps(tools, ensure_ascii=False, default=str).encode())
 
 
 def provider_usage(usage):
@@ -431,16 +455,16 @@ class CreditModelCallback(AsyncCallbackHandler):
         params = kwargs.get("invocation_params") or {}
         rows = [{"role": message.type, "content": message.content} for batch in messages for message in batch]
         # Tool schemas/call arguments are also input tokens, not just visible message text.
-        extra = len(json.dumps(params.get("tools", []), ensure_ascii=False, default=str).encode())
+        extra = estimate_tool_schema_tokens(params.get("tools", []))
         extra += sum(len(json.dumps(getattr(message, "tool_calls", []), ensure_ascii=False).encode())
                      for batch in messages for message in batch)
         self.charges[run_id] = await ModelCharge.begin(
-            params.get("model_name", params.get("model", settings.BAILIAN_CHAT_MODEL)), rows,
+            params.get("model_name", params.get("model", settings.chat_model)), rows,
             params.get("max_tokens") or settings.CHAT_MAX_OUTPUT_TOKENS, extra_input=extra,
         )
 
         self.observations[run_id] = ModelObservation(
-            params.get("model_name", params.get("model", settings.BAILIAN_CHAT_MODEL)),
+            params.get("model_name", params.get("model", settings.chat_model)),
             transport='langchain', cache_mode='auto')
 
     async def on_llm_new_token(self, token, *, run_id, **kwargs):

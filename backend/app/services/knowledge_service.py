@@ -7,7 +7,7 @@ from sqlalchemy import select
 
 from app.core.config import settings
 from app.core.models import Document
-from app.services.document_access import public_document_ids, readable_document_clause
+from app.services.document_access import public_document_clause, public_document_ids
 from app.services.retrieval_access import readable_results
 
 
@@ -42,17 +42,18 @@ class KnowledgeService:
 
     async def search(self, *, session, owner_id: uuid.UUID, query: str,
                      document_type: str | None = None, top_k: int = 5, strategy: str = "hybrid",
-                     chat_references: bool = False) -> list[dict]:
+                     chat_references: bool = False, public_only: bool = False) -> list[dict]:
         """检索入口：结果统一按总字符预算裁剪后再交给模型或聊天工具。"""
         results = await self._search(
             session=session, owner_id=owner_id, query=query,
-            document_type=document_type, top_k=top_k, strategy=strategy, chat_references=chat_references,
+            document_type=document_type, top_k=top_k, strategy=strategy,
+            chat_references=chat_references, public_only=public_only,
         )
         return fit_content_budget(results, settings.KNOWLEDGE_TOTAL_CONTENT_CHARS)
 
     async def _search(self, *, session, owner_id: uuid.UUID, query: str,
                       document_type: str | None = None, top_k: int = 5, strategy: str = "hybrid",
-                      chat_references: bool = False) -> list[dict]:
+                      chat_references: bool = False, public_only: bool = False) -> list[dict]:
         from app.services.hybrid_search import hybrid_search_service
         from app.services.retrieval_trace import retrieval_stage
 
@@ -60,6 +61,10 @@ class KnowledgeService:
         query = query.strip()
         if not query or len(query) > 2000:
             raise ValueError("检索问题应为 1～2000 字符")
+        if public_only and document_type not in (None, "knowledge"):
+            return []
+        if public_only:
+            document_type = "knowledge"
         top_k = max(1, min(top_k, 20))
 
         allowed_ids = None
@@ -67,12 +72,19 @@ class KnowledgeService:
         if indexed_scope:
             from app.services.knowledge_index import knowledge_index_service
 
-            allowed_ids = await knowledge_index_service.prepare_search(session, owner_id, document_type)
+            allowed_ids = (
+                await knowledge_index_service.prepare_search(session, owner_id, document_type, public_only=True)
+                if public_only
+                else await knowledge_index_service.prepare_search(session, owner_id, document_type)
+            )
             if not allowed_ids:
                 return []
         else:
+            from app.services.document_access import readable_document_clause
+
+            clause = public_document_clause() if public_only else readable_document_clause(owner_id)
             allowed_ids = [str(value) for value in (await session.scalars(select(Document.id).where(
-                readable_document_clause(owner_id), Document.status == 'ready',
+                clause, Document.status == 'ready',
             ))).all()]
             if not allowed_ids:
                 return []
@@ -100,8 +112,14 @@ class KnowledgeService:
             raise ValueError("不支持的检索策略")
         # Recheck ownership before any content enters an LLM, including chat tools.
         async with retrieval_stage('permissions'):
-            return await readable_results(session, owner_id, results, document_type=document_type,
-                index_signature=knowledge_index_service.signature() if indexed_scope else None)
+            return await readable_results(
+                session,
+                owner_id,
+                results,
+                document_type=document_type,
+                index_signature=knowledge_index_service.signature() if indexed_scope else None,
+                **({"public_only": True} if public_only else {}),
+            )
 
 
 knowledge_service = KnowledgeService()

@@ -14,6 +14,7 @@ from sqlalchemy.dialects.postgresql import insert
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.core.models import MobileJob
+from app.services.task_events import publish_job_event
 
 LEASE_SECONDS = 45
 TERMINAL = frozenset({"completed", "paused", "failed", "cancelled"})
@@ -102,6 +103,7 @@ class MobileJobStore:
             if cancel and row.status not in TERMINAL:
                 row.cancel_requested = True
             state = public_job(row)
+        await publish_job_event(owner, identifier, state)
         return state
 
     async def read_status(self, owner, identifier):
@@ -140,11 +142,15 @@ class MobileJobStore:
             row.lease_until = now + timedelta(seconds=LEASE_SECONDS)
 
     async def progress(self, owner, identifier, token, **fields):
+        state = None
         async with self.transaction() as session:
             row, _ = await self._guard(session, owner, identifier, token)
             if row.status not in TERMINAL:
                 for key, value in fields.items():
                     setattr(row, key, value)
+                state = public_job(row)
+        if state is not None:
+            await publish_job_event(owner, identifier, state)
 
     async def finish(self, owner, identifier, token, **fields):
         async with self.transaction() as session:
@@ -156,6 +162,8 @@ class MobileJobStore:
                 for key, value in fields.items():
                     setattr(row, key, value)
             row.lease_token = row.lease_until = None
+            state = public_job(row)
+        await publish_job_event(owner, identifier, state)
 
     async def import_legacy(self, owner, identifier, signature, record):
         """Keep old Redis identities as tombstones; never restart an uncertain paid task."""

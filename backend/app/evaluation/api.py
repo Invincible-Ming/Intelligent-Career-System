@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.limits import BudgetExceeded, InvocationBudget, invocation_budget
 from app.core.models import User
@@ -26,6 +26,11 @@ from app.evaluation.web_checkpoint import WebEvaluationFiles
 from app.security.auth import require_admin
 from app.services.experiment_store import experiment_store
 from app.services.knowledge_index import KnowledgeIndexUnavailable, knowledge_index_service
+from app.services.model_cache import (
+    effective_cache_policy,
+    persist_cache_policy_to_redis,
+    update_cache_policy,
+)
 
 AdminUser = Annotated[User, Depends(require_admin)]
 logger = logging.getLogger(__name__)
@@ -43,6 +48,34 @@ _pause_gates: dict[str, asyncio.Event] = {}
 async def current_chat_policy(user: AdminUser):
     from app.services.chat_prefetch import chat_retrieval_profile
     return chat_retrieval_profile()
+
+
+class CachePolicyUpdate(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    enabled: bool | None = None
+    models: str | None = Field(default=None, min_length=1, max_length=500)
+    min_prefix_chars: int | None = Field(default=None, ge=512, le=200000)
+    clear_rejected: bool = False
+
+
+@router.get('/cache-policy')
+async def current_cache_policy(user: AdminUser):
+    return effective_cache_policy()
+
+
+@router.put('/cache-policy')
+async def set_cache_policy(body: CachePolicyUpdate, user: AdminUser):
+    try:
+        updated = update_cache_policy(
+            enabled=body.enabled,
+            models=body.models,
+            min_prefix_chars=body.min_prefix_chars,
+            clear_rejected=body.clear_rejected,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    await persist_cache_policy_to_redis(updated)
+    return updated
 
 
 def pause_gate(experiment_id: str) -> asyncio.Event:
@@ -147,7 +180,8 @@ async def start_experiment(
 
     validate_dataset_path(request.experiment_config)
     try:
-        ragas_metrics.ensure_available()
+        if not request.experiment_config.citation_comparison:
+            ragas_metrics.ensure_available()
         from app.evaluation.llm import evaluation_llm
 
         evaluation_llm.validate_configuration()

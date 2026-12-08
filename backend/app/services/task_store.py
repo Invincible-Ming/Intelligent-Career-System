@@ -29,6 +29,7 @@ from app.core.models import (
 from app.core.task_contracts import TaskBrief
 from app.services.execution_manifest import ExecutionVersionMismatch, capture_manifest, compatible
 from app.services.mobile_job_store import LEASE_SECONDS, STOPPED, MobileJobStore, public_job
+from app.services.task_events import publish_job_event, publish_worker_wakeup
 from app.services.task_workspace import invalidate_workspace, queue_workspace
 
 NODES = {"resume_agent": "分析简历", "jd_agent": "分析岗位", "merge_extraction": "汇总分析",
@@ -58,7 +59,9 @@ class TaskStore(MobileJobStore):
                 row.cancel_requested = True
                 if row.status == "queued" and row.payload is not None:
                     await self._stop(s, row, "cancelled", STOPPED)
-            return public_job(row)
+            state = public_job(row)
+        await publish_job_event(owner, identifier, state)
+        return state
 
     async def enqueue(self, owner, identifier, kind, payload):
         signature = hashlib.sha256(json.dumps([kind, payload], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
@@ -89,7 +92,10 @@ class TaskStore(MobileJobStore):
                 payload={"request": payload, "resume_base": base, "version": 1})
             s.add(row)
             await s.flush()
-            return public_job(row)
+            state = public_job(row)
+        await publish_job_event(owner, identifier, state)
+        await publish_worker_wakeup()
+        return state
 
     async def _check_capacity(self, session, owner):
         active = MobileJob.status.in_(("queued", "running"))
@@ -195,6 +201,8 @@ class TaskStore(MobileJobStore):
             return len(rows)
 
     async def claim_next(self):
+        claim = None
+        state = None
         async with self.transaction() as s:
             await s.execute(text("SELECT pg_advisory_xact_lock(hashtextextended('mobile-job-admission',0))"))
             active = await s.scalar(select(func.count()).select_from(MobileJob).where(
@@ -233,10 +241,15 @@ class TaskStore(MobileJobStore):
                 row.lease_until = func.clock_timestamp() + timedelta(seconds=LEASE_SECONDS)
                 s.add(OperationLease(id=row.lease_token, owner_id=row.owner_id, expires_at=row.lease_until))
                 await s.flush()
-                return {"owner": row.owner_id, "identifier": row.client_request_id, "execution": row.lease_token,
-                        "run_id": uuid.UUID(row.run_id), "kind": row.kind, "payload": row.payload,
-                        "is_admin": user.is_admin, "model_calls": row.model_calls}
+                claim = {"owner": row.owner_id, "identifier": row.client_request_id, "execution": row.lease_token,
+                         "run_id": uuid.UUID(row.run_id), "kind": row.kind, "payload": row.payload,
+                         "is_admin": user.is_admin, "model_calls": row.model_calls}
+                state = public_job(row)
+                break
+        if claim is None:
             return None
+        await publish_job_event(claim["owner"], claim["identifier"], state)
+        return claim
 
     async def renew(self, owner, identifier, token):
         async with self.transaction() as s:
@@ -280,6 +293,8 @@ class TaskStore(MobileJobStore):
             row.failure_code, row.retry_required = "configuration_changed", not row.cancel_requested
             await self._stop(s, row, "cancelled" if row.cancel_requested else "failed",
                 STOPPED if row.cancel_requested else "运行版本已变化，任务已暂停；确认采用新版本后再继续，已完成步骤会保留。")
+            state = public_job(row)
+        await publish_job_event(owner, identifier, state)
 
     async def memory_context(self, owner, identifier, token):
         async with self.transaction() as s:
@@ -306,7 +321,9 @@ class TaskStore(MobileJobStore):
             row.message = NODES.get(node, "执行任务步骤")
             checkpoint = await s.get(TaskCheckpoint, key[0])
             checkpoint.memory = {**checkpoint.memory, "next_step": row.message}
-            return False, None
+            state = public_job(row)
+        await publish_job_event(owner, identifier, state)
+        return False, None
 
     async def step_refused(self, owner, identifier, token, node, digest, *, safe):
         async with self.transaction() as s:
@@ -360,6 +377,9 @@ class TaskStore(MobileJobStore):
             await queue_workspace(s, run)
             await s.execute(delete(OperationLease).where(OperationLease.id == token))
             row.lease_token = row.lease_until = None
+            state = public_job(row)
+        await publish_job_event(owner, identifier, state)
+        await publish_worker_wakeup()
 
     async def _stop(self, s, row, status, message):
         token = row.lease_token
@@ -401,6 +421,9 @@ class TaskStore(MobileJobStore):
                 if row.failure_code == "daily_budget" else
                 "生成内容没有通过交付校验，已保留进度；确认可能再次计费后可重试此阶段。"
                 if invalid_output else "本次执行未完成，已保存节点结果；可能重复计费的步骤需确认后重试")
+            state = public_job(row)
+        await publish_job_event(owner, identifier, state)
+        await publish_worker_wakeup()
 
     async def retry(self, owner, identifier, *, accept_repeat_cost=False, accept_configuration_change=False):
         async with self.transaction() as s:
@@ -457,7 +480,10 @@ class TaskStore(MobileJobStore):
                     "previous_fingerprint": previous.get("fingerprint", "legacy"),
                     "at_attempt": row.attempt_count, "completed_steps_preserved": True}][-10:]}
             checkpoint.version += 1
-            return public_job(row)
+            state = public_job(row)
+        await publish_job_event(owner, identifier, state)
+        await publish_worker_wakeup()
+        return state
 
     @staticmethod
     def _save_budget(row):

@@ -21,6 +21,7 @@ from app.evaluation.dataset import TestDataset as Dataset
 from app.evaluation.executor import rag_executor
 from app.evaluation.runner import EvaluationRunner
 from app.evaluation.scope import EvaluationScope, prepare_evaluation_scope
+from app.evaluation.wiki_comparison import PassageMatch
 from app.services.document_pipeline import PIPELINE_VERSION, Block, build_chunks_legacy
 
 
@@ -54,10 +55,26 @@ def test_shipped_public_datasets_have_grounded_references():
         assert data.reference_status == "source_grounded_draft"
         assert len(data.test_cases) == count
         assert len({case.metadata["source_article"] for case in data.test_cases}) == count
+        assert all(not case.alternative_evidence for case in data.test_cases)
         if cases is not None:
-            assert [case.model_dump() for case in data.test_cases] == cases[:count]
+            assert [case.model_dump(exclude={'alternative_evidence'}) for case in data.test_cases] == cases[:count]
     if cases is not None:
         assert len({case["metadata"]["source_article"] for case in cases}) == 20
+
+
+def test_holdout_022_accepts_its_verified_alternative_without_replacing_primary_evidence():
+    path = Path(api.__file__).with_name('public_holdout_60.json')
+    cases = Dataset.model_validate_json(path.read_bytes()).test_cases
+    case = next(case for case in cases if case.metadata['case_id'] == 'holdout-022')
+    alternative, = case.alternative_evidence
+    expected = PassageMatch.from_case(case, {
+        case.metadata['source_sha256']: 'primary', alternative.source_sha256: 'alternative',
+    })
+
+    assert expected({'document_id': 'primary', 'content': case.reference_contexts[0]})
+    assert expected({'document_id': 'alternative', 'content': '## 原文\n' + alternative.passage})
+    assert not expected({'document_id': 'alternative', 'content': '仅提及 SLI 和 SLO'})
+    assert not expected({'document_id': 'other', 'content': alternative.passage})
 
 
 @pytest.mark.asyncio

@@ -18,8 +18,8 @@ class KnowledgeSearchPolicy:
         self.prefetch_sufficient = False
         self.supplement_used = False
 
-    def finish_prefetch(self, query):
-        self.prefetch_key = query_key({'query': query})
+    def finish_prefetch(self, query, document_type=None):
+        self.prefetch_key = query_key({'query': query, 'document_type': document_type})
 
     @property
     def stopped(self):
@@ -56,7 +56,7 @@ class KnowledgeSearchPolicy:
         if code == 'local_search_timeout':
             self.status, self.paused = 'unavailable', True
         elif not code and not result.get('reused'):
-            if result.get('references'):
+            if result.get('references') or result.get('wiki_pages'):
                 self.status = 'found'
             else:
                 self.status = 'no_relevant_results'

@@ -31,6 +31,8 @@
   --duration-fast: 0.18s;
   --duration-normal: 0.28s;
   --focus-ring: color-mix(in srgb, var(--accent) 42%, transparent);
+  /* One scrim for every overlay: dialog backdrop and the full-screen loader. */
+  --scrim: rgb(14 24 20 / 0.48);
 
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-right: env(safe-area-inset-right, 0px);

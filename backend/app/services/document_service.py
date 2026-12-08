@@ -216,35 +216,9 @@ class DocumentService:
                 "resume、job_description 或 knowledge"
             )
 
-        filename = original_filename.strip() if original_filename is not None else Path(file.filename or "document.txt").name
-        if (not filename or filename in {".", ".."}
-                or any(char in filename for char in '/\\<>:"|?*')
-                or any(ord(char) == 127 for char in filename)):
-            raise ValueError("文件名不能为空或包含路径及特殊字符")
-        if len(filename) > 200 or any(ord(char) < 32 for char in filename):
-            raise ValueError("文件名过长或包含非法字符")
-        extension = Path(filename).suffix.lower()
-
-        if extension not in ALLOWED_EXTENSIONS:
-            raise ValueError(
-                "仅支持 PDF、DOCX、XLSX、TXT 和 Markdown（.md）文件"
-            )
-
-        data = await file.read(settings.max_upload_size_bytes + 1)
-
-        if not data:
-            raise ValueError("上传文件不能为空")
-
-        if len(data) > settings.max_upload_size_bytes:
-            raise ValueError(
-                f"文件不能超过 {settings.MAX_UPLOAD_SIZE_MB} MB"
-            )
-
-        # ==========================================
-        # 整文件去重；变更文件完整重解析，相同分块通过 Embedding 缓存复用。
-        # ==========================================
-        file_hash = hashlib.sha256(data).hexdigest()
-        expected_chunking = chunking_config(**document_chunk_options(document_type, extension))
+        filename, extension, data, file_hash, content_type, expected_chunking = await self._read_validated_upload(
+            file, document_type=document_type, original_filename=original_filename,
+        )
 
         if settings.DOCUMENT_QUEUE_ENABLED:
             # Serialize per-owner quota/dedup decisions, including concurrent uploads.
@@ -293,12 +267,6 @@ class DocumentService:
             raise ValueError("文档数量已达到限制，请删除不再使用的文档")
 
         document_id = uuid.uuid4()
-        content_type = (
-                file.content_type
-                or mimetypes.guess_type(filename)[0]
-                or "application/octet-stream"
-        )
-
         object_key = await minio_service.upload(
             document_id=str(document_id),
             filename=filename,
@@ -331,6 +299,114 @@ class DocumentService:
 
         if not settings.DOCUMENT_QUEUE_ENABLED:
             await self._process_document(session=session, document=document, data=data)
+        return document, False
+
+    @staticmethod
+    async def _read_validated_upload(
+        file: UploadFile,
+        *,
+        document_type: str,
+        original_filename: str | None = None,
+    ) -> tuple[str, str, bytes, str, str, dict]:
+        filename = original_filename.strip() if original_filename is not None else Path(file.filename or "document.txt").name
+        if (not filename or filename in {".", ".."}
+                or any(char in filename for char in '/\\<>:"|?*')
+                or any(ord(char) == 127 for char in filename)):
+            raise ValueError("文件名不能为空或包含路径及特殊字符")
+        if len(filename) > 200 or any(ord(char) < 32 for char in filename):
+            raise ValueError("文件名过长或包含非法字符")
+        extension = Path(filename).suffix.lower()
+        if extension not in ALLOWED_EXTENSIONS:
+            raise ValueError("仅支持 PDF、DOCX、XLSX、TXT 和 Markdown（.md）文件")
+
+        data = await file.read(settings.max_upload_size_bytes + 1)
+        if not data:
+            raise ValueError("上传文件不能为空")
+        if len(data) > settings.max_upload_size_bytes:
+            raise ValueError(f"文件不能超过 {settings.MAX_UPLOAD_SIZE_MB} MB")
+
+        file_hash = hashlib.sha256(data).hexdigest()
+        expected_chunking = chunking_config(**document_chunk_options(document_type, extension))
+        content_type = (
+            file.content_type
+            or mimetypes.guess_type(filename)[0]
+            or "application/octet-stream"
+        )
+        return filename, extension, data, file_hash, content_type, expected_chunking
+
+    async def replace_document(
+        self,
+        *,
+        session: AsyncSession,
+        owner_id: uuid.UUID,
+        document_id: uuid.UUID,
+        file: UploadFile,
+        original_filename: str | None = None,
+    ) -> tuple[Document, bool]:
+        """原地更新知识文档文件内容，保留 document_id、公开状态并触发索引与 Wiki 重编译。"""
+        document = await self._locked_document(session, owner_id, document_id)
+        if document.document_type != "knowledge":
+            raise ValueError("仅支持原地替换知识库资料")
+        filename, _, data, file_hash, content_type, expected_chunking = await self._read_validated_upload(
+            file, document_type=document.document_type, original_filename=original_filename,
+        )
+        if document.file_hash == file_hash and document.status == "ready":
+            if filename != document.filename:
+                document.filename = filename
+                if document.visibility == "public":
+                    from app.services.public_wiki import public_wiki_service
+
+                    await public_wiki_service.queue_public_document(session, document, auto_queue=True)
+                await session.commit()
+            return document, True
+
+        old_object_key = document.minio_object_key
+        version_tag = f"v{file_hash[:8]}-{uuid.uuid4().hex[:6]}"
+        new_object_key = await minio_service.upload(
+            document_id=str(document_id),
+            filename=filename,
+            data=data,
+            content_type=content_type,
+            version=version_tag,
+        )
+        try:
+            document.filename = filename
+            document.minio_object_key = new_object_key
+            document.file_hash = file_hash
+            document.error_message = None
+            document.processing_attempts = 0
+            await session.execute(delete(DocumentSearchIndex).where(DocumentSearchIndex.document_id == document_id))
+            if settings.DOCUMENT_QUEUE_ENABLED:
+                from app.services.document_jobs import enqueue_job
+
+                document.status = "processing"
+                document.processing_stage = "queued"
+                await enqueue_job(session, document_id, "parse", reset=True, fingerprint=expected_chunking["fingerprint"])
+                await session.commit()
+            else:
+                await milvus_service.delete_document(str(document_id))
+                await bm25_service.delete_document(str(document_id))
+                document.status = "processing"
+                await self._process_document(session=session, document=document, data=data)
+                if document.visibility == "public":
+                    from app.services.public_wiki import public_wiki_service
+
+                    await public_wiki_service.queue_public_document(session, document, auto_queue=True)
+                    await session.commit()
+        except BaseException:
+            await session.rollback()
+            try:
+                await minio_service.delete(new_object_key)
+            except Exception:
+                logger.warning("新版本文件清理失败，object_key=%s", new_object_key)
+            raise
+
+        if old_object_key and old_object_key != new_object_key:
+            try:
+                await minio_service.delete(old_object_key)
+            except Exception as exc:
+                logger.warning("旧版本 MinIO 对象清理失败（%s），object_key=%s", type(exc).__name__, old_object_key)
+        await session.refresh(document)
         return document, False
 
     async def _locked_document(self, session, owner_id, document_id):
@@ -461,7 +537,9 @@ class DocumentService:
 
             await session.commit()
             await session.refresh(document)
+            from app.services.task_events import publish_document_event
 
+            await publish_document_event(owner_id, document_id, document.processing_stage or document.status)
             return document
 
         except BaseException as exc:
@@ -606,6 +684,16 @@ class DocumentService:
         # The outbox intentionally has no FK to documents: deleting a document
         # cascades its parse/index/work rows but must not discard cleanup work.
         collection = milvus_service.collection
+        if document.visibility == "public" and document.document_type == "knowledge":
+            from app.services.public_wiki import public_wiki_service
+
+            await public_wiki_service.handle_unpublished_document(
+                session,
+                document_id,
+                filename=document.filename,
+                actor_id=owner_id,
+                action="unlink",
+            )
         session.add(DocumentDeletion(document_id=document_id, owner_id=owner_id,
             object_key=document.minio_object_key, bucket=minio_service.bucket,
             vector_collection=collection, status="pending"))

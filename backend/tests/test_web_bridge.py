@@ -2,9 +2,49 @@
 import pytest
 from fastapi import FastAPI, Request
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
 
 from app.core.config import settings
+from app.core.models import RateLimitBucket, User
 from app.security.web_bridge import WebAPIBridge
+
+
+@pytest.mark.asyncio
+async def test_signup_username_check_reads_exact_names_and_is_rate_limited(db, monkeypatch):
+    from uuid import uuid4
+
+    from app.api import auth_api
+
+    monkeypatch.setattr(settings, 'CORS_ORIGINS', 'http://test')
+    monkeypatch.setattr(settings, 'AUTH_REGISTRATION_ENABLED', True)
+    monkeypatch.setattr(settings, 'AUTH_REQUESTS_PER_MINUTE', 2)
+
+    async def no_bloom(*_):
+        pytest.fail('Availability must be accurate even for names absent from the Bloom filter')
+
+    monkeypatch.setattr(auth_api.registration_bloom, 'might_contain', no_bloom)
+    async with db() as session:
+        session.add(User(username='legacy_user', password_hash=uuid4().hex, is_active=False))
+        await session.commit()
+
+    app = FastAPI()
+    app.add_middleware(WebAPIBridge)
+    app.include_router(auth_api.router, prefix='/api')
+    async with AsyncClient(transport=ASGITransport(app), base_url='http://test') as client:
+        path = '/web-api/auth/username-availability'
+        headers = {'X-Career-Web': '1', 'Origin': 'http://test'}
+        denied = await client.post(path, json={'username': 'legacy_user'}, headers={'X-Career-Web': '1'})
+        assert denied.status_code == 403
+        taken = await client.post(path, json={'username': 'Legacy_User'}, headers=headers)
+        assert taken.status_code == 200 and taken.json() == {'available': False}
+        assert taken.headers['Cache-Control'] == 'no-store'
+        free = await client.post(path, json={'username': 'new_user'}, headers=headers)
+        assert free.status_code == 200 and free.json() == {'available': True}
+        limited = await client.post(path, json={'username': 'other_user'}, headers=headers)
+        assert limited.status_code == 429
+    async with db() as session:
+        keys = (await session.scalars(select(RateLimitBucket.key))).all()
+        assert keys and all(key.startswith('auth-ip:') for key in keys)
 
 
 @pytest.mark.asyncio

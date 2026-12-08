@@ -1,11 +1,11 @@
 # Skill 验收质量对照
 
-本工具衡量原始草稿是否应该通过验收，覆盖七项 Skill。它不会先修正错误草稿，再把修正后通过计为原始判断正确。
+本工具衡量原始草稿是否应该通过验收，覆盖十项 Skill。它不会先修正错误草稿，再把修正后通过计为原始判断正确。
 
 ## 数据与人工复核
 
-- `backend/app/skills/benchmarks/development_v1.json`：21 条合成开发样本，包含材料支持的表达、无依据新增结论、缺材料三类。资料中的公司和测试记录均为虚构基准内容，不是真实企业调查或用户简历。
-- `annotations.template.json`：21 条待复核记录。`suggested_label` 仅为开发建议，不作为人工金标，不参与质量指标计算。
+- `backend/app/skills/benchmarks/development_v1.json`：30 条合成开发样本，包含材料支持的表达、无依据新增结论、缺材料三类。资料中的公司和测试记录均为虚构基准内容，不是真实企业调查或用户简历。
+- `annotations.template.json`：30 条待复核记录。`suggested_label` 仅为开发建议，不作为人工金标，不参与质量指标计算。
 - 人工复核时检查案例的草稿、原始材料、对应 Skill 合同；填写 `expected`（passed / needs_revision / needs_input）、`reviewer`、带时区的 `reviewed_at`，最后将 `reviewed` 改为 true。
 - `case_sha256` 绑定案例的完整内容、Skill 版本、说明和验收合同。修改案例后必须重新复核，不能套用旧标注。工具只校验复核记录的完整性，不能认证填写者是否确实进行了人工审阅。
 - 这批样本用于校准和找缺陷。正式准确率结论还应使用脱敏真实样本、独立复核和未参与调参的留出集。

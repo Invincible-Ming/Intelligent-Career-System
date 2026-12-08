@@ -3,8 +3,10 @@ import asyncio
 import io
 import runpy
 import sys
+import tempfile
 import uuid
 import wave
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -15,6 +17,44 @@ from app.core.config import settings
 from app.core.limits import operation_timeout
 from app.services import tts
 from app.services.qwen_tts import WORKER
+
+
+@pytest.mark.asyncio
+async def test_resident_reuses_worker_until_interview_heartbeat_stops(monkeypatch, tmp_path):
+    from app.services import tts_resident
+
+    script = tmp_path / 'fake_tts.py'
+    script.write_text(
+        'import runpy\n'
+        f'worker = runpy.run_path({str(WORKER)!r})\n'
+        'worker["serve"].__globals__["load_shared"] = lambda args: (None, 24000, 0)\n'
+        'worker["serve"].__globals__["iter_audio"] = lambda *args, **kwargs: iter([b"\\x01\\x00"])\n'
+        'worker["serve"](worker["build_parser"]().parse_args())\n',
+    )
+    monkeypatch.setattr(tts_resident, 'WORKER', script)
+    monkeypatch.setattr(settings, 'QWEN_TTS_PYTHON', sys.executable)
+    monkeypatch.setattr(settings, 'TTS_RESIDENT_ENABLED', True)
+    monkeypatch.setattr(settings, 'TTS_RESIDENT_IDLE_SECONDS', 2)
+    with tempfile.TemporaryDirectory(prefix='tts-test-', dir='/tmp') as directory:
+        path = Path(directory) / 'worker.sock'
+        monkeypatch.setattr(settings, 'TTS_WORKER_SOCKET', str(path))
+        try:
+            await tts_resident.keep_warm()
+            assert not path.exists() and tts_resident._worker is None
+            await tts_resident.ensure_started()
+            worker = tts_resident._worker
+            assert (await tts_resident.synthesize('你好', 'serena')).startswith(b'RIFF')
+            await asyncio.sleep(1.1)
+            await tts_resident.keep_warm()
+            await asyncio.sleep(1.1)
+            assert worker.returncode is None and path.is_socket()
+            await tts_resident.ensure_started()
+            assert tts_resident._worker is worker
+            assert await asyncio.wait_for(worker.wait(), 3) == 0 and not path.exists()
+            await tts_resident.ensure_started()
+            assert tts_resident._worker is not worker and path.is_socket()
+        finally:
+            await tts_resident.close()
 
 
 @pytest.fixture

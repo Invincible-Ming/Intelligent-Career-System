@@ -40,7 +40,7 @@ cd backend
 python scripts/document_worker.py --kind index
 ```
 
-后端及两个 Worker 需重启以加载新代码。配置唯一来源仍为 `backend/.env`；脚本生成随机 RabbitMQ 密码，将容器凭据保存在仅当前用户可读的 `deploy/.local/rabbitmq.env`。不要提交这两个文件。5672 和管理端口 15672 仅绑定 127.0.0.1；管理页面为 <http://127.0.0.1:15672>。数据卷保留时，修改环境变量不会自动修改 RabbitMQ 中已有账号的密码，需同步轮换两端。
+后端及两个 Worker 需重启以加载新代码。脚本生成随机 RabbitMQ 密码，将容器凭据保存在仅当前用户可读的 `deploy/.local/rabbitmq.env`。不要提交这两个配置文件。默认 AMQP 端口为 5672，管理端口为 15672，均只绑定 127.0.0.1。遇到冲突时，修改 `backend/.env` 中本机 `RABBITMQ_URL` 的端口，脚本会同步 AMQP 映射。管理端口可在 `deploy/.local/rabbitmq.env` 中通过 `CAREER_RABBITMQ_MANAGEMENT_PORT` 指定。数据卷保留时，修改环境变量不会自动修改 RabbitMQ 中已有账号的密码，需同步轮换两端。
 
 先在项目根目录运行 `python deploy/migrate_database.py` 完成增量建表，再启动后端和 Worker。一键启动已安排此顺序；Worker 不重复执行 DDL，也不会创建不使用的 LangGraph 连接池。
 

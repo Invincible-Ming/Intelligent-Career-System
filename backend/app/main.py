@@ -53,6 +53,7 @@ from app.api.mobile_api import router as mobile_router
 from app.api.mock_interview_api import router as mock_interview_router
 from app.api.preparation_api import router as preparation_router
 from app.api.public_pages import router as public_pages_router
+from app.api.wiki_api import router as wiki_router
 from app.core.access_log import AccessLogMiddleware
 from app.core.config import settings
 from app.core.database import check_database, close_database, init_database
@@ -74,6 +75,7 @@ from app.services.mcp_tools import mcp_service
 from app.services.milvus_service import milvus_service
 from app.services.minio_service import minio_service
 from app.services.mobile_jobs import close_mobile_jobs, import_legacy_jobs
+from app.services.model_cache import sync_cache_policy_from_redis
 from app.services.redis_pool import close_pool, warm_up_redis_pool
 from app.services.reranker_service import reranker_service
 from app.services.sandbox_client import check_runner
@@ -143,6 +145,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # 先预热共享池：冷启动时池内无连接，并发建连会触发
     # TimeoutError 并产生大量无谓的「缓存不可用」告警。
     await warm_up_redis_pool()
+    await sync_cache_policy_from_redis()
     await analysis_cache.initialize()
     await embed_cache.initialize()
     await experiment_store.initialize()
@@ -275,7 +278,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # 服务平滑关闭
     logger.info("智能求职系统正在平滑关闭...")
     from app.services.asr_resident import close as close_asr_preloader
+    from app.services.tts_resident import close as close_tts_worker
     await close_asr_preloader()
+    await close_tts_worker()
     await close_mobile_jobs()
 
     cleanup_task = getattr(app.state, "cleanup_task", None)
@@ -392,6 +397,7 @@ app.include_router(credits_router, prefix=settings.API_PREFIX)
 app.include_router(executions_router, prefix=settings.API_PREFIX)
 app.include_router(preparation_router, prefix=settings.API_PREFIX)
 app.include_router(public_pages_router)
+app.include_router(wiki_router, prefix=settings.API_PREFIX)
 app.include_router(mobile_router, prefix=settings.API_PREFIX)
 app.include_router(mock_interview_router, prefix=settings.API_PREFIX)
 

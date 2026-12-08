@@ -22,7 +22,7 @@ class WebAPIBridge:
                     (origin not in settings.cors_origin_list or parsed.hostname != request.url.hostname))):
             return await JSONResponse({'detail': '不允许此来源访问'}, status_code=403)(scope, receive, send)
         token = request.cookies.get(settings.AUTH_COOKIE_NAME, '')
-        public = scope['path'] in {'/web-api/auth/options', '/web-api/auth/register'}
+        public = scope['path'] in {'/web-api/auth/options', '/web-api/auth/register', '/web-api/auth/username-availability'}
         if not public and not 32 <= len(token) <= 128:
             return await JSONResponse({'detail': '请先登录'}, status_code=401)(scope, receive, send)
         # Existing owner checks, quotas, billing and job leases see the original

@@ -23,10 +23,6 @@ const datasets = ref<Row[]>([]),
   report = ref(""),
   busy = ref(false),
   scope = ref("public"),
-  candidate = ref(20),
-  topK = ref(5),
-  weight = ref(1),
-  threshold = ref(0),
   pageError = ref(""),
   pendingActions = ref<string[]>([]),
   historyOpen = ref(false),
@@ -51,7 +47,15 @@ const scopeChoices = computed(() => [
   { value: "owner", label: "当前账号文件" },
 ].filter((option) => !requiredScope.value || option.value === requiredScope.value));
 const isAblation = computed(() => ["ablation", "rerank_ablation"].includes(preset.value));
-const usesRagPolicy = computed(() => preset.value.startsWith("chat_") || isAblation.value);
+const presetChoices = computed(() => [
+  { value: "chat_current", label: "当前 RAG 策略" },
+  ...(requiredScope.value === "public" ? [
+    { value: "wiki_ablation", label: "Top-4 / Top-4＋按需 Wiki" },
+    { value: "topk_ablation", label: "Top-4 / Top-6" },
+  ] : []),
+  { value: "rerank_ablation", label: "重排两组消融" },
+  { value: "ablation", label: "检索四组消融" },
+]);
 const groupCount = computed(() =>
   preset.value === "ablation" ? 4 : preset.value === "chat_current" ? 1 : 2,
 );
@@ -74,7 +78,8 @@ function choose() {
   const d = selectedDataset.value;
   cases.value = Math.min(100, d?.case_count || 3);
   scope.value = d?.required_document_scope || "owner";
-  if (d?.filename === "public_holdout_60.json") preset.value = "rerank_ablation";
+  if (d?.filename === "public_holdout_60.json") preset.value = "wiki_ablation";
+  else if (!presetChoices.value.some((option) => option.value === preset.value)) preset.value = "chat_current";
 }
 async function refresh() {
   clearTimeout(timer);
@@ -138,93 +143,45 @@ async function show(e: Row) {
 async function start() {
   busy.value = true;
   try {
-    const search = {
-      search_mode: "hybrid",
-      candidate_k: candidate.value,
-      top_k: topK.value,
-      enable_reranker: true,
-      reranker_top_k: Math.min(10, topK.value),
-      rrf_dense_weight: 1,
-      rrf_bm25_weight: weight.value,
-      rerank_min_score: threshold.value > 0 ? threshold.value : null,
-      overlap_filter: false,
-    };
-    const group = (n: string, changes: Row) => ({
-      name: n,
-      search: { ...search, ...changes },
+    const current = await api("/evaluation/chat-policy");
+    if (!current || Array.isArray(current) || current.context_mode !== "chat")
+      throw new Error("无法读取当前 RAG 检索配置，请重试");
+    chatPolicy.value = current;
+    if (!current.enable_reranker)
+      throw new Error("当前聊天未启用重排，暂不支持此方案");
+    const { reference_max_chars, context_budget_bytes, ...policy } = current;
+    const group = (name: string, search: Row) => ({
+      name,
+      search,
       reflection: { enable_reflection: false },
     });
-    let groups = [
-      group("hybrid_rerank_original", {}),
-      group("hybrid_rerank_distinct", { overlap_filter: true }),
-    ];
-    if (usesRagPolicy.value) {
-      const current = await api("/evaluation/chat-policy");
-      if (!current || Array.isArray(current) || current.context_mode !== "chat")
-        throw new Error("无法读取当前 RAG 检索配置，请重试");
-      chatPolicy.value = current;
-      if (!chatPolicy.value)
-        throw new Error("尚未取得聊天检索配置，请刷新页面重试");
-      if (!chatPolicy.value.enable_reranker)
-        throw new Error("当前聊天未启用重排，暂不支持此对照");
-      const { reference_max_chars, context_budget_bytes, ...policy } =
-        chatPolicy.value;
-      if (isAblation.value) {
-        const finalK = Math.min(policy.top_k, policy.reranker_top_k);
-        const shared = {
-          ...policy,
-          top_k: finalK,
-          reranker_top_k: finalK,
-          rerank_min_score: null,
-          rerank_keep_ratio: 0,
-        };
-        groups = [
-          group("hybrid", {
-            ...shared,
-            search_mode: "hybrid",
-            enable_reranker: false,
-          }),
-          group("hybrid_rerank", {
-            ...shared,
-            search_mode: "hybrid",
-            enable_reranker: true,
-          }),
-        ];
-        if (preset.value === "ablation") {
-          groups.unshift(
-            group("bm25", { ...shared, search_mode: "bm25", enable_reranker: false }),
-            group("dense", { ...shared, search_mode: "dense", enable_reranker: false }),
-          );
-        }
-      } else
-        groups =
-          preset.value === "chat_current"
-            ? [group("rag_current", policy)]
-            : preset.value === "chat_window"
-              ? [
-                  group("chat_prefix_600", {
-                    ...policy,
-                    reference_window: "prefix",
-                  }),
-                  group("chat_query_window_600", {
-                    ...policy,
-                    reference_window: "query",
-                  }),
-                ]
-              : [
-                  group("chat_filter_off", {
-                    ...policy,
-                    rerank_min_score: 0,
-                    rerank_keep_ratio: 0,
-                  }),
-                  group("chat_filter_current", policy),
-                ];
+    let groups = [group("rag_current", policy)];
+    if (preset.value === "wiki_ablation") {
+      const top4 = { ...policy, top_k: 4, reranker_top_k: 4 };
+      groups = [group("仅原文", top4), group("原文＋Wiki", top4)];
+    } else if (preset.value === "topk_ablation") {
+      groups = [4, 6].map((k) => group(`Top-${k}`, { ...policy, top_k: k, reranker_top_k: k }));
+    } else if (isAblation.value) {
+      const finalK = Math.min(policy.top_k, policy.reranker_top_k);
+      const shared = { ...policy, top_k: finalK, reranker_top_k: finalK,
+        rerank_min_score: null, rerank_keep_ratio: 0 };
+      groups = [
+        group("hybrid", { ...shared, search_mode: "hybrid", enable_reranker: false }),
+        group("hybrid_rerank", { ...shared, search_mode: "hybrid", enable_reranker: true }),
+      ];
+      if (preset.value === "ablation") {
+        groups.unshift(
+          group("bm25", { ...shared, search_mode: "bm25", enable_reranker: false }),
+          group("dense", { ...shared, search_mode: "dense", enable_reranker: false }),
+        );
+      }
     }
     await api("/evaluation/experiments", "POST", {
       experiment_config: {
         experiment_name: name.value,
         design: preset.value === "ablation" ? "retrieval_ablation"
-          : preset.value === "rerank_ablation" ? "rerank_ablation" : "custom",
+          : preset.value === "rerank_ablation" ? "rerank_ablation"
+          : ["wiki_ablation", "topk_ablation"].includes(preset.value) ? preset.value : "custom",
         test_dataset_path: dataset.value,
         document_scope: scope.value,
         case_limit: cases.value,
@@ -332,25 +289,12 @@ onBeforeUnmount(() => {
               max="24" /></label>
           <ChoiceField v-model="scope" label="检索范围" :options="scopeChoices" :disabled="!!requiredScope" />
         </div>
-        <label
-          >对比方案<select v-model="preset">
-            <option value="chat_current">当前 RAG 检索策略</option>
-            <option value="chat_window">
-              聊天引用窗口对比（前600字 / 问题窗口）
-            </option>
-            <option value="chat_filter">
-              聊天弱相关过滤对比（关闭 / 当前策略）
-            </option>
-            <option value="overlap">检索重叠过滤对比（原始上下文）</option>
-            <option value="rerank_ablation">Hybrid / Hybrid＋重排（两组消融）</option>
-            <option value="ablation">检索四组消融（统一 RAG 引用策略）</option>
-          </select></label
-        >
-        <div v-if="usesRagPolicy" class="muted eval-policy-note">
+        <ChoiceField v-model="preset" label="对比方案" :options="presetChoices" variant="segmented" />
+        <div class="muted eval-policy-note">
           <template v-if="chatPolicy">
             使用当前聊天检索配置：候选 {{ chatPolicy.candidate_k }} / 融合
-            {{ chatPolicy.fusion_k }}， Top-{{
-              Math.min(chatPolicy.top_k, chatPolicy.reranker_top_k)
+            {{ chatPolicy.fusion_k }}，{{
+              preset === "topk_ablation" ? "Top-4 / Top-6" : `Top-${Math.min(chatPolicy.top_k, chatPolicy.reranker_top_k)}`
             }}，每条最多 {{ chatPolicy.reference_max_chars }} 字。
             <template v-if="preset === 'ablation'">
               四组统一关闭绝对与相对分数过滤，只比较召回、融合与重排的贡献。
@@ -362,43 +306,16 @@ onBeforeUnmount(() => {
               绝对下限 {{ chatPolicy.rerank_min_score }}，相对首条
               {{ Math.round(chatPolicy.rerank_keep_ratio * 100) }}%。
             </template>
-            共用父段验证、引用和 UTF-8
-            预算；仅同步检索与片段处理，回答生成和裁判沿用评测流程。
+            <template v-if="preset === 'wiki_ablation'">
+              仅在原文证据不足时查 Wiki，合并后两组都最多使用 4 条证据。报告显示证据命中率、引用准确性、首字 P50/P95 和漏题。
+            </template>
+            <template v-else-if="preset === 'topk_ablation'">
+              两组共用原文召回和重排，分别取前 4 条和前 6 条。报告显示补中的题、引用准确性及首字 P50/P95。
+            </template>
+            <template v-else>共用父段和引用预算，使用 RAGAS 评分。</template>
           </template>
           <template v-else>未取得聊天检索配置，请刷新页面后重试。</template>
         </div>
-        <details v-else class="plain-details">
-          <summary>高级召回与融合参数配置</summary>
-          <div class="two-col eval-advanced-grid">
-            <label
-              >每路候选数<input
-                v-model.number="candidate"
-                type="number"
-                :min="topK"
-                max="100" /></label
-            ><label
-              >最终 Top-K<input
-                v-model.number="topK"
-                type="number"
-                min="1"
-                max="10" /></label
-            ><label
-              >BM25 融合权重<input
-                v-model.number="weight"
-                type="number"
-                min="0"
-                max="10"
-                step="0.1" /></label
-            ><label
-              >最低重排分（0 为关闭）<input
-                v-model.number="threshold"
-                type="number"
-                min="0"
-                max="1"
-                step="0.01"
-            /></label>
-          </div>
-        </details>
         <div class="row spread wrap">
           <small class="muted"
             >预计执行：{{ cases }} 题 × {{ groupCount }} 组 =
@@ -412,7 +329,7 @@ onBeforeUnmount(() => {
             :disabled="
               busy ||
               !dataset ||
-              (usesRagPolicy && !chatPolicy) ||
+              !chatPolicy ||
               experiments.some((e) => e.status === 'running')
             "
           >

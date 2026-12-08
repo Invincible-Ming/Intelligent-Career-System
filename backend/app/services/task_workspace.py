@@ -17,6 +17,7 @@ from sqlalchemy.dialects.postgresql import insert
 from app.core.config import settings
 from app.core.models import AgentRun, TaskCheckpoint, TaskWorkspace, User, WorkspaceFile
 from app.services.mobile_job_store import MobileJobStore, MobileLeaseLost
+from app.services.task_events import publish_execution_event, publish_worker_wakeup
 from app.services.workspace_protocol import (
     MAX_FILE_BYTES,
     MAX_RICH_TOTAL_BYTES,
@@ -99,7 +100,10 @@ class WorkspaceStore(MobileJobStore):
             if current and bundle_satisfies and current.status in ('queued', 'processing', 'ready') and current.source_hash == report_fingerprint(run):
                 return await workspace_view(session, owner, run_id, run=run)
             await queue_workspace(session, run, bundle=bundle_name)
-            return await workspace_view(session, owner, run_id)
+            view = await workspace_view(session, owner, run_id)
+        await publish_execution_event(owner, f'run:{run_id}')
+        await publish_worker_wakeup()
+        return view
 
     async def claim_next(self):
         if not settings.TASK_WORKSPACE_ENABLED:
@@ -115,29 +119,36 @@ class WorkspaceStore(MobileJobStore):
                 .with_for_update(of=TaskWorkspace, skip_locked=True).limit(1))
             if row is None:
                 return None
+            owner, run_id = row.owner_id, row.run_id
             if row.attempts >= MAX_ATTEMPTS:
                 row.status, row.error, row.lease_token, row.lease_until = 'failed', 'export_interrupted', None, None
-                return None
-            run = await session.scalar(select(AgentRun).where(
-                AgentRun.id == row.run_id, AgentRun.owner_id == row.owner_id))
-            checkpoint = await session.get(TaskCheckpoint, row.run_id)
-            memory = checkpoint.memory if checkpoint and checkpoint.owner_id == row.owner_id else {}
-            if row.source_hash != report_fingerprint(run):
-                row.generation += 1
-                row.source_hash = report_fingerprint(run)
-            row.status, row.attempts = 'processing', row.attempts + 1
-            row.lease_token, row.lease_until = uuid.uuid4(), now + timedelta(seconds=LEASE_SECONDS)
-            bundle = getattr(row, 'bundle', 'core')
-            payload = {
-                'version': VERSION_RICH if bundle == 'rich' else 1,
-                **({'action': 'export_report'} if bundle == 'rich' else {}),
-                'manifest': {
-                    'run_id': str(run.id), 'generation': row.generation, 'task_type': run.task_type,
-                    'status': run.status, 'source_refs': {k: str(v)[:100] for k, v in (run.input_data or {}).items()
-                        if k in ('resume_document_id', 'jd_document_id', 'match_run_id')}},
-                'report': run.result_data or {}, 'memory': memory,
-            }
-            return {'owner': row.owner_id, 'run_id': row.run_id, 'generation': row.generation,
+                claim = None
+            else:
+                claim = await self._claim(session, row, now)
+        await publish_execution_event(owner, f'run:{run_id}')
+        return claim
+
+    async def _claim(self, session, row, now):
+        run = await session.scalar(select(AgentRun).where(
+            AgentRun.id == row.run_id, AgentRun.owner_id == row.owner_id))
+        checkpoint = await session.get(TaskCheckpoint, row.run_id)
+        memory = checkpoint.memory if checkpoint and checkpoint.owner_id == row.owner_id else {}
+        if row.source_hash != report_fingerprint(run):
+            row.generation += 1
+            row.source_hash = report_fingerprint(run)
+        row.status, row.attempts = 'processing', row.attempts + 1
+        row.lease_token, row.lease_until = uuid.uuid4(), now + timedelta(seconds=LEASE_SECONDS)
+        bundle = getattr(row, 'bundle', 'core')
+        payload = {
+            'version': VERSION_RICH if bundle == 'rich' else 1,
+            **({'action': 'export_report'} if bundle == 'rich' else {}),
+            'manifest': {
+                'run_id': str(run.id), 'generation': row.generation, 'task_type': run.task_type,
+                'status': run.status, 'source_refs': {k: str(v)[:100] for k, v in (run.input_data or {}).items()
+                    if k in ('resume_document_id', 'jd_document_id', 'match_run_id')}},
+            'report': run.result_data or {}, 'memory': memory,
+        }
+        return {'owner': row.owner_id, 'run_id': row.run_id, 'generation': row.generation,
                 'token': row.lease_token, 'source_hash': row.source_hash, 'payload': payload}
 
     async def _guard(self, session, claim):
@@ -162,6 +173,7 @@ class WorkspaceStore(MobileJobStore):
                     run_id=row.run_id, generation=row.generation, **item))
             row.status, row.ready_generation = 'ready', row.generation
             row.error, row.lease_token, row.lease_until = None, None, None
+        await publish_execution_event(claim['owner'], f"run:{claim['run_id']}")
 
     async def failed(self, claim):
         async with self.transaction() as session:
@@ -170,6 +182,7 @@ class WorkspaceStore(MobileJobStore):
             row.status = 'failed' if row.attempts >= MAX_ATTEMPTS else 'queued'
             row.next_attempt_at = func.clock_timestamp() + timedelta(seconds=min(30, 2 ** row.attempts))
             row.lease_token = row.lease_until = None
+        await publish_execution_event(claim['owner'], f"run:{claim['run_id']}")
 
 
 async def download_file(session, owner, run_id, file_id):

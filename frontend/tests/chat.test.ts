@@ -25,6 +25,7 @@ vi.mock("../src/lib/api", () => ({
       message_id: "answer1",
       sources: ["1", "4", "9"].map((id) => ({
         citation_id: id, document_id: id, title: `资料 ${id}`, excerpt: `原文 ${id}`,
+        ...(id === "9" ? { title: "02-进程与线程.md", wiki_slug: "process-vs-thread", wiki_title: "进程与线程" } : {}),
       })),
       skill_acceptance: { status: "passed", checks: [], evidence: [] },
     });
@@ -42,6 +43,7 @@ it("adopts a new conversation URL without clearing the streamed reply or fetchin
     routes: [
       { path: "/chat/:id?", component: ChatView },
       { path: "/executions/:id", component: { template: "<div />" } },
+      { path: "/knowledge", component: { template: "<div />" } },
     ],
   });
   await router.push("/chat");
@@ -61,7 +63,7 @@ it("adopts a new conversation URL without clearing the streamed reply or fetchin
   expect(w.text()).toContain("已完成技能验收");
   expect(w.findAll(".citation").map((button) => button.text())).toEqual(["[1]", "[2]"]);
   expect(w.findAll(".reference strong").map((source) => source.text())).toEqual([
-    "[1] 资料 9", "[2] 资料 1", "资料 4",
+    "[1] 02-进程与线程.md", "[2] 资料 1", "资料 4",
   ]);
   expect(w.text()).toContain("引用参考资料 · 2 条");
   expect(w.text()).toContain("其他检索资料 · 1 条");
@@ -71,6 +73,12 @@ it("adopts a new conversation URL without clearing the streamed reply or fetchin
   expect(
     vi.mocked(api).mock.calls.some(([path]) => path.includes("/messages")),
   ).toBe(false);
+  expect(w.get(".reference .citation-wiki a").text()).toBe("进程与线程");
+  await w.get(".citation").trigger("click");
+  expect(w.get(".source-preview strong").text()).toBe("[1] 02-进程与线程.md");
+  await w.get(".source-preview .citation-wiki a").trigger("click");
+  await flushPromises();
+  expect(router.currentRoute.value.fullPath).toBe("/knowledge?wiki=process-vs-thread");
   w.unmount();
   vi.unstubAllGlobals();
 });
@@ -235,7 +243,47 @@ it("shows a loading spinner on the speak button until audio playback starts", as
   }
 });
 
-it("shows scroll-to-bottom pill when scrolled up and returns to bottom on click", async () => {
+it("shows the chat credit error inline and keeps it visible in history", async () => {
+  vi.stubGlobal("matchMedia", () => ({ matches: false }));
+  HTMLElement.prototype.scrollTo = vi.fn();
+  const reason = "可用积分不足以预留本次模型调用，请签到领取积分后重试，或缩短输入。";
+  vi.mocked(stream).mockImplementationOnce(async (_path, _body, receive) => {
+    receive({
+      conversation_id: "created-id",
+      user_message_id: "user1",
+      error: { type: "insufficient_credits", message: reason },
+    });
+    throw new Error(reason);
+  });
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [{ path: "/chat/:id?", component: ChatView }],
+  });
+  await router.push("/chat");
+  const view = mount(ChatView, { global: { plugins: [router] } });
+  try {
+    await flushPromises();
+    await view.get("textarea").setValue("请查知识库");
+    await view.get("form").trigger("submit");
+    await flushPromises();
+    expect(view.get(".reply-error").text()).toBe(reason);
+    expect(view.get(".reply-interruption button").text()).toBe("重新生成");
+    expect(router.currentRoute.value.path).toBe("/chat/created-id");
+
+    vi.mocked(api).mockResolvedValueOnce({}).mockResolvedValueOnce([
+        { id: "user1", role: "user", content: "请查知识库" },
+        { id: "reply1", role: "assistant", content: "", incomplete: true, interruption_message: reason },
+    ]);
+    await router.push("/chat/reloaded");
+    await flushPromises();
+    expect(view.get(".reply-error").text()).toBe(reason);
+  } finally {
+    view.unmount();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("overlays an accessible arrow without replacing the chat text", async () => {
   vi.stubGlobal("matchMedia", () => ({ matches: false }));
   HTMLElement.prototype.scrollTo = vi.fn();
   const router = createRouter({
@@ -243,6 +291,7 @@ it("shows scroll-to-bottom pill when scrolled up and returns to bottom on click"
     routes: [
       { path: "/chat/:id?", component: ChatView },
       { path: "/executions/:id", component: { template: "<div />" } },
+      { path: "/knowledge", component: { template: "<div />" } },
     ],
   });
   await router.push("/chat");
@@ -253,15 +302,22 @@ it("shows scroll-to-bottom pill when scrolled up and returns to bottom on click"
     await view.get("form").trigger("submit");
     await flushPromises();
     const scroller = view.get(".chat-scroll").element as HTMLElement;
+    const overlay = view.get(".chat-scroll-overlay").element;
+    expect(scroller.nextElementSibling).toBe(overlay);
+    expect(view.find(".scroll-bottom-btn").exists()).toBe(false);
     Object.defineProperty(scroller, "scrollHeight", { value: 2000, configurable: true });
     Object.defineProperty(scroller, "clientHeight", { value: 600, configurable: true });
     Object.defineProperty(scroller, "scrollTop", { value: 200, configurable: true });
     await view.get(".chat-scroll").trigger("scroll");
-    const pill = view.find(".scroll-bottom-btn");
-    expect(pill.exists()).toBe(true);
-    await pill.trigger("click");
+    const button = view.get('.scroll-bottom-btn[aria-label="回到底部"]');
+    expect(button.text()).toBe("");
+    expect(button.get("svg").classes()).toContain("lucide-arrow-down-icon");
+    expect(overlay.contains(button.element)).toBe(true);
+    expect(view.get(".chat-scroll").text()).toContain("这是流式收到的回答");
+    await button.trigger("click");
     expect(scroller.scrollTo).toHaveBeenCalledWith({ top: 2000, behavior: "smooth" });
     expect(view.find(".scroll-bottom-btn").exists()).toBe(false);
+    expect(view.get(".chat-scroll-overlay").element).toBe(overlay);
   } finally {
     view.unmount();
     vi.unstubAllGlobals();

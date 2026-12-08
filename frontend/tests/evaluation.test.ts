@@ -262,43 +262,22 @@ it("defaults to the current RAG retrieval strategy as a single evaluation group"
   w.unmount();
 });
 
-it("window comparison changes only the reference window", async () => {
+it("offers the public comparison designs without the retired controls", async () => {
   respond([]);
   const w = await mountPage();
-  await flushPromises();
-  const select = w
-    .findAll("select")
-    .find((s) => s.find('option[value="chat_window"]').exists())!;
-  await select.setValue("chat_window");
-  await w.get("form").trigger("submit");
-  await flushPromises();
-  const call = vi
-    .mocked(api)
-    .mock.calls.find(
-      (c) => c[0] === "/evaluation/experiments" && c[1] === "POST",
-    )!;
-  const config = (call[2] as any).experiment_config;
-  expect(config.baseline.search.context_mode).toBe("chat");
-  expect(config.baseline.search.reference_window).toBe("prefix");
-  expect(config.variants[0].search.reference_window).toBe("query");
-  const { reference_window: a, ...base } = config.baseline.search;
-  const { reference_window: b, ...variant } = config.variants[0].search;
-  expect(base).toEqual(variant);
-  expect(base).toMatchObject({
-    top_k: 4,
-    rerank_min_score: 0.01,
-    rerank_keep_ratio: 0.15,
-  });
+  expect(w.find('input[value="wiki_ablation"]').exists()).toBe(true);
+  expect(w.find('input[value="topk_ablation"]').exists()).toBe(true);
+  expect(w.text()).not.toContain("聊天引用窗口对比");
+  expect(w.text()).not.toContain("聊天弱相关过滤对比");
+  expect(w.text()).not.toContain("检索重叠过滤对比");
   w.unmount();
 });
 
-it("uses the full holdout with a public, two-group rerank comparison", async () => {
+it("submits Top-4 and Top-6 with only the final evidence limits changed", async () => {
   respond([]);
   const w = await mountPage();
-  await flushPromises();
   await w.get('input[value="public_holdout_60.json"]').setValue(true);
-  expect(w.text()).toContain("60 题 × 2 组");
-  expect(w.text()).toContain("待独立人工复核");
+  await w.get('input[value="topk_ablation"]').setValue(true);
   await w.get("form").trigger("submit");
   await flushPromises();
   const call = vi.mocked(api).mock.calls.find(
@@ -306,56 +285,51 @@ it("uses the full holdout with a public, two-group rerank comparison", async () 
   )!;
   const config = (call[2] as any).experiment_config;
   expect(config).toMatchObject({
-    design: "rerank_ablation",
-    document_scope: "public",
-    case_limit: 60,
-    test_dataset_path: "public_holdout_60.json",
-    baseline: { name: "hybrid", search: { enable_reranker: false } },
-    variants: [{ name: "hybrid_rerank", search: { enable_reranker: true } }],
+    design: "topk_ablation", case_limit: 60, document_scope: "public",
+    baseline: { name: "Top-4", search: { top_k: 4, reranker_top_k: 4, rerank_keep_ratio: 0.15 } },
+    variants: [{ name: "Top-6" }],
   });
-  expect(config.variants[0].search).toEqual({
-    ...config.baseline.search,
-    enable_reranker: true,
-  });
-  expect(config.baseline.search).toMatchObject({
-    search_mode: "hybrid",
-    context_mode: "chat",
-    reference_window: "query",
-    top_k: 4,
-    rerank_min_score: null,
-    rerank_keep_ratio: 0,
-  });
+  expect(config.variants[0].search).toEqual({ ...config.baseline.search, top_k: 6, reranker_top_k: 6 });
   w.unmount();
 });
 
-it("filter comparison changes only the absolute and relative cutoffs", async () => {
+it("defaults the public holdout to two Wiki comparison arms with the same original retrieval", async () => {
   respond([]);
   const w = await mountPage();
   await flushPromises();
-  const select = w
-    .findAll("select")
-    .find((s) => s.find('option[value="chat_filter"]').exists())!;
-  await select.setValue("chat_filter");
+  await w.get('input[value="public_holdout_60.json"]').setValue(true);
+  expect(w.text()).toContain("60 题 × 2 组");
+  expect(w.text()).toContain("首字 P50/P95");
   await w.get("form").trigger("submit");
   await flushPromises();
-  const call = vi
-    .mocked(api)
-    .mock.calls.find(
-      (c) => c[0] === "/evaluation/experiments" && c[1] === "POST",
-    )!;
+  const call = vi.mocked(api).mock.calls.find(
+    ([path, method]) => path === "/evaluation/experiments" && method === "POST",
+  )!;
   const config = (call[2] as any).experiment_config;
-  const {
-    rerank_min_score: amin,
-    rerank_keep_ratio: aratio,
-    ...base
-  } = config.baseline.search;
-  const {
-    rerank_min_score: bmin,
-    rerank_keep_ratio: bratio,
-    ...variant
-  } = config.variants[0].search;
-  expect([amin, aratio, bmin, bratio]).toEqual([0, 0, 0.01, 0.15]);
-  expect(base).toEqual(variant);
+  expect(config).toMatchObject({
+    design: "wiki_ablation", document_scope: "public", case_limit: 60,
+    test_dataset_path: "public_holdout_60.json",
+    baseline: { name: "仅原文", search: { enable_reranker: true, rerank_keep_ratio: 0.15 } },
+    variants: [{ name: "原文＋Wiki", search: { enable_reranker: true } }],
+  });
+  expect(config.variants[0].search).toEqual(config.baseline.search);
+  w.unmount();
+});
+
+it("can still select the two-group rerank comparison", async () => {
+  respond([]);
+  const w = await mountPage();
+  await w.get('input[value="public_holdout_60.json"]').setValue(true);
+  await w.get('input[value="rerank_ablation"]').setValue(true);
+  await w.get("form").trigger("submit");
+  await flushPromises();
+  const call = vi.mocked(api).mock.calls.find(
+    ([path, method]) => path === "/evaluation/experiments" && method === "POST",
+  )!;
+  const config = (call[2] as any).experiment_config;
+  expect(config.design).toBe("rerank_ablation");
+  expect(config.baseline.search).toMatchObject({ enable_reranker: false, rerank_min_score: null, rerank_keep_ratio: 0 });
+  expect(config.variants[0].search).toEqual({ ...config.baseline.search, enable_reranker: true });
   w.unmount();
 });
 
@@ -363,10 +337,7 @@ it("ablation changes only the retrieval switches and uses the current RAG refere
   respond([]);
   const w = await mountPage();
   await flushPromises();
-  const select = w
-    .findAll("select")
-    .find((s) => s.find('option[value="ablation"]').exists())!;
-  await select.setValue("ablation");
+  await w.get('input[value="ablation"]').setValue(true);
   expect(w.text()).toContain("四组统一关闭绝对与相对分数过滤");
   expect(w.text()).toContain("3 题 × 4 组");
   await w.get("form").trigger("submit");

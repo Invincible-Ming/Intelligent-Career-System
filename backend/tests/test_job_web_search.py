@@ -24,17 +24,16 @@ from app.services.web_fetch import PageUnavailable, extract_page
 
 
 @pytest.mark.parametrize(
-    ("model", "web_allowed", "provider", "fallback"),
+    ("search_provider", "web_allowed", "provider", "fallback"),
     [
-        ("glm-5.3", True, "mcp_search", False),
-        ("zhipu/GLM-5.3", True, "mcp_search", False),
-        ("qwen3.8-flash", True, "bailian", True),
-        ("glm-5.3", False, None, False),
+        ("mcp", True, "mcp_search", False),
+        ("bailian", True, "bailian", True),
+        ("mcp", False, None, False),
     ],
 )
-def test_public_search_provider(monkeypatch, model, web_allowed, provider, fallback):
-    monkeypatch.setattr(settings, "BAILIAN_CHAT_MODEL", model)
-    monkeypatch.setattr(settings, "CHAT_WEB_SEARCH_PROVIDER", "bailian")
+def test_public_search_provider(monkeypatch, search_provider, web_allowed, provider, fallback):
+    monkeypatch.setattr(settings, "BAILIAN_CHAT_MODEL", "deepseek-v4.1-flash")
+    monkeypatch.setattr(settings, "CHAT_WEB_SEARCH_PROVIDER", search_provider)
     monkeypatch.setattr(settings, "MCP_ENABLED", True)
     monkeypatch.setattr(workflow.mcp_service, "get_tools", lambda kind: [object()] if kind == "search" else [])
     owner = uuid.uuid4()

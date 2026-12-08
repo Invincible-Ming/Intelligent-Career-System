@@ -158,6 +158,8 @@ async def test_api_owner_check_download_headers_and_no_public_paths(db, monkeypa
             foreign = await session.get(User, other)
         app.dependency_overrides[operation_user] = lambda: user
         detail = (await client.get(f'/api/executions/run:{run_id}')).json()
+        workspace = (await client.get(f'/api/executions/run:{run_id}/workspace')).json()
+        assert workspace == detail['workspace']
         item = detail['workspace']['files'][0]
         url = f"/api/executions/run:{run_id}/workspace/files/{item['id']}"
         response = await client.get(url)
@@ -166,6 +168,7 @@ async def test_api_owner_check_download_headers_and_no_public_paths(db, monkeypa
         assert response.headers['X-Content-Type-Options'] == 'nosniff'
         assert response.headers['Cache-Control'] == 'no-store'
         app.dependency_overrides[operation_user] = lambda: foreign
+        assert (await client.get(f'/api/executions/run:{run_id}/workspace')).status_code == 404
         assert (await client.get(url)).status_code == 404
         assert (await client.post(f'/api/executions/run:{run_id}/workspace')).status_code == 404
         with pytest.raises(HTTPException):

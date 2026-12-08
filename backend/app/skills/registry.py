@@ -24,6 +24,7 @@ class AcceptanceSpec:
     version: str
     sections: tuple[str, ...]
     criteria: tuple[str, ...]
+    section_aliases: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     def summary(self):
         return {'profile': self.profile, 'version': self.version, 'criteria': list(self.criteria)}
@@ -32,16 +33,25 @@ class AcceptanceSpec:
 def acceptance_spec(meta):
     if meta is None:
         return None
-    if not isinstance(meta, dict) or set(meta) != {'profile', 'version', 'sections', 'criteria'}:
+    required = {'profile', 'version', 'sections', 'criteria'}
+    if not isinstance(meta, dict) or not required <= meta.keys() <= required | {'section_aliases'}:
         raise ValueError('Invalid skill acceptance contract')
-    if (meta['profile'] not in ('resume-evidence-v1', 'star-stories-v1', 'career-delivery-v1', 'research-delivery-v1')
+    if (meta['profile'] not in ('resume-evidence-v1', 'star-stories-v1', 'career-delivery-v1', 'research-delivery-v1', 'coaching-delivery-v1')
             or not isinstance(meta['version'], str) or not 1 <= len(meta['version']) <= 30
             or not isinstance(meta['sections'], list) or not 1 <= len(meta['sections']) <= 6
             or not isinstance(meta['criteria'], list) or not 1 <= len(meta['criteria']) <= 8
             or any(not isinstance(s, str) or not 1 <= len(s) <= 40 for s in meta['sections'])
             or any(not isinstance(s, str) or not 1 <= len(s) <= 200 for s in meta['criteria'])):
         raise ValueError('Invalid skill acceptance contract')
-    return AcceptanceSpec(meta['profile'], meta['version'], tuple(meta['sections']), tuple(meta['criteria']))
+    aliases = meta.get('section_aliases', {})
+    if not isinstance(aliases, dict) or any(
+        section not in meta['sections'] or not isinstance(titles, list) or not 1 <= len(titles) <= 8
+        or any(not isinstance(title, str) or not 1 <= len(title) <= 40 for title in titles)
+        for section, titles in aliases.items()
+    ):
+        raise ValueError('Invalid skill section aliases')
+    return AcceptanceSpec(meta['profile'], meta['version'], tuple(meta['sections']), tuple(meta['criteria']),
+                          tuple((section, tuple(titles)) for section, titles in aliases.items()))
 
 
 @dataclass(frozen=True)
@@ -79,7 +89,7 @@ def catalog() -> dict[str, Skill]:
                 or name in result or not tools <= SUPPORTED_TOOLS or not body.strip()
                 or not 1 <= len(meta['description']) <= 400
                 or not 1 <= len(settings['title']) <= 40
-                or settings.get('context', 'none') not in ('none', 'interview', 'match')):
+                or settings.get('context', 'none') not in ('none', 'interview', 'match', 'learning')):
             raise ValueError('Invalid bundled skill metadata')
         result[name] = Skill(name=name, title=settings['title'], description=meta['description'],
             version=str(settings['version']), tools=tools, instructions=body.strip(),

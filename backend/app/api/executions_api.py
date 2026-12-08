@@ -1,18 +1,27 @@
 """Owned execution views and deterministic file export using existing login sessions."""
+from contextlib import aclosing
 from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core import database
 from app.core.database import get_db
-from app.core.models import MobileJob, MockInterviewSession
+from app.core.models import AgentRun, MobileJob, MockInterviewSession
 from app.security.auth import CurrentUser
-from app.services.executions import execution_detail, list_executions, parse_id
-from app.services.task_workspace import download_file, workspace_store
+from app.services.executions import (
+    execution_detail,
+    execution_status,
+    list_executions,
+    parse_id,
+    replay_skill_structure,
+)
+from app.services.task_events import execution_channel, job_channel, preparation_channel, stream_state_events
+from app.services.task_workspace import download_file, workspace_store, workspace_view
 
 router = APIRouter(prefix="/executions", tags=["执行记录"])
 Database = Annotated[AsyncSession, Depends(get_db)]
@@ -66,6 +75,54 @@ async def detail(execution_id: str, user: CurrentUser, session: Database):
     return await execution_detail(session, user.id, execution_id)
 
 
+@router.get("/{execution_id}/status")
+async def status(execution_id: str, user: CurrentUser, session: Database):
+    return await execution_status(session, user.id, execution_id)
+
+
+@router.get("/{execution_id}/skill-draft")
+async def skill_draft(execution_id: str, user: CurrentUser, session: Database, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return await replay_skill_structure(session, user.id, execution_id)
+
+
+@router.get("/{execution_id}/events")
+async def events(execution_id: str, user: CurrentUser):
+    owner = user.id
+    prefix, identifier = parse_id(execution_id)
+    execution_id = f"{prefix}:{identifier}"
+
+    async def fetch():
+        async with database.AsyncSessionLocal() as session:
+            return await execution_status(session, owner, execution_id)
+
+    initial = await fetch()
+    if prefix == "job":
+        channels = (job_channel(owner, identifier),)
+        if initial["execution_id"] != execution_id:
+            channels += (execution_channel(owner, initial["execution_id"]),)
+    elif prefix == "preparation":
+        channels = (preparation_channel(owner, identifier),)
+    else:
+        channels = (execution_channel(owner, execution_id),)
+
+    def settled(state):
+        return (state["status"] not in ("queued", "running", "active")
+                and (state.get("workspace") or {}).get("status") not in ("queued", "processing"))
+
+    async def stream():
+        try:
+            async with aclosing(stream_state_events(channels, fetch, settled, fallback_seconds=None)) as frames:
+                async for frame in frames:
+                    yield frame
+        except HTTPException as exc:
+            if exc.status_code != 404:
+                raise
+
+    return StreamingResponse(stream(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+
 def workspace_run(execution_id):
     prefix, identifier = parse_id(execution_id)
     if prefix != 'run':
@@ -77,6 +134,14 @@ def workspace_run(execution_id):
 class WorkspaceExportBody(BaseModel):
     model_config = ConfigDict(extra='forbid')
     bundle: Literal['core', 'rich'] = 'core'
+
+
+@router.get('/{execution_id}/workspace')
+async def workspace(execution_id: str, user: CurrentUser, session: Database):
+    identifier = workspace_run(execution_id)
+    if await session.scalar(select(AgentRun.id).where(AgentRun.owner_id == user.id, AgentRun.id == identifier)) is None:
+        raise HTTPException(404, '执行记录不存在')
+    return await workspace_view(session, user.id, identifier)
 
 
 @router.post('/{execution_id}/workspace', status_code=202)

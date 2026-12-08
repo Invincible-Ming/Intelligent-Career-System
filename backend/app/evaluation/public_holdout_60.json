@@ -579,7 +579,17 @@
         ],
         "reference_status": "source_verified_pending_human_review",
         "case_id": "holdout-022"
-      }
+      },
+      "alternative_evidence": [
+        {
+          "source_article": "117-SLO与错误预算怎么定.md",
+          "source_sha256": "11d1cdf2706c7fa306acd6981651c373ccc8c63f77cfc47b851d3b5447ad8861",
+          "passage": "一句话区分三者：SLI 是测量值，SLO 是目标值，SLA 是带后果的合约。",
+          "start_line": 3,
+          "end_line": 3,
+          "excerpt_sha256": "682462b6471359f158d1adb82e2350f1c7cae8738bf70275b08d5e61985482c0"
+        }
+      ]
     },
     {
       "query": "页面可靠性目标怎么从用户体验选出来，选好以后如何用错误预算决定能承受多少故障？",

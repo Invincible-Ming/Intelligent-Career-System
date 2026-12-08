@@ -377,7 +377,6 @@ Qwen3-ASR 和 Qwen3-TTS 的常驻进程由 Unix Socket 客户端访问。Embeddi
 | [test_executions.py](../backend/tests/test_executions.py) | 覆盖执行历史分页、归属、状态排序、详情和历史兼容。 |
 | [test_experiment_store.py](../backend/tests/test_experiment_store.py) | 覆盖 Redis 与磁盘归档的恢复、读写降级和完整性。 |
 | [test_frontend_launcher.py](../backend/tests/test_frontend_launcher.py) | 覆盖启动器识别前端进程、切换模式和停止自管服务的行为。 |
-| [test_glm_match_reasoning.py](../backend/tests/test_glm_match_reasoning.py) | 核对 GLM 推理强度传递、模型输出预算以及变更对缓存和快照的影响。 |
 | [test_harness_runtime.py](../backend/tests/test_harness_runtime.py) | 验证版本采用、目标跨上下文压缩保留、续跑收据和所有者隔离。 |
 | [test_jev_intent.py](../backend/tests/test_jev_intent.py) | 验证规则优先、Jev 适用条件、置信筛选和模型兜底。 |
 | [test_job_status_projection.py](../backend/tests/test_job_status_projection.py) | 验证任务状态查询的轻量投影、报告读取时机与历史任务过期状态。 |

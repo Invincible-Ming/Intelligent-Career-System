@@ -260,12 +260,18 @@ class DocumentJobs:
         async with AsyncSessionLocal() as session:
             job = await self.guard(session, identifier, kind, generation, token)
             job.lease_until = await database_now(session) + timedelta(seconds=settings.DOCUMENT_JOB_LEASE_SECONDS)
+            notify_owner = None
             if stage:
                 document = await session.get(Document, identifier)
                 if document:
                     document.processing_stage = stage
                     document.processing_attempts = job.attempts
+                    notify_owner = document.owner_id
             await session.commit()
+        if notify_owner is not None:
+            from app.services.task_events import publish_document_event
+
+            await publish_document_event(notify_owner, identifier, stage)
 
     async def heartbeat(self, identifier, kind, generation, token, task):
         while True:
@@ -298,6 +304,8 @@ class DocumentJobs:
             job.status = "pending" if retry else "failed" if error else "completed"
             job.next_attempt_at = await database_now(session) + timedelta(seconds=settings.DOCUMENT_JOB_RETRY_SECONDS * 2 ** (job.attempts - 1))
             job.lease_token = job.lease_until = None
+            notify_owner = None
+            notify_stage = None
             document = await session.get(Document, identifier)
             if document:
                 if error:
@@ -313,7 +321,13 @@ class DocumentJobs:
                 elif kind == "index" or document.processing_stage != "indexing":
                     document.processing_stage = "completed"
                     document.error_message = None
+                notify_owner = document.owner_id
+                notify_stage = document.processing_stage
             await session.commit()
+        if notify_owner is not None:
+            from app.services.task_events import publish_document_event
+
+            await publish_document_event(notify_owner, identifier, notify_stage or "")
 
     async def execute(self, identifier, kind, generation, token):
         from app.services.document_service import DocumentLeaseLost, document_service

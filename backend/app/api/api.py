@@ -77,6 +77,7 @@ from app.services.knowledge_service import knowledge_service
 from app.services.minio_service import minio_service
 from app.services.run_labels import report_field, run_display_titles, title_columns
 from app.services.sandbox_client import SandboxUnavailable
+from app.services.task_events import documents_channel, publish_execution_event, stream_state_events
 
 router = APIRouter()
 DatabaseSession = Annotated[
@@ -131,6 +132,7 @@ async def persist_match_outcome(session: AsyncSession, run: AgentRun, outcome: d
     await session.commit()
     # onupdate 的数据库时间戳会在 flush 后过期，显式刷新以免响应序列化触发异步懒加载。
     await session.refresh(run)
+    await publish_execution_event(run.owner_id, f"run:{run.id}")
 
 
 def match_sse_outcome(chunk: str) -> dict | None:
@@ -351,6 +353,40 @@ async def upload_document(
         ) from exc
 
 
+@router.put("/documents/{document_id}/replace", response_model=UploadDocumentResponse, tags=["文档"])
+async def replace_knowledge_document(
+    document_id: uuid.UUID,
+    user: CurrentUser,
+    session: DatabaseSession,
+    file: Annotated[UploadFile, File(...)],
+    original_filename: Annotated[str | None, Form(max_length=200)] = None,
+    response: Response = None,
+) -> UploadDocumentResponse:
+    """原地替换知识库文档内容，保留文档 ID 与公开状态并触发重索引及 Wiki 自动增量编译。"""
+    try:
+        document, deduplicated = await document_service.replace_document(
+            session=session,
+            owner_id=user.id,
+            document_id=document_id,
+            file=file,
+            original_filename=original_filename,
+        )
+    except DocumentNotFound as exc:
+        raise HTTPException(404, str(exc)) from None
+    except DocumentConflict as exc:
+        raise HTTPException(409, str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    except (SandboxUnavailable, OcrServiceError) as exc:
+        raise HTTPException(503, str(exc)) from None
+    except Exception as exc:
+        logger.warning("文档原地替换失败（%s），document_id=%s", type(exc).__name__, document_id)
+        raise HTTPException(503, "文档更新失败，请稍后重试") from None
+    if response is not None and settings.DOCUMENT_QUEUE_ENABLED and document.status == "processing":
+        response.status_code = 202
+    return UploadDocumentResponse(document=DocumentResponse.model_validate(document), deduplicated=deduplicated)
+
+
 async def document_page(session, scope, *, page, page_size, query, document_type, public=False):
     conditions = [scope]
     if query:
@@ -412,6 +448,36 @@ async def document_statuses(user: CurrentUser, session: DatabaseSession,
         Document.chunk_count, Document.error_message, Document.visibility, Document.publication_requested,
     ).where(Document.owner_id == user.id, Document.id.in_(document_ids)))).mappings().all()
     return [DocumentStatusResponse.model_validate(row) for row in rows]
+
+
+@router.get("/documents/events", tags=["文档"])
+async def document_events(
+    user: CurrentUser,
+    document_ids: Annotated[list[uuid.UUID] | None, Query(max_length=100)] = None,
+):
+    """Stream owned document status transitions via SSE until pending files settle."""
+
+    async def fetch():
+        async with AsyncSessionLocal() as db:
+            stmt = select(
+                Document.id, Document.status, Document.processing_stage, Document.processing_attempts,
+                Document.chunk_count, Document.error_message, Document.visibility, Document.publication_requested,
+            ).where(Document.owner_id == user.id)
+            if document_ids:
+                stmt = stmt.where(Document.id.in_(document_ids))
+            else:
+                stmt = stmt.order_by(Document.created_at.desc()).limit(24)
+            rows = (await db.execute(stmt)).mappings().all()
+            return [DocumentStatusResponse.model_validate(row).model_dump(mode="json") for row in rows]
+
+    def settled(items):
+        return all(item["status"] != "processing" and item.get("processing_stage") in ("completed", "failed") for item in items)
+
+    return StreamingResponse(
+        stream_state_events(documents_channel(user.id), fetch, settled),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.get(
@@ -589,8 +655,16 @@ async def publish_knowledge_document(document_id: uuid.UUID, request: PublishDoc
             raise HTTPException(409, '请等待混合检索索引准备完成后再发布')
         if document.visibility != 'public':
             document.visibility, document.published_at, document.published_by = 'public', datetime.now(UTC), user.id
+        from app.services.public_wiki import public_wiki_service
+
+        await public_wiki_service.queue_public_document(session, document, auto_queue=True)
     else:
         document.visibility, document.published_at = 'private', None
+        from app.services.public_wiki import public_wiki_service
+
+        await public_wiki_service.handle_unpublished_document(
+            session, document.id, filename=document.filename, actor_id=user.id, action='unlink',
+        )
     document.publication_requested = False
     await session.commit()
     log_event(logger, logging.INFO, '知识资料发布状态已更新', document_id=str(document.id),
@@ -1026,6 +1100,7 @@ async def create_interview_plan(
         # updated_at 由数据库 onupdate 更新；即使 expire_on_commit=False，
         # 该字段仍会过期。显式刷新，避免响应构造触发异步隐式查询。
         await session.refresh(run)
+        await publish_execution_event(run.owner_id, f"run:{run.id}")
 
         return to_run_response(run)
 
@@ -1091,6 +1166,7 @@ async def create_learning_plan(
 
         await session.commit()
         await session.refresh(run)
+        await publish_execution_event(run.owner_id, f"run:{run.id}")
 
         return to_run_response(run)
 
@@ -1363,6 +1439,7 @@ async def mark_run_failed(
                              if isinstance(error, ModelServiceError) and error.code == "request_timeout"
                              else "操作中断或执行失败，请稍后重试")
         await session.commit()
+        await publish_execution_event(run.owner_id, f"run:{run.id}")
 
 
 def to_run_response(

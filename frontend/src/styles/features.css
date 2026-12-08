@@ -50,7 +50,7 @@
   font-size: 10px;
   letter-spacing: 0.04em;
   flex-shrink: 0;
-  border: 1px solid rgba(0, 0, 0, 0.06);
+  border: 1px solid color-mix(in srgb, var(--text) 6%, transparent);
   position: relative;
   /* Folded corner via clip-path */
   clip-path: polygon(0 0, calc(100% - 12px) 0, 100% 12px, 100% 100%, 0 100%);
@@ -65,41 +65,65 @@
   right: 0;
   width: 12px;
   height: 12px;
-  background: rgba(0, 0, 0, 0.1);
+  background: color-mix(in srgb, var(--text) 10%, transparent);
   clip-path: polygon(0 0, 100% 100%, 100% 0);
 }
 
 .file-icon.pdf {
-  background: linear-gradient(145deg, #fff0f0 0%, #ffe4e4 100%);
-  color: #d93025;
-  border-color: rgba(217, 48, 37, 0.14);
+  background: linear-gradient(
+    145deg,
+    color-mix(in srgb, var(--system-red) 10%, var(--surface)) 0%,
+    color-mix(in srgb, var(--system-red) 18%, var(--surface)) 100%
+  );
+  color: color-mix(in srgb, var(--system-red) 82, black);
+  border-color: color-mix(in srgb, var(--system-red) 22%, transparent);
 }
-.file-icon.pdf::before { background: rgba(217, 48, 37, 0.14); }
+.file-icon.pdf::before {
+  background: color-mix(in srgb, var(--system-red) 26%, transparent);
+}
 
 .file-icon.md,
 .file-icon.txt {
-  background: linear-gradient(145deg, #f0f4ff 0%, #e6edff 100%);
-  color: #4a5c8c;
-  border-color: rgba(74, 92, 140, 0.14);
+  background: linear-gradient(
+    145deg,
+    color-mix(in srgb, var(--system-indigo) 10%, var(--surface)) 0%,
+    color-mix(in srgb, var(--system-indigo) 18%, var(--surface)) 100%
+  );
+  color: color-mix(in srgb, var(--system-indigo) 82, black);
+  border-color: color-mix(in srgb, var(--system-indigo) 22%, transparent);
 }
 .file-icon.md::before,
-.file-icon.txt::before { background: rgba(74, 92, 140, 0.12); }
+.file-icon.txt::before {
+  background: color-mix(in srgb, var(--system-indigo) 26%, transparent);
+}
 
 .file-icon.docx {
-  background: linear-gradient(145deg, #ebf1ff 0%, #dce8ff 100%);
-  color: #1a56d4;
-  border-color: rgba(26, 86, 212, 0.14);
+  background: linear-gradient(
+    145deg,
+    color-mix(in srgb, var(--system-blue) 10%, var(--surface)) 0%,
+    color-mix(in srgb, var(--system-blue) 18%, var(--surface)) 100%
+  );
+  color: color-mix(in srgb, var(--system-blue) 82, black);
+  border-color: color-mix(in srgb, var(--system-blue) 22%, transparent);
 }
-.file-icon.docx::before { background: rgba(26, 86, 212, 0.12); }
+.file-icon.docx::before {
+  background: color-mix(in srgb, var(--system-blue) 26%, transparent);
+}
 
 .file-icon.xlsx,
 .file-icon.csv {
-  background: linear-gradient(145deg, #e8f8f0 0%, #d6f0e2 100%);
-  color: #1a7e45;
-  border-color: rgba(26, 126, 69, 0.14);
+  background: linear-gradient(
+    145deg,
+    color-mix(in srgb, var(--system-green) 10%, var(--surface)) 0%,
+    color-mix(in srgb, var(--system-green) 18%, var(--surface)) 100%
+  );
+  color: color-mix(in srgb, var(--system-green) 70, black);
+  border-color: color-mix(in srgb, var(--system-green) 22%, transparent);
 }
 .file-icon.xlsx::before,
-.file-icon.csv::before { background: rgba(26, 126, 69, 0.12); }
+.file-icon.csv::before {
+  background: color-mix(in srgb, var(--system-green) 26%, transparent);
+}
 
 /* Dark mode: the pastel gradients above glow against a dark card, so tint the
    same family with the themed system colour instead. */
@@ -376,7 +400,7 @@ summary {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-weight: 550;
+  font-weight: 500;
   color: var(--text-secondary);
 }
 
@@ -868,7 +892,7 @@ progress.frozen::-moz-progress-bar {
   font-size: 17px;
   margin-bottom: 6px;
   letter-spacing: -0.02em;
-  font-weight: 650;
+  font-weight: 600;
 }
 
 .mode-card p {
@@ -935,7 +959,7 @@ progress.frozen::-moz-progress-bar {
   font-size: clamp(19px, 2vw, 23px);
   line-height: 1.55;
   margin: 4px 0 0;
-  font-weight: 650;
+  font-weight: 600;
   letter-spacing: -0.025em;
 }
 
@@ -980,7 +1004,7 @@ progress.frozen::-moz-progress-bar {
   align-items: center;
   justify-content: center;
   gap: 10px;
-  font-weight: 550;
+  font-weight: 500;
   padding: 6px 16px;
   border-radius: var(--radius-pill);
   corner-shape: round;
@@ -1168,7 +1192,7 @@ progress.frozen::-moz-progress-bar {
 .account-balance {
   font-family: var(--font-display);
   font-size: clamp(28px, 4vw, 40px);
-  font-weight: 650;
+  font-weight: 600;
   letter-spacing: -0.055em;
   line-height: 1.1;
   overflow-wrap: anywhere;
@@ -1266,7 +1290,7 @@ progress.frozen::-moz-progress-bar {
   margin: 0 0 var(--space-3);
   color: var(--text);
   font-size: 15px;
-  font-weight: 650;
+  font-weight: 600;
 }
 
 .account-rows > * + * {
@@ -1360,7 +1384,7 @@ progress.frozen::-moz-progress-bar {
 
 .account-speech-ticks .selected {
   color: var(--accent);
-  font-weight: 650;
+  font-weight: 600;
 }
 
 /* Cold-start curtain for the TTS model: shown only when loading exceeds the
@@ -1372,7 +1396,7 @@ progress.frozen::-moz-progress-bar {
   display: grid;
   place-items: center;
   padding: 24px;
-  background: rgb(14 24 20 / 0.42);
+  background: var(--scrim);
   backdrop-filter: blur(6px);
   cursor: progress;
 }
@@ -1496,7 +1520,7 @@ progress.frozen::-moz-progress-bar {
   box-shadow: none;
 }
 
-@media (max-width: 760px) {
+@media (max-width: 900px) {
   .account-layout {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -1572,7 +1596,9 @@ progress.frozen::-moz-progress-bar {
 }
 
 .login-panel {
-  width: min(440px, 100%);
+  inline-size: 100%;
+  max-inline-size: 440px;
+  min-inline-size: 0;
   padding: var(--dialog-inset);
   background: var(--surface);
   border: 1px solid var(--border);
@@ -1591,6 +1617,52 @@ progress.frozen::-moz-progress-bar {
 
 .login-panel form {
   margin: 26px 0 16px;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.login-username {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  row-gap: 7px;
+}
+
+.username-availability {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-block-size: 1.5em;
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.username-availability > svg,
+.username-availability .username-availability-spinner {
+  flex: none;
+  margin-block-start: 2px;
+}
+
+.username-availability .username-availability-spinner {
+  inline-size: 13px;
+  block-size: 13px;
+}
+
+.username-availability[data-status="available"] {
+  color: var(--accent);
+}
+
+.username-availability[data-status="taken"] {
+  color: var(--danger);
+}
+
+.username-availability[data-status="unavailable"] {
+  color: var(--warning);
+}
+
+.login-username input[aria-invalid="true"] {
+  border-color: var(--danger);
 }
 
 .login-features {
@@ -1846,6 +1918,28 @@ dialog > header h2 {
   background: var(--surface);
   color: var(--muted);
   font-size: 13px;
+}
+
+.wiki-compile-progress {
+  display: grid;
+  gap: 8px;
+}
+
+.wiki-compile-progress-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.wiki-compile-progress progress {
+  margin: 0;
+}
+
+.wiki-compile-progress progress::-webkit-progress-value {
+  transition: none;
 }
 
 .upload-progress {
@@ -2190,9 +2284,9 @@ dialog > header h2 {
   min-height: 28px;
   cursor: pointer;
   transition:
-    background-color 140ms var(--ease-out),
-    border-color 140ms var(--ease-out),
-    color 140ms var(--ease-out);
+    background-color var(--duration-fast) var(--ease-out),
+    border-color var(--duration-fast) var(--ease-out),
+    color var(--duration-fast) var(--ease-out);
 }
 
 .skill-note:hover {
@@ -2219,6 +2313,27 @@ dialog > header h2 {
   white-space: nowrap;
 }
 
+.web-hint-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, transparent);
+  cursor: pointer;
+  transition: background-color var(--duration-fast) var(--ease-out), border-color var(--duration-fast) var(--ease-out);
+}
+
+.web-hint-chip:hover {
+  background: color-mix(in srgb, var(--accent) 16%, var(--surface));
+}
+
 .goal-note:hover {
   border-color: var(--accent-border);
   color: var(--accent);
@@ -2236,9 +2351,9 @@ dialog > header h2 {
   color: var(--muted);
   opacity: 0.72;
   transition:
-    opacity 140ms var(--ease-out),
-    color 140ms var(--ease-out),
-    background-color 140ms var(--ease-out);
+    opacity var(--duration-fast) var(--ease-out),
+    color var(--duration-fast) var(--ease-out),
+    background-color var(--duration-fast) var(--ease-out);
 }
 
 .chip-close:hover {
@@ -2248,57 +2363,69 @@ dialog > header h2 {
 }
 
 .skill-context-card {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 10px 14px;
-  margin-bottom: 6px;
-  border-radius: var(--radius-md);
-  corner-shape: var(--corner-shape);
-  background: color-mix(in srgb, var(--accent-soft) 55%, var(--surface-2));
-  border: 1px solid var(--accent-border);
-}
-
-.skill-context-main {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  min-width: 0;
-}
-
-.skill-context-badge {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  max-width: min(100%, 440px);
+  height: 28px;
+  min-height: 28px;
+  padding: 0 7px 0 10px;
+  border-radius: var(--radius-pill);
+  corner-shape: round;
+  background: color-mix(in srgb, var(--accent-soft) 60%, var(--surface));
+  border: 1px solid var(--accent-border);
   font-size: 12px;
-  font-weight: 600;
+  color: var(--text);
+  min-width: 0;
+}
+
+.skill-context-card.is-error {
+  border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+}
+
+.skill-context-icon {
   color: var(--accent);
+  flex-shrink: 0;
+}
+
+.skill-context-badge {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.skill-context-sep {
+  display: none;
 }
 
 .skill-context-title {
-  font-size: 13.5px;
-  font-weight: 600;
-  color: var(--text);
-  overflow-wrap: anywhere;
-}
-
-.skill-context-meta {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  font-size: 12px;
-  color: var(--muted);
-  line-height: 1.4;
-}
-
-.skill-context-meta.error-text {
-  color: var(--danger);
-}
-
-.skill-context-card .text-button {
-  flex-shrink: 0;
   font-size: 12.5px;
+  font-weight: 520;
+  color: var(--accent);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.skill-context-score {
+  flex-shrink: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent);
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+.skill-context-error {
+  flex-shrink: 0;
+  font-size: 11.5px;
+  color: var(--danger);
 }
 
 .message {
@@ -2315,7 +2442,7 @@ dialog > header h2 {
 .user-bubble {
   white-space: pre-wrap;
   background: var(--accent-solid);
-  color: #ffffff;
+  color: var(--button-fg);
   border-radius: var(--radius-lg) var(--radius-lg) var(--radius-xs)
     var(--radius-lg);
   corner-shape: var(--corner-shape);
@@ -2440,9 +2567,9 @@ dialog > header h2 {
   background: var(--surface);
   color: var(--text-secondary);
   transition:
-    color 140ms var(--ease-out),
-    border-color 140ms var(--ease-out),
-    background-color 140ms var(--ease-out);
+    color var(--duration-fast) var(--ease-out),
+    border-color var(--duration-fast) var(--ease-out),
+    background-color var(--duration-fast) var(--ease-out);
 }
 
 .mic:hover:not(:disabled) {
@@ -2455,7 +2582,7 @@ dialog > header h2 {
   padding: 0 14px;
   border-color: var(--system-red);
   background: var(--system-red);
-  color: #fff;
+  color: var(--button-fg);
   animation: mic-breathe 1.4s ease-in-out infinite;
 }
 
@@ -2494,8 +2621,8 @@ dialog > header h2 {
   color: var(--text-secondary);
   opacity: 0.72;
   transition:
-    opacity 140ms var(--ease-out),
-    color 140ms var(--ease-out);
+    opacity var(--duration-fast) var(--ease-out),
+    color var(--duration-fast) var(--ease-out);
 }
 
 .message-actions .icon-button:hover {
@@ -2536,16 +2663,16 @@ dialog > header h2 {
   min-height: 32px;
   padding: 0 11px;
   font-size: 12.5px;
-  font-weight: 550;
+  font-weight: 500;
   color: var(--muted);
   border-radius: var(--radius-pill);
   corner-shape: round;
   border: 1px solid var(--border);
   background: var(--bg);
   transition:
-    color 140ms var(--ease-out),
-    border-color 140ms var(--ease-out),
-    background-color 140ms var(--ease-out);
+    color var(--duration-fast) var(--ease-out),
+    border-color var(--duration-fast) var(--ease-out),
+    background-color var(--duration-fast) var(--ease-out);
 }
 
 .web-switch:hover {
@@ -2572,9 +2699,9 @@ dialog > header h2 {
   border: 1px solid transparent;
   color: var(--text-secondary);
   transition:
-    color 140ms var(--ease-out),
-    border-color 140ms var(--ease-out),
-    background-color 140ms var(--ease-out);
+    color var(--duration-fast) var(--ease-out),
+    border-color var(--duration-fast) var(--ease-out),
+    background-color var(--duration-fast) var(--ease-out);
 }
 
 .composer-plus:hover {
@@ -2806,7 +2933,7 @@ dialog > header h2 {
 
 .citation {
   font-size: 11px;
-  font-weight: 650;
+  font-weight: 600;
   color: var(--accent);
   padding: 1px 5px;
   border-radius: var(--radius-2xs);
@@ -2900,7 +3027,7 @@ dialog > header h2 {
 
 .toast.error {
   background: var(--danger);
-  color: #ffffff;
+  color: var(--button-fg);
   border: 0;
   padding: 12px 22px;
   border-radius: var(--radius-pill);
@@ -2931,7 +3058,7 @@ dialog > header h2 {
 .copy-code {
   font-family: inherit;
   font-size: 12px;
-  font-weight: 550;
+  font-weight: 500;
   color: var(--text-secondary);
   padding: 3px 9px;
   border-radius: var(--radius-xs);
@@ -3057,7 +3184,7 @@ dialog[open] {
   corner-shape: var(--corner-shape);
   color: var(--text);
   text-decoration: none;
-  transition: background-color 140ms ease;
+  transition: background-color var(--duration-fast) ease;
 }
 
 /* Deletion lives in the detail pane: one destructive action, one place. */
@@ -3165,7 +3292,7 @@ dialog[open] {
   color: var(--muted);
   text-align: center;
 }
-@media (max-width: 800px) {
+@media (max-width: 900px) {
   .execution-layout {
     grid-template-columns: 1fr;
   }
@@ -3371,24 +3498,39 @@ dialog[open] {
   border-top-color: var(--accent);
 }
 
+.reply-interruption {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+
+.reply-error {
+  color: var(--danger);
+}
+
+.chat-scroll-overlay {
+  position: relative;
+  flex: 0 0 0;
+}
+
 .scroll-bottom-btn {
-  align-self: center;
-  margin-bottom: 10px;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 14px;
-  border-radius: var(--radius-pill);
+  position: absolute;
+  left: 50%;
+  inset-block-end: 12px;
+  translate: -50% 0;
+  z-index: 8;
+  display: grid;
+  place-items: center;
+  inline-size: 34px;
+  block-size: 34px;
+  padding: 0;
+  border-radius: 50%;
   corner-shape: round;
-  font-size: 12.5px;
-  font-weight: 580;
-  color: var(--text-secondary);
-  background: var(--surface-elevated);
-  backdrop-filter: blur(20px) saturate(160%);
-  -webkit-backdrop-filter: blur(20px) saturate(160%);
+  color: var(--text);
+  background: var(--surface);
   border: 1px solid var(--border);
   box-shadow: var(--shadow-sm);
-  z-index: 8;
 }
 
 .scroll-bottom-btn:hover {
@@ -3652,7 +3794,7 @@ dialog[open] {
   }
   .score {
     font-size: 64px;
-    font-weight: 650;
+    font-weight: 600;
     font-variant-numeric: tabular-nums;
   }
   .score-hero {
@@ -3771,5 +3913,329 @@ dialog[open] {
   .page-slide-enter-from,
   .page-slide-leave-to {
     transform: none;
+  }
+}
+
+/* Public Knowledge LLM Wiki */
+.wiki-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-bottom: var(--space-4);
+}
+.wiki-subtabs {
+  margin-bottom: 0;
+}
+.wiki-admin-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+.wiki-stats-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-bottom: var(--space-4);
+}
+.wiki-stat-chip {
+  font-size: 12.5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--subtle);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+}
+.wiki-layout {
+  display: grid;
+  grid-template-columns: 320px minmax(0, 1fr);
+  gap: var(--space-4);
+  align-items: start;
+}
+.wiki-sidebar,
+.wiki-article,
+.wiki-panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--panel-radius);
+  padding: var(--panel-inset);
+  box-shadow: var(--shadow-xs);
+}
+.wiki-cat-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: var(--space-3);
+}
+.wiki-cat-pill {
+  font-size: 12px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.wiki-cat-pill.active {
+  background: var(--accent-soft, rgba(37, 99, 235, 0.1));
+  color: var(--accent);
+  border-color: var(--accent);
+  font-weight: 600;
+}
+.wiki-index-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 620px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--text) 20%, transparent) transparent;
+  padding-right: 2px;
+}
+.wiki-index-list::-webkit-scrollbar {
+  width: 8px;
+}
+.wiki-index-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+.wiki-index-list::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--text) 16%, transparent);
+  border-radius: var(--radius-pill);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+.wiki-index-list::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--text) 30%, transparent);
+  background-clip: padding-box;
+}
+.wiki-sidebar-controls {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  margin-bottom: var(--space-3);
+}
+.wiki-sidebar-controls small {
+  align-self: flex-end;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.wiki-index-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+.wiki-meta-warn {
+  color: var(--warning);
+  font-weight: 600;
+}
+.wiki-load-more {
+  width: 100%;
+  justify-content: center;
+}
+.wiki-source-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 8px;
+}
+.wiki-source-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.wiki-source-quotes {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  border-left: 2px solid var(--border);
+  list-style: none;
+}
+.wiki-source-quotes li + li {
+  margin-top: 4px;
+}
+.wiki-graph-bar,
+.wiki-logs-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-bottom: var(--space-3);
+}
+.wiki-graph-stage {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 260px;
+  gap: var(--space-3);
+  align-items: start;
+}
+.wiki-graph-inspector {
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.wiki-graph-inspector h3 {
+  margin: 0;
+  font-size: 16px;
+}
+.wiki-index-item {
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: var(--subtle);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  transition:
+    border-color var(--duration-fast) var(--ease-out),
+    background-color var(--duration-fast) var(--ease-out);
+}
+.wiki-index-item:hover {
+  border-color: var(--border-strong);
+}
+.wiki-index-item.active {
+  border-color: var(--accent);
+  background: var(--surface);
+}
+.wiki-index-item strong {
+  font-size: 14px;
+  line-height: 1.4;
+  color: var(--text);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.wiki-index-item small {
+  font-size: 12px;
+  color: var(--text-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.wiki-article-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: var(--space-3);
+  padding-bottom: var(--space-3);
+  margin-bottom: var(--space-3);
+  border-bottom: 1px solid var(--border);
+}
+.wiki-article-header h2 {
+  margin: 4px 0 6px;
+  font-size: 20px;
+}
+.wiki-contradictions {
+  margin-bottom: var(--space-4);
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--warning) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warning) 30%, transparent);
+  font-size: 13.5px;
+}
+.wiki-contradictions ul {
+  margin: 6px 0 0 18px;
+}
+.wiki-link {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  margin: 0 2px;
+  border-radius: var(--radius-2xs);
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 0.92em;
+  font-weight: 500;
+  cursor: pointer;
+  text-decoration: none;
+}
+.wiki-link:hover {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.wiki-meta-section {
+  margin-top: var(--space-4);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border);
+}
+.wiki-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+.wiki-source-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--subtle);
+  font-size: 13px;
+}
+.wiki-lint-banner {
+  margin-bottom: var(--space-4);
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--subtle);
+  border: 1px solid var(--border-strong);
+  font-size: 13.5px;
+}
+.wiki-lint-log-actions {
+  gap: 8px;
+  margin-top: 6px;
+}
+.wiki-lint-modal {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 70vh;
+  overflow-y: auto;
+}
+.wiki-lint-findings {
+  margin: 6px 0 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.wiki-graph-svg {
+  width: 100%;
+  min-height: 440px;
+  background: var(--subtle);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+}
+.wiki-log-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.wiki-log-entry {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--subtle);
+}
+@media (max-width: 900px) {
+  .wiki-layout,
+  .wiki-graph-stage {
+    grid-template-columns: 1fr;
   }
 }

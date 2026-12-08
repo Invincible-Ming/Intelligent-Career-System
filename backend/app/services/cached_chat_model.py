@@ -5,8 +5,15 @@ from contextvars import ContextVar
 
 from langchain_openai import ChatOpenAI
 
+from app.core.config import settings
 from app.core.limits import charge_model_call
-from app.services.model_cache import cache_parameter_error, cached_messages, canonical_tools, has_cache_markers
+from app.services.model_cache import (
+    cache_parameter_error,
+    cached_messages,
+    canonical_tools,
+    has_cache_markers,
+    record_cache_unsupported,
+)
 
 _cache_disabled = ContextVar('provider_cache_disabled', default=False)
 _call_active = ContextVar('provider_cache_call_active', default=None)
@@ -55,7 +62,7 @@ class CachedChatOpenAI(ChatOpenAI):
             payload['tools'] = canonical_tools(payload['tools'])
         if 'messages' in payload and not _cache_disabled.get():
             payload['messages'] = cached_messages(payload['messages'], model=payload['model'],
-                                                   reuse=len(payload['messages']) > 2)
+                                                   reuse=len(payload['messages']) >= 2)
             if has_cache_markers(payload['messages']):
                 _cache_applied.set(True)
         return payload
@@ -67,6 +74,7 @@ class CachedChatOpenAI(ChatOpenAI):
             except Exception as exc:
                 if not can_fallback(exc):
                     raise
+                record_cache_unsupported(getattr(self, 'model_name', '') or settings.BAILIAN_CHAT_MODEL)
                 _fallback_used.set(True)
                 token = _cache_disabled.set(True)
                 try:
@@ -85,6 +93,7 @@ class CachedChatOpenAI(ChatOpenAI):
             except Exception as exc:
                 if emitted or not can_fallback(exc):
                     raise
+                record_cache_unsupported(getattr(self, 'model_name', '') or settings.BAILIAN_CHAT_MODEL)
                 _fallback_used.set(True)
                 token = _cache_disabled.set(True)
                 try:

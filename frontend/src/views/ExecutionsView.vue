@@ -2,6 +2,7 @@
 import { ref, watch, onUnmounted } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { api, qs } from "../lib/api";
+import { canSubscribeEvents, subscribeEvents } from "../lib/events";
 import { date, duration, reportOf, statusName } from "../lib/format";
 import { notify } from "../composables/session";
 import type { Row } from "../lib/types";
@@ -9,6 +10,7 @@ import Icon from "../components/Icon.vue";
 import LargeTitle from "../components/LargeTitle.vue";
 import Report from "../components/Report.vue";
 import SkillAcceptance from "../components/SkillAcceptance.vue";
+import SkillDraftReplay from "../components/SkillDraftReplay.vue";
 import Markdown from "../components/Markdown.vue";
 import WorkspaceFiles from "../components/WorkspaceFiles.vue";
 import ExecutionTrace from "../components/ExecutionTrace.vue";
@@ -21,6 +23,7 @@ const items = ref<Row[]>([]),
 const hasMore = ref(false),
   loading = ref(false),
   detailLoading = ref(false),
+  refreshing = ref(false),
   failed = ref(false);
 const kinds: Record<string, string> = {
   preparation: "一站式准备",
@@ -47,9 +50,9 @@ const stepNames: Record<string, string> = {
   learning_agent: "学习计划",
 };
 const retrying = ref(false);
-function needsPoll(record: Row) {
+function needsUpdates(record: Row) {
   return (
-    ["running", "queued"].includes(record.status) ||
+    ["running", "queued", "active"].includes(record.status) ||
     ["queued", "processing"].includes(record.workspace?.status)
   );
 }
@@ -80,9 +83,57 @@ async function retryJob(jobId: string, safe = false, versionChanged = false) {
 let listVersion = 0,
   detailVersion = 0,
   timer: ReturnType<typeof setTimeout> | undefined;
+let subscription: { id: string; controller: AbortController } | undefined;
+let pendingStatus: Row | undefined;
+let reconnectAt = 0;
 let disposed = false;
 function stopTimer() {
   clearTimeout(timer);
+}
+function stopStream() {
+  subscription?.controller.abort();
+  subscription = undefined;
+  pendingStatus = undefined;
+}
+function schedulePoll() {
+  stopTimer();
+  timer = setTimeout(refreshDetail, 5000);
+}
+function syncUpdates(record: Row, requestedId: string) {
+  if (!needsUpdates(record)) {
+    stopTimer();
+    stopStream();
+    return;
+  }
+  const id = String(record.execution_id || requestedId);
+  if (subscription?.id === id) return;
+  stopStream();
+  if (!canSubscribeEvents() || Date.now() < reconnectAt) {
+    schedulePoll();
+    return;
+  }
+  stopTimer();
+  const stream = { id, controller: new AbortController() };
+  subscription = stream;
+  void subscribeEvents(
+    "/executions/" + encodeURIComponent(id) + "/events",
+    (state: Row) => {
+      if (subscription === stream && state?.execution_id && typeof state.status === "string") {
+        void refreshDetail(state);
+      }
+    },
+    stream.controller.signal,
+  ).catch((error) => {
+    if (subscription === stream && [401, 403, 404].includes(error?.status)) {
+      stopStream();
+      notify(error);
+    }
+  }).finally(() => {
+    if (subscription !== stream) return;
+    subscription = undefined;
+    reconnectAt = Date.now() + 15000;
+    if (detail.value && needsUpdates(detail.value)) schedulePoll();
+  });
 }
 async function removeCurrent() {
   const current = detail.value;
@@ -128,6 +179,9 @@ async function load() {
 }
 async function loadDetail() {
   stopTimer();
+  stopStream();
+  reconnectAt = 0;
+  refreshing.value = false;
   const id = String(route.params.id || ""),
     version = ++detailVersion;
   detail.value = undefined;
@@ -139,32 +193,91 @@ async function loadDetail() {
   try {
     const r = await api("/executions/" + encodeURIComponent(id));
     if (disposed || version !== detailVersion) return;
-    detail.value = r;
-    if (needsPoll(r)) timer = setTimeout(refreshDetail, 5000);
+    showDetail(r, id);
   } catch (e) {
     if (!disposed && version === detailVersion) notify(e);
   } finally {
     if (!disposed && version === detailVersion) detailLoading.value = false;
   }
 }
-// Refresh an active record in place, keeping expanded sections stable.
-async function refreshDetail() {
+function showDetail(record: Row, requestedId: string) {
+  detail.value = record;
+  items.value = items.value.map((item) =>
+    [requestedId, record.execution_id].includes(item.execution_id)
+      ? { ...item, status: record.status, ...(record.progress && { progress: record.progress }) }
+      : item,
+  );
+  syncUpdates(record, requestedId);
+}
+// Serialize push and polling updates so completion cannot fetch the same result twice.
+async function refreshDetail(event?: Row) {
+  if (refreshing.value) {
+    if (event) pendingStatus = event;
+    return;
+  }
   stopTimer();
   const id = String(route.params.id || ""),
-    version = ++detailVersion;
+    current = detail.value;
   if (!id) return;
+  if (!current) return loadDetail();
+  const version = detailVersion;
+  const path = "/executions/" + encodeURIComponent(id);
+  refreshing.value = true;
+  let retry = needsUpdates(current);
   try {
-    const r = await api("/executions/" + encodeURIComponent(id));
+    const update = event ?? await api<Row>(path + "/status");
     if (disposed || version !== detailVersion) return;
-    detail.value = r;
-    items.value = items.value.map((item) =>
-      [id, r.execution_id].includes(item.execution_id)
-        ? { ...item, status: r.status }
-        : item,
-    );
-    if (needsPoll(r)) timer = setTimeout(refreshDetail, 5000);
+    if (!event && pendingStatus) return;
+    const { workspace, latest_attempt, ...status } = update;
+    const next = { ...current, ...status };
+    const completed = status.status === "completed" &&
+      (current.status !== "completed" || current.execution_id !== status.execution_id ||
+       (current.updated_at && status.updated_at && current.updated_at !== status.updated_at));
+    if (completed) {
+      retry = true;
+      const result = await api(path);
+      if (!disposed && version === detailVersion) showDetail(result, id);
+      return;
+    }
+    if (latest_attempt) {
+      next.attempts = [latest_attempt, ...current.attempts.filter(
+        (attempt: Row) => attempt.job_id !== latest_attempt.job_id,
+      )].slice(0, 50);
+      next.attempts_has_more = current.attempts_has_more ||
+        (current.attempts.length === 50 && !current.attempts.some((attempt: Row) => attempt.job_id === latest_attempt.job_id));
+    }
+    if (workspace) {
+      const previous = current.workspace;
+      const filesChanged = workspace.status === "ready" &&
+        (previous?.ready_generation !== workspace.ready_generation ||
+          previous?.generation !== workspace.generation ||
+          ["queued", "processing"].includes(previous?.status));
+      if (!previous || filesChanged) {
+        retry = true;
+        next.workspace = await api("/executions/" + encodeURIComponent(status.execution_id) + "/workspace");
+      } else {
+        next.workspace = { ...previous, ...workspace };
+        if (previous.status === "stale" && workspace.status === "ready") next.workspace.status = "stale";
+      }
+    }
+    if (!disposed && version === detailVersion) showDetail(next, id);
   } catch (e) {
-    if (!disposed && version === detailVersion) notify(e);
+    if (!disposed && version === detailVersion) {
+      notify(e);
+      const failedStatus = (e as { status?: number })?.status;
+      if (retry || (failedStatus && [401, 403, 404].includes(failedStatus))) {
+        stopStream();
+        reconnectAt = Date.now() + 15000;
+      }
+      if (retry && !(failedStatus && [401, 403, 404].includes(failedStatus))) schedulePoll();
+    }
+  } finally {
+    if (!disposed && version === detailVersion) {
+      refreshing.value = false;
+      const buffered = pendingStatus;
+      pendingStatus = undefined;
+      if (buffered) void refreshDetail(buffered);
+    }
   }
 }
 function filter() {
@@ -182,6 +295,7 @@ onUnmounted(() => {
   ++listVersion;
   ++detailVersion;
   stopTimer();
+  stopStream();
 });
 </script>
 <template>
@@ -195,7 +309,7 @@ onUnmounted(() => {
       <template #actions>
         <button
           class="button"
-          :disabled="loading || detailLoading"
+          :disabled="loading || detailLoading || refreshing"
           @click="
             load();
             route.params.id && refreshDetail();
@@ -239,8 +353,8 @@ onUnmounted(() => {
             <small class="muted"
               >{{ date(item.created_at)
               }}<template v-if="item.progress">
-                · {{ item.progress.done }} /
-                {{ item.progress.total }} 题</template
+                · {{ item.progress.done }} / {{ item.progress.total }}
+                {{ item.kind === 'practice' ? '题' : '阶段' }}</template
               ></small
             >
           </RouterLink>
@@ -281,7 +395,7 @@ onUnmounted(() => {
             v-if="detail.progress"
             :value="detail.progress.done"
             :max="detail.progress.total || 1"
-            aria-label="已回答题数"
+            :aria-label="detail.kind === 'practice' ? '已回答题数' : '已完成阶段数'"
           />
           <dl class="execution-meta">
             <dt>执行编号</dt>
@@ -313,6 +427,11 @@ onUnmounted(() => {
           <section v-if="detail.skill_acceptance" class="execution-section">
             <SkillAcceptance :receipt="detail.skill_acceptance" />
             <Markdown v-if="detail.answer" :text="detail.answer" />
+            <SkillDraftReplay
+              v-if="detail.has_skill_draft"
+              :key="detail.execution_id"
+              :execution-id="detail.execution_id"
+            />
           </section>
           <WorkspaceFiles
             v-if="detail.workspace"

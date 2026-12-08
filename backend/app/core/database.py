@@ -103,6 +103,15 @@ async def migrate_task_recovery(connection):
         AND payload IS NOT NULL AND payload <> 'null'::jsonb AND NOT retry_required"""))
 
 
+async def migrate_public_wiki(connection):
+    from sqlalchemy import text
+
+    await connection.execute(text("ALTER TABLE public_wiki_pages ADD COLUMN IF NOT EXISTS needs_rebuild BOOLEAN NOT NULL DEFAULT FALSE"))
+    await connection.execute(text("ALTER TABLE public_wiki_pages ADD COLUMN IF NOT EXISTS paragraph_sources JSONB NOT NULL DEFAULT '[]'::jsonb"))
+    await connection.execute(text("ALTER TABLE public_wiki_pages ADD COLUMN IF NOT EXISTS redirect_slug VARCHAR(128)"))
+    await connection.execute(text("ALTER TABLE public_wiki_ingestions ADD COLUMN IF NOT EXISTS auto_queued BOOLEAN NOT NULL DEFAULT FALSE"))
+
+
 async def sync_table_comments(connection) -> None:
     """将 ORM 模型表/字段及 LangGraph 检查点表的中文注释幂等写入 PostgreSQL。"""
     if connection.dialect.name != "postgresql":
@@ -210,6 +219,7 @@ async def init_database() -> None:
         # HTTP processes and Workers can boot together. Serialize additive DDL across processes.
         await connection.execute(text("SELECT pg_advisory_xact_lock(hashtextextended('career:schema:init', 0))"))
         await connection.run_sync(Base.metadata.create_all)
+        await migrate_public_wiki(connection)
         await connection.execute(text("ALTER TABLE task_workspaces ADD COLUMN IF NOT EXISTS source_hash VARCHAR(64) NOT NULL DEFAULT ''"))
         await connection.execute(text("ALTER TABLE task_workspaces ADD COLUMN IF NOT EXISTS bundle VARCHAR(16) NOT NULL DEFAULT 'core'"))
         await connection.execute(text("ALTER TABLE documents ADD COLUMN IF NOT EXISTS visibility VARCHAR(16) NOT NULL DEFAULT 'private'"))

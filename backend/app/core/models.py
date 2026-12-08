@@ -737,6 +737,19 @@ class Message(Base):
     )
 
 
+class SkillDraft(Base):
+    """A generated skill reply before any acceptance changes."""
+
+    __tablename__ = "skill_drafts"
+    __table_args__ = {"comment": "技能交付验收前的初稿快照"}
+
+    message_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("messages.id", ondelete="CASCADE"), primary_key=True,
+    )
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    finish_reason: Mapped[str] = mapped_column(String(40), nullable=False)
+
+
 class ExecutionSpan(Base):
     """Metadata-only causal spans; no prompts, tool arguments, audio or credentials."""
     __tablename__ = 'execution_spans'
@@ -780,3 +793,71 @@ class CareerPreparation(Base):
     next_check_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True, comment="下次调度巡检推进时间")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), comment="计划创建时间")
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), comment="计划更新时间")
+
+
+class PublicWikiPage(Base):
+    """管理员公开知识库自动编译沉淀的结构化 Wiki 词条层（raw 之上、log 旁路）。"""
+
+    __tablename__ = "public_wiki_pages"
+    __table_args__ = {"comment": "共享知识库自动编译生成的结构化 Markdown Wiki 词条表"}
+    slug: Mapped[str] = mapped_column(String(128), primary_key=True, comment="Wiki 页面短链标识（kebab-case）")
+    title: Mapped[str] = mapped_column(String(200), nullable=False, comment="Wiki 词条标题")
+    category: Mapped[str] = mapped_column(String(80), nullable=False, default="综合综述", server_default="综合综述", index=True, comment="Wiki 分类目录")
+    summary: Mapped[str] = mapped_column(String(600), nullable=False, default="", server_default="", comment="用于 index 目录与快速匹配的摘要")
+    content_md: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="", comment="包含双链 [[slug]] 与来源引用的 Markdown 正文")
+    links: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list, comment="出链目标 Wiki slug 列表 JSON")
+    source_doc_ids: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list, comment="支撑该词条的公开原始文档 ID 列表 JSON")
+    needs_rebuild: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    redirect_slug: Mapped[str | None] = mapped_column(String(128), comment="合并后指向主词条，原正文保留归档")
+    paragraph_sources: Mapped[list[dict]] = mapped_column(JSONB, nullable=False, default=list, server_default="[]")
+    contradictions: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list, comment="不同原始资料间的冲突或待核查说明列表 JSON")
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1", comment="词条编译修订版本号")
+    compiled_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), comment="最近一次编译或修订的管理员 ID")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), comment="词条首次创建时间")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now(), comment="词条最近更新时间")
+
+
+class PublicWikiIngestion(Base):
+    """每份公开知识原始文档对应的 Wiki 增量编译状态与内容指纹。"""
+
+    __tablename__ = "public_wiki_ingestions"
+    __table_args__ = (
+        CheckConstraint("status IN ('pending','processing','compiled','failed','unlinked')", name="ck_wiki_ingestion_status"),
+        {"comment": "公共原始资料到 Wiki 的增量编译追踪表"},
+    )
+    document_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("documents.id", ondelete="CASCADE"), primary_key=True, comment="关联的公开知识文档 ID",
+    )
+    source_hash: Mapped[str] = mapped_column(String(64), nullable=False, default="", server_default="", comment="文档标题与解析文本的 SHA-256 指纹")
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending", server_default="pending", index=True, comment="编译状态：pending/processing/compiled/failed/unlinked")
+    auto_queued: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="累计编译尝试次数")
+    affected_slugs: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list, comment="本次编译创建或更新的 Wiki slug 列表 JSON")
+    error_message: Mapped[str | None] = mapped_column(String(500), comment="编译失败时的摘要错误信息")
+    compiled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), comment="最近一次成功编译时间")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now(), comment="入库记录更新时间")
+
+
+class PublicWikiCompileControl(Base):
+    """Shared compilation progress and leases, with a separate manual/automatic slot."""
+
+    __tablename__ = "public_wiki_compile_control"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    batch: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    lease_token: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    lease_document_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+
+
+class PublicWikiLog(Base):
+    """共享知识库 Wiki 的只追加变更日志（对应 Karpathy 架构 log.md）。"""
+
+    __tablename__ = "public_wiki_logs"
+    __table_args__ = {"comment": "共享知识库 Wiki 增量编译与巡检变更日志表"}
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, comment="Wiki 变更日志主键 ID")
+    action: Mapped[str] = mapped_column(String(24), nullable=False, index=True, comment="操作类型：ingest/lint/manual/unlink")
+    summary: Mapped[str] = mapped_column(String(500), nullable=False, comment="变更摘要说明")
+    affected_slugs: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list, comment="受影响的 Wiki slug 列表 JSON")
+    details: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict, comment="结构化变更与巡检明细 JSON")
+    actor_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), comment="触发或执行操作的管理员 ID")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), index=True, comment="日志记录创建时间")

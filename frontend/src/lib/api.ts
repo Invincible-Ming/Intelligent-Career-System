@@ -84,17 +84,11 @@ export async function downloadResource(path: string, name: string) {
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
-export async function stream(
-  path: string,
-  body: unknown,
+export async function consumeSseFrames(
+  r: Response,
   onEvent: (event: any) => void,
-  signal?: AbortSignal,
+  { requireDoneEvent }: { requireDoneEvent: boolean },
 ) {
-  const r = await request(path, {
-    method: "POST",
-    body: JSON.stringify(body),
-    signal,
-  });
   if (!r.body) throw new ApiError("浏览器不支持流式响应");
   const reader = r.body.getReader(),
     decoder = new TextDecoder();
@@ -134,9 +128,24 @@ export async function stream(
       }
       if (buffer.length > 2000000) throw new ApiError("流式数据超过限制");
     }
-    if (!doneEvent) throw new ApiError("连接已中断，已保留收到的回答");
+    if (requireDoneEvent && !doneEvent)
+      throw new ApiError("连接已中断，已保留收到的回答");
   } finally {
     await reader.cancel().catch(() => {});
     reader.releaseLock();
   }
+}
+
+export async function stream(
+  path: string,
+  body: unknown,
+  onEvent: (event: any) => void,
+  signal?: AbortSignal,
+) {
+  const r = await request(path, {
+    method: "POST",
+    body: JSON.stringify(body),
+    signal,
+  });
+  await consumeSseFrames(r, onEvent, { requireDoneEvent: true });
 }

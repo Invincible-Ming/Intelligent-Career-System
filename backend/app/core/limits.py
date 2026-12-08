@@ -145,6 +145,8 @@ def operation_timeout(path):
         return settings.MATCH_TOTAL_TIMEOUT
     if path in (f"{prefix}/interview", f"{prefix}/learning-plan"):
         return settings.PLAN_TOTAL_TIMEOUT
+    if path in (f"{prefix}/knowledge/wiki/compile", f"{prefix}/knowledge/wiki/lint"):
+        return settings.KNOWLEDGE_INDEX_TIMEOUT
     if path.startswith(f"{prefix}/evaluation"):
         return settings.ANALYSIS_TOTAL_TIMEOUT
     return settings.API_TOTAL_TIMEOUT

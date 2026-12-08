@@ -10,6 +10,13 @@ services:
       MCP_SEARCH_PROVIDER: ${MCP_SEARCH_PROVIDER:-bing_html}
       MCP_SEARCH_API_KEY: ${MCP_SEARCH_API_KEY:-}
     read_only: true
+    # 本机代理（Clash/Surge 一类）的 TUN + fake-ip 模式会把 api.bocha.cn 解析到
+    # 198.18.x.x，entrypoint 的公网 IPv4 校验随即拒绝启动。这里固定写死阿里云 LB
+    # 的真实地址，绕过系统 DNS。IP 变更时用 DoH 重新确认：
+    #   curl 'https://dns.alidns.com/resolve?name=api.bocha.cn&type=A'
+    extra_hosts:
+      - "api.bocha.cn:8.147.108.53"
+      - "api.bocha.cn:123.57.128.210"
     cap_drop: [ ALL ]
     # Used only by startup; setpriv removes every capability before serving.
     cap_add: [ NET_ADMIN, SETUID, SETGID, SETPCAP, CHOWN ]

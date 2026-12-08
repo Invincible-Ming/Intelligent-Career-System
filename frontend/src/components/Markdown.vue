@@ -4,18 +4,25 @@ import { renderMarkdown } from "../lib/markdown";
 import type { Source } from "../lib/types";
 import { download } from "../lib/api";
 import { notify } from "../composables/session";
+import CitationHeading from "./CitationHeading.vue";
 import Icon from "./Icon.vue";
 
 const props = defineProps<{
   text: string;
   sources?: Source[];
   streaming?: boolean;
+  wikiLinks?: boolean;
+}>();
+const emit = defineEmits<{
+  "wiki-open": [slug: string];
 }>();
 const selectedId = ref<string>();
 const position = ref({ left: "12px", top: "12px" });
 
 // Throttle only streaming output. Static reports and the final result render immediately.
-const rendered = shallowRef(renderMarkdown(props.text, props.sources));
+const rendered = shallowRef(
+  renderMarkdown(props.text, props.sources, { wikiLinks: props.wikiLinks }),
+);
 const selected = computed(() =>
   rendered.value.citations.find(({ source }) => source.citation_id === selectedId.value),
 );
@@ -24,10 +31,18 @@ const copyTimers = new Set<ReturnType<typeof setTimeout>>();
 function render() {
   clearTimeout(renderTimer);
   renderTimer = undefined;
-  rendered.value = renderMarkdown(props.text, props.sources);
+  rendered.value = renderMarkdown(props.text, props.sources, {
+    wikiLinks: props.wikiLinks,
+  });
 }
 watch(
-  [() => props.text, () => props.sources, () => props.sources?.length, () => props.streaming],
+  [
+    () => props.text,
+    () => props.sources,
+    () => props.sources?.length,
+    () => props.streaming,
+    () => props.wikiLinks,
+  ],
   () => {
     if (!props.streaming) render();
     else if (renderTimer === undefined) renderTimer = setTimeout(render, 100);
@@ -35,6 +50,13 @@ watch(
 );
 async function handleClick(e: Event) {
   const target = e.target as HTMLElement;
+  const wikiEl = target.closest("[data-wiki-slug]") as HTMLElement | null;
+  if (wikiEl?.dataset.wikiSlug) {
+    e.preventDefault();
+    e.stopPropagation();
+    emit("wiki-open", wikiEl.dataset.wikiSlug);
+    return;
+  }
   const copyBtn = target.closest("[data-copy]") as HTMLElement | null;
   if (copyBtn) {
     const code = copyBtn
@@ -110,8 +132,8 @@ onBeforeUnmount(() => {
     >
       <Icon name="close" :size="15" />
     </button>
-    <strong>[{{ selected.number }}] {{ selected.source.title }}</strong>
-    <small>{{ selected.source.section }}</small>
+    <CitationHeading :source="selected.source" :number="selected.number" />
+    <small v-if="!selected.source.wiki_slug && selected.source.section">{{ selected.source.section }}</small>
     <p>{{ selected.source.excerpt }}</p>
     <a
       v-if="selected.source.url && /^https?:\/\//.test(selected.source.url)"

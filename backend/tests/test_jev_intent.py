@@ -76,17 +76,20 @@ async def test_jev_confidence_and_failure_fallback(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("chat_model", "intent_model", "expected_options"),
+    ("chat_provider", "chat_model", "intent_model", "expected_options"),
     [
-        ("glm-5.3", "", {"reasoning_effort": "low"}),
-        ("qwen3.7-flash", "ZHIPU/GLM-5.3", {"reasoning_effort": "low"}),
-        ("glm-5.3", "qwen3.7-flash", {"enable_thinking": False}),
+        ("bailian", "deepseek-v4.1-flash", "", {"enable_thinking": False}),
+        ("bailian", "qwen3.7-flash", "deepseek-v4.1-flash", {"enable_thinking": False}),
+        ("bailian", "deepseek-v4.1-flash", "qwen3.7-flash", {"enable_thinking": False}),
+        ("mimo", "mimo-v2.6-flash", "", {"enable_thinking": False}),
     ],
 )
 async def test_fallback_uses_options_supported_by_the_intent_model(
-    monkeypatch, provider, chat_model, intent_model, expected_options,
+    monkeypatch, provider, chat_provider, chat_model, intent_model, expected_options,
 ):
-    monkeypatch.setattr(chat_intent.settings, "BAILIAN_CHAT_MODEL", chat_model)
+    monkeypatch.setattr(chat_intent.settings, "CHAT_LLM_PROVIDER", chat_provider)
+    field = "MIMO_CHAT_MODEL" if chat_provider == "mimo" else "BAILIAN_CHAT_MODEL"
+    monkeypatch.setattr(chat_intent.settings, field, chat_model)
     monkeypatch.setattr(chat_intent.settings, "CHAT_INTENT_MODEL", intent_model)
     monkeypatch.setattr(chat_intent, "_jev_intent", AsyncMock(return_value=None))
 

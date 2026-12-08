@@ -12,6 +12,7 @@ import Markdown from "../components/Markdown.vue";
 import AudioWaveform from "../components/AudioWaveform.vue";
 import SpringProgress from "../components/SpringProgress.vue";
 import Modal from "../components/Modal.vue";
+import InterviewRetryComparison from "../components/InterviewRetryComparison.vue";
 const route = useRoute(),
   router = useRouter(),
   id = computed(() => String(route.params.id || "")),
@@ -28,7 +29,11 @@ const route = useRoute(),
   busy = ref(false),
   paused = ref(false),
   finishOpen = ref(false),
-  finishing = ref(false);
+  finishing = ref(false),
+  retryOpen = ref(false),
+  retryQuestion = ref<number>(),
+  retryStarting = ref(false),
+  retryError = ref("");
 const modeKey = computed(() => `jmzs.mode.${session.user?.id}.${id.value}`),
   voice = ref(false),
   preparation = ref("正在准备扬声器…"),
@@ -48,6 +53,11 @@ const live = new LiveCaptions({
   interval: 300,
 });
 const latest = computed(() => practice.value?.turns?.at(-1)),
+  retryChoices = computed(() =>
+    ((practice.value?.turns || []) as Row[])
+      .filter((turn) => Number.isInteger(turn.number) && turn.answer)
+      .sort((a, b) => a.feedback.score - b.feedback.score || a.number - b.number)
+  ),
   stageText = computed(
     () =>
       (
@@ -73,6 +83,8 @@ async function initialize() {
   answer.value = feedbackText.value = error.value = "";
   seconds.value = 0;
   busy.value = paused.value = false;
+  retryOpen.value = retryStarting.value = false;
+  retryError.value = "";
   stage.value = "idle";
   voice.value =
     route.query.mode === "voice" ||
@@ -288,6 +300,34 @@ function pause() {
     stage.value = busy.value ? "reviewing" : "paused";
   } else if (!busy.value) void speakQuestion();
 }
+function chooseRetry() {
+  retryQuestion.value = retryChoices.value[0]?.number;
+  retryError.value = "";
+  retryOpen.value = true;
+}
+async function startRetry(mode: "text" | "voice") {
+  if (!practice.value?.report || !retryQuestion.value || retryStarting.value) return;
+  const view = viewVersion;
+  const key = `jmzs.question-retry.${session.user?.id}.${id.value}.${retryQuestion.value}`;
+  const requestId = sessionStorage.getItem(key) || crypto.randomUUID();
+  sessionStorage.setItem(key, requestId);
+  retryStarting.value = true;
+  retryError.value = "";
+  if (mode === "voice") void speaker.unlock().catch(() => {});
+  try {
+    const retry = await api(`/interview-sessions/${id.value}/retry-question`, "POST", {
+      request_id: requestId,
+      question_number: retryQuestion.value,
+    }, viewRequest?.signal);
+    if (!active || view !== viewVersion) return;
+    const failure = await router.push({ path: `/interview/${retry.id}`, query: { mode } });
+    if (!failure) sessionStorage.removeItem(key);
+  } catch (e) {
+    if (active && view === viewVersion) retryError.value = (e as Error).message;
+  } finally {
+    if (active && view === viewVersion) retryStarting.value = false;
+  }
+}
 async function finish() {
   if (finishing.value) return;
   finishing.value = true;
@@ -314,6 +354,20 @@ watch(
   [id, () => route.query.mode, () => session.user?.id],
   () => void initialize(),
   { immediate: true, flush: "sync" },
+);
+watch(
+  [id, () => voice.value && !paused.value && practice.value?.status === "active" && options.value.tts?.provider === "qwen"],
+  ([sessionId, keepWarm], _, onCleanup) => {
+    if (!keepWarm) return;
+    const request = new AbortController();
+    const timer = setInterval(() => {
+      void api(`/interview-sessions/${sessionId}/voice-keepalive`, "POST", undefined, request.signal).catch(() => {});
+    }, 30_000);
+    onCleanup(() => {
+      clearInterval(timer);
+      request.abort();
+    });
+  },
 );
 onBeforeUnmount(() => {
   active = false;
@@ -344,7 +398,7 @@ onBeforeUnmount(() => {
     <template v-else
       ><header class="interview-heading">
         <span class="eyebrow">{{
-          voice ? "实时语音模拟面试" : "结构化文字模拟面试"
+          practice.retry ? "面试弱项复练" : voice ? "实时语音模拟面试" : "结构化文字模拟面试"
         }}</span>
         <h1>{{ practice.title }}</h1>
         <div class="row spread">
@@ -375,7 +429,7 @@ onBeforeUnmount(() => {
           </div>
           <div class="grow">
             <span class="eyebrow"
-              >AI 面试官 · 第 {{ practice.question.number }} 题</span
+              >AI 面试官 · 第 {{ practice.retry?.question_number ?? practice.question.number }} 题</span
             >
             <h2>{{ practice.question.text }}</h2>
           </div>
@@ -475,7 +529,7 @@ onBeforeUnmount(() => {
         <h3>本题点评反馈</h3>
         <Markdown :text="feedbackText" :streaming="busy" />
       </section>
-      <section v-else-if="latest" class="feedback">
+      <section v-else-if="latest && !practice.retry" class="feedback">
         <div class="feedback-heading">
           <div class="mini-score big">
             {{ latest.feedback.score }}<small>/ 100</small>
@@ -523,7 +577,18 @@ onBeforeUnmount(() => {
         <h3>高分参考表达</h3>
         <Markdown :text="latest.feedback.example_answer" />
       </section>
-      <section v-if="practice.report" class="setup-card">
+      <InterviewRetryComparison
+        v-if="practice.retry_comparison"
+        :question="practice.retry_comparison.question"
+        :before="practice.retry_comparison.before_answer"
+        :after="practice.retry_comparison.after_answer"
+        :points="practice.retry_comparison.points"
+      />
+      <div v-if="practice.report && practice.retry" class="row end mt-lg">
+        <p v-if="!practice.retry_comparison" class="muted">本次复练尚未提交回答。</p>
+        <RouterLink class="button" :to="'/interview/' + practice.retry.session_id">返回原场面试报告</RouterLink>
+      </div>
+      <section v-else-if="practice.report" class="setup-card">
         <span class="eyebrow">本次面试总结报告</span>
         <div class="score-hero">
           <span class="score">{{ practice.report.score ?? "—" }}</span>
@@ -553,6 +618,9 @@ onBeforeUnmount(() => {
           />
         </details>
         <div class="row end wrap mt-lg">
+          <button v-if="retryChoices.length" class="primary" type="button" @click="chooseRetry">
+            针对弱项继续练
+          </button>
           <RouterLink
             class="button"
             :to="{
@@ -562,12 +630,37 @@ onBeforeUnmount(() => {
           >
             去对话复盘本次面试
           </RouterLink>
-          <button class="primary" @click="router.push('/career/interview')">
+          <button class="button" @click="router.push('/career/interview')">
             开始下一场面试
           </button>
         </div>
       </section></template
     >
+    <Modal
+      :open="retryOpen"
+      title="针对弱项继续练"
+      @close="!retryStarting && (retryOpen = false)"
+    >
+      <fieldset class="retry-choices" :disabled="retryStarting">
+        <legend>选择一道题重答</legend>
+        <label v-for="turn in retryChoices" :key="turn.number" class="retry-choice">
+          <input v-model="retryQuestion" type="radio" name="retry-question" :value="turn.number" />
+          <span>
+            <small class="muted">第 {{ turn.number }} 题 · 上次 {{ turn.feedback.score }} 分</small>
+            <span>{{ turn.question }}</span>
+          </span>
+        </label>
+      </fieldset>
+      <p v-if="retryError" class="error" role="alert">{{ retryError }}</p>
+      <div class="row end wrap modal-actions">
+        <button type="button" class="button" :disabled="retryStarting || !retryQuestion" @click="startRetry('text')">
+          文字复练
+        </button>
+        <button type="button" class="primary" :disabled="retryStarting || !retryQuestion" @click="startRetry('voice')">
+          语音复练
+        </button>
+      </div>
+    </Modal>
     <Modal
       :open="finishOpen"
       title="提前结束模拟面试"
@@ -585,3 +678,30 @@ onBeforeUnmount(() => {
     </Modal>
   </section>
 </template>
+
+<style scoped>
+.retry-choices {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.5rem;
+  max-height: 50vh;
+  overflow: auto;
+}
+
+.retry-choice {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.65rem;
+  padding: 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  cursor: pointer;
+}
+
+.retry-choice span,
+.retry-choice small {
+  display: block;
+}
+</style>

@@ -10,6 +10,7 @@ from sqlalchemy import func, select, text
 from app.core.models import CareerPreparation, Document, MobileJob, User
 from app.services.execution_manifest import fingerprint
 from app.services.mobile_job_store import MobileJobStore
+from app.services.task_events import publish_preparation_event, publish_worker_wakeup
 from app.services.task_store import TaskStore
 
 LABELS = {'match': '岗位匹配', 'interview': '面试题库', 'learning': '学习计划'}
@@ -65,7 +66,10 @@ class PreparationStore(MobileJobStore):
                                     brief=brief, stages=stages)
             s.add(row)
             await s.flush()
-            return public_plan(row)
+            plan = public_plan(row)
+        await publish_preparation_event(owner, identifier, plan)
+        await publish_worker_wakeup()
+        return plan
 
     async def read(self, owner, identifier):
         async with self.transaction() as s:
@@ -93,7 +97,9 @@ class PreparationStore(MobileJobStore):
                     step['status'] = state['status']
             row.stages = stages
             row.status, row.message = 'cancelled', '已停止后续阶段；已产生用量仍按现有收据结算'
-            return public_plan(row)
+            plan = public_plan(row)
+        await publish_preparation_event(owner, identifier, plan)
+        return plan
 
     async def _owned(self, s, owner, identifier):
         row = await s.scalar(select(CareerPreparation).where(CareerPreparation.id == identifier,
@@ -170,7 +176,10 @@ class PreparationStore(MobileJobStore):
                 raise HTTPException(409, '当前阶段状态已变化，请刷新进度后再确认')
             row.stages, row.status, row.message = stages, 'running', '已确认继续，等待后台阶段更新'
             row.next_check_at = func.clock_timestamp()
-            return public_plan(row)
+            plan = public_plan(row)
+        await publish_preparation_event(owner, identifier, plan)
+        await publish_worker_wakeup()
+        return plan
 
     async def advance_batch(self, *, limit=8):
         """Drain a bounded batch; repeated workers still use SKIP LOCKED."""
@@ -184,6 +193,7 @@ class PreparationStore(MobileJobStore):
     async def advance_once(self):
         # A short row lock serializes coordinators. Child submission is separately
         # committed and idempotent: a crash before saving this parent safely rejoins it.
+        notify_target = None
         async with self.transaction() as s:
             row = await s.scalar(select(CareerPreparation).where(CareerPreparation.status.in_(ACTIVE),
                 CareerPreparation.next_check_at <= func.clock_timestamp()).order_by(
@@ -193,42 +203,50 @@ class PreparationStore(MobileJobStore):
             user = await s.get(User, row.owner_id)
             if user is None or not user.is_active:
                 row.status, row.message = 'cancelled', '账户不可用，已停止安排后续阶段'
-                return True
-            stages = [dict(step) for step in row.stages]
-            step = next((step for step in stages if step['status'] != 'completed'), None)
-            if step is None:
-                row.status, row.message = 'needs_input', '阶段已交付，请按本次目标核对并确认完成'
-                row.next_check_at = func.clock_timestamp() + timedelta(seconds=60)
-                return True
-            job = await self._stage_job(s, row.owner_id, step)
-            if job is None:
-                if row.status == 'needs_input':
-                    row.next_check_at = func.clock_timestamp() + timedelta(seconds=60)
-                    return True
-                if step['kind'] == 'match':
-                    payload = row.payload['match']
-                else:
-                    payload = {'match_run_id': stages[0]['run_id'], 'task_brief': row.brief,
-                        **({key: row.payload[key] for key in ('difficulty', 'question_count')} if step['kind'] == 'interview'
-                           else {key: row.payload[key] for key in ('available_weeks', 'hours_per_week')})}
-                try:
-                    result = await self.children.enqueue(row.owner_id, uuid.UUID(step['job_id']), step['kind'], payload)
-                except HTTPException as exc:
-                    row.status = 'queued' if exc.status_code == 429 else 'needs_input'
-                    row.message = '等待后台容量' if exc.status_code == 429 else '阶段材料或状态需要确认，请查看任务后继续'
-                    row.next_check_at = func.clock_timestamp() + timedelta(seconds=5 if exc.status_code == 429 else 15)
-                    return True
-                step.update(status=result['status'], run_id=result['run_id'])
-                row.status, row.message = 'running', '已安排' + LABELS[step['kind']]
+                notify_target = (row.owner_id, row.id, public_plan(row))
             else:
-                step.update(status=job.status, run_id=job.run_id, failure_code=job.failure_code, retry_required=job.retry_required)
-                row.status = 'needs_input' if job.status in ('paused', 'failed') else 'cancelled' if job.status == 'cancelled' else 'running'
-                row.message = '需要确认当前阶段后继续' if row.status == 'needs_input' else '正在进行' + LABELS[step['kind']]
-            if all(step['status'] == 'completed' for step in stages):
-                row.status, row.message = 'needs_input', '阶段已交付，请按本次目标核对并确认完成'
-            row.stages = stages
-            row.next_check_at = func.clock_timestamp() + timedelta(seconds=15 if row.status == 'needs_input' else 2)
-            return True
+                stages = [dict(step) for step in row.stages]
+                step = next((step for step in stages if step['status'] != 'completed'), None)
+                if step is None:
+                    row.status, row.message = 'needs_input', '阶段已交付，请按本次目标核对并确认完成'
+                    row.next_check_at = func.clock_timestamp() + timedelta(seconds=60)
+                    notify_target = (row.owner_id, row.id, public_plan(row))
+                else:
+                    job = await self._stage_job(s, row.owner_id, step)
+                    if job is None:
+                        if row.status == 'needs_input':
+                            row.next_check_at = func.clock_timestamp() + timedelta(seconds=60)
+                            return True
+                        if step['kind'] == 'match':
+                            payload = row.payload['match']
+                        else:
+                            payload = {'match_run_id': stages[0]['run_id'], 'task_brief': row.brief,
+                                **({key: row.payload[key] for key in ('difficulty', 'question_count')} if step['kind'] == 'interview'
+                                   else {key: row.payload[key] for key in ('available_weeks', 'hours_per_week')})}
+                        try:
+                            result = await self.children.enqueue(row.owner_id, uuid.UUID(step['job_id']), step['kind'], payload)
+                        except HTTPException as exc:
+                            row.status = 'queued' if exc.status_code == 429 else 'needs_input'
+                            row.message = '等待后台容量' if exc.status_code == 429 else '阶段材料或状态需要确认，请查看任务后继续'
+                            row.next_check_at = func.clock_timestamp() + timedelta(seconds=5 if exc.status_code == 429 else 15)
+                            notify_target = (row.owner_id, row.id, public_plan(row))
+                            result = None
+                        if result is not None:
+                            step.update(status=result['status'], run_id=result['run_id'])
+                            row.status, row.message = 'running', '已安排' + LABELS[step['kind']]
+                    else:
+                        step.update(status=job.status, run_id=job.run_id, failure_code=job.failure_code, retry_required=job.retry_required)
+                        row.status = 'needs_input' if job.status in ('paused', 'failed') else 'cancelled' if job.status == 'cancelled' else 'running'
+                        row.message = '需要确认当前阶段后继续' if row.status == 'needs_input' else '正在进行' + LABELS[step['kind']]
+                    if notify_target is None:
+                        if all(step['status'] == 'completed' for step in stages):
+                            row.status, row.message = 'needs_input', '阶段已交付，请按本次目标核对并确认完成'
+                        row.stages = stages
+                        row.next_check_at = func.clock_timestamp() + timedelta(seconds=15 if row.status == 'needs_input' else 2)
+                        notify_target = (row.owner_id, row.id, public_plan(row))
+        if notify_target is not None:
+            await publish_preparation_event(*notify_target)
+        return True
 
 
 preparation_store = PreparationStore()

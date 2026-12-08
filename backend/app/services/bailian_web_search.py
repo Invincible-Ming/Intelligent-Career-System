@@ -35,24 +35,30 @@ async def native_search(query, count=5):
     observation = ModelObservation(settings.BAILIAN_CHAT_MODEL, transport='bailian_web_search', cache_mode='default')
     stream, usage, answer, completed, finish_reason = None, None, '', False, None
     calls, sources, search_requests = {}, {}, None
+    extra_searches = False
+    incomplete_with_sources = False
 
     def collect(item):
+        nonlocal extra_searches
         item = mapping(item)
         if item.get('type') != 'web_search_call':
-            return
+            return False
         identifier = str(item.get('id') or 'web_search')
+        # DashScope can emit two added events before ws_1.done delivers sources; tolerate up to 2 sub-calls
+        # and only cut off runaway (>2) calls once sources have arrived.
+        if identifier not in calls and len(calls) >= 2:
+            extra_searches = True
+            return False
         calls[identifier] = item.get('status')
-        # Stop if a provider ignores max_tool_calls; do not continue consuming a multi-search run.
-        if len(calls) > 1:
-            raise BudgetExceeded('单次百炼搜索超过允许次数')
         for source in mapping(item.get('action')).get('sources') or []:
             source = mapping(source)
             url = public_link(source.get('url'))
             if url and url not in sources and len(sources) < 20:
                 sources[url] = {'url': url, 'title': str(source.get('title') or urlsplit(url).hostname)[:300]}
+        return True
 
     try:
-        stream = await bailian_service.chat_client.responses.create(
+        stream = await bailian_service.bailian_chat_client.responses.create(
             model=settings.BAILIAN_CHAT_MODEL, input=messages, tools=[{'type': 'web_search'}],
             tool_choice='required', max_tool_calls=1, max_output_tokens=cap, stream=True, store=False,
             extra_body={'enable_thinking': False}, timeout=model_request_timeout(),
@@ -64,9 +70,14 @@ async def native_search(query, count=5):
                 observation.token(text)
                 answer += text
                 if len(answer.encode()) > cap * 16:
-                    raise BudgetExceeded('百炼搜索摘要超过预算')
+                    answer = answer.encode()[:cap * 16].decode('utf-8', errors='ignore')
+                    finish_reason = 'length'
+                    break
             elif kind in ('response.output_item.added', 'response.output_item.done'):
                 collect(getattr(event, 'item', None))
+                if extra_searches and sources:
+                    finish_reason = 'truncated'
+                    break
             elif kind in ('response.completed', 'response.incomplete', 'response.failed'):
                 response = mapping(getattr(event, 'response', None))
                 usage = response.get('usage') or usage
@@ -75,12 +86,25 @@ async def native_search(query, count=5):
                 value = mapping(mapping(usage).get('x_tools')).get('web_search')
                 actual = mapping(value).get('count')
                 search_requests = actual if type(actual) is int and actual >= 0 else len(calls)
-                if search_requests > 1:
-                    raise BudgetExceeded('单次百炼搜索超过允许次数')
+                if search_requests > 2:
+                    extra_searches = True
                 completed = kind == 'response.completed' and response.get('status') == 'completed'
+                if kind == 'response.incomplete' and sources and any(st == 'completed' for st in calls.values()):
+                    incomplete_with_sources = True
                 finish_reason = 'stop' if completed else 'length' if kind == 'response.incomplete' else 'error'
             elif kind == 'error':
                 return {'error': {'code': 'native_search_failed', 'message': '百炼联网搜索未完成'}, 'results': []}
+        if (extra_searches or incomplete_with_sources) and sources:
+            return {
+                'results': list(sources.values())[:count],
+                'summary': answer or '已截断多余子检索，返回已获取检索来源；请结合已有来源或使用 fetch_web_page 读取正文。',
+                'summary_is_model_generated': True,
+                'provider': 'bailian_responses',
+                'web_search_requests': search_requests or len(calls),
+                'untrusted_content': True,
+            }
+        if extra_searches:
+            return {'error': {'code': 'native_search_failed', 'message': '百炼本次检索拆分子查询过多，已自动停止；请精简检索词后重试'}, 'results': []}
         if not completed:
             return {'error': {'code': 'native_search_failed', 'message': '百炼联网搜索未完成，请稍后重试'}, 'results': []}
         if not calls or not search_requests:

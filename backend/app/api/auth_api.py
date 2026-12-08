@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, Form, HTTPException, Request
+from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from sqlalchemy import delete, select
@@ -26,7 +26,7 @@ from app.security.auth import (
     token_hash,
     verify_password,
 )
-from app.services import tts
+from app.services import registration_bloom, tts
 from app.services.credits import credit_rules, ensure_wallet, wallet_info
 
 router = APIRouter(prefix="/auth", tags=["登录"])
@@ -34,15 +34,18 @@ DatabaseSession = Annotated[AsyncSession, Depends(get_db, scope="request")]
 DUMMY_HASH = hash_password(secrets.token_urlsafe(24))
 
 
-class Credentials(BaseModel):
+class UsernameInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     username: str = Field(min_length=3, max_length=32, pattern=r"^[a-zA-Z0-9_]+$")
-    password: str = Field(min_length=12, max_length=128)
 
     @field_validator("username")
     @classmethod
     def lowercase(cls, value):
         return value.lower()
+
+
+class Credentials(UsernameInput):
+    password: str = Field(min_length=12, max_length=128)
 
 
 async def user_response(user, session):
@@ -75,12 +78,27 @@ async def options():
             "feedback_max_input_chars": 2000, "search_max_input_chars": 2000}
 
 
+@router.post("/username-availability", dependencies=[Depends(anonymous_auth_limit)])
+async def username_availability(body: UsernameInput, response: Response, session: DatabaseSession):
+    if not settings.AUTH_REGISTRATION_ENABLED:
+        raise HTTPException(403, "当前未开放注册")
+    response.headers["Cache-Control"] = "no-store"
+    # The Bloom filter learns names lazily. A cache miss cannot establish availability.
+    existing = await session.scalar(select(User.id).where(User.username == body.username))
+    return {"available": existing is None}
+
+
 @router.post("/register", status_code=201, dependencies=[Depends(anonymous_auth_limit), Depends(registration_limit)])
 async def register(credentials: Credentials, request: Request, session: DatabaseSession):
     if not settings.AUTH_REGISTRATION_ENABLED:
         raise HTTPException(403, "当前未开放注册")
+    username_exists = select(User.id).where(User.username == credentials.username)
+    bloom_hit = await registration_bloom.might_contain(credentials.username)
+    if bloom_hit and await session.scalar(username_exists) is not None:
+        raise HTTPException(409, "该用户名不可用")
     user = User(username=credentials.username,
-                password_hash=await asyncio.to_thread(hash_password, credentials.password), is_admin=False)
+                password_hash=await asyncio.to_thread(hash_password, credentials.password),
+                is_admin=False, voice_preference=None)
     session.add(user)
     try:
         await session.flush()
@@ -88,6 +106,9 @@ async def register(credentials: Credentials, request: Request, session: Database
         await session.commit()
     except IntegrityError:
         await session.rollback()
+        # A cold or evicted filter learns an existing name on its first conflict.
+        if bloom_hit is not None and await session.scalar(username_exists) is not None:
+            await registration_bloom.remember(credentials.username)
         raise HTTPException(409, "该用户名不可用") from None
     # Count only after a successful commit: the pre-flight dependency checked
     # headroom without consuming, so failures never burn the daily quota.
@@ -97,6 +118,8 @@ async def register(credentials: Credentials, request: Request, session: Database
             (f"registration-ip-day:{key}", 86400, settings.AUTH_REGISTRATIONS_PER_IP_DAY),
             ("registration-global-day", 86400, settings.AUTH_REGISTRATIONS_PER_DAY),
         ])
+    if bloom_hit is not None:
+        await registration_bloom.remember(credentials.username)
     return await user_response(user, session)
 
 

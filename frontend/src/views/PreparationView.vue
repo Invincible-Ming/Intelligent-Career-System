@@ -2,6 +2,11 @@
 import { ref, computed, watch, onBeforeUnmount } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { api } from "../lib/api";
+import {
+  canSubscribeEvents,
+  subscribeEvents,
+  SseUnavailableError,
+} from "../lib/events";
 import { notify } from "../composables/session";
 import { statusName, date } from "../lib/format";
 import type { Row } from "../lib/types";
@@ -44,13 +49,96 @@ const currentStep = computed(() =>
 let alive = true,
   version = 0,
   timer: ReturnType<typeof setTimeout> | undefined,
-  request: AbortController | undefined;
+  request: AbortController | undefined,
+  streamRequest: AbortController | undefined,
+  streamId = "";
 let actionRequest: AbortController | undefined,
   failures = 0;
 function tracking() {
   return plans.value.some((row) =>
     ["queued", "running", "needs_input"].includes(row.status),
   );
+}
+function schedulePoll() {
+  clearTimeout(timer);
+  if (alive && !streamRequest && tracking() && failures < 3)
+    timer = setTimeout(
+      () => void load(),
+      document.visibilityState === "hidden"
+        ? 30000
+        : failures
+          ? 2500 * failures
+          : 5000,
+    );
+}
+function stopStream() {
+  streamId = "";
+  streamRequest?.abort();
+  streamRequest = undefined;
+}
+function applyPlanEvent(event: Row) {
+  if (!alive || !event?.id) return;
+  failures = 0;
+  plans.value = plans.value.some((r) => r.id === event.id)
+    ? plans.value.map((r) => (r.id === event.id ? event : r))
+    : [event, ...plans.value];
+  if (selected.value?.id === event.id) selected.value = event;
+}
+function syncStream() {
+  if (
+    !alive ||
+    !canSubscribeEvents() ||
+    !selected.value?.id ||
+    !["queued", "running"].includes(selected.value.status)
+  ) {
+    stopStream();
+    return;
+  }
+  const id = String(selected.value.id);
+  if (streamRequest && streamId === id) return;
+  stopStream();
+  clearTimeout(timer);
+  const controller = new AbortController();
+  streamRequest = controller;
+  streamId = id;
+  let streamError: unknown;
+  void (async () => {
+    try {
+      await subscribeEvents(
+        "/preparations/" + encodeURIComponent(id) + "/events",
+        (event) => {
+          if (!alive || controller.signal.aborted || event?.id !== id) return;
+          applyPlanEvent(event);
+          if (!["queued", "running"].includes(event.status)) {
+            if (streamRequest === controller) {
+              streamRequest = undefined;
+              streamId = "";
+            }
+            controller.abort();
+            schedulePoll();
+          }
+        },
+        controller.signal,
+      );
+    } catch (e) {
+      streamError = e;
+    } finally {
+      if (streamRequest === controller) {
+        streamRequest = undefined;
+        streamId = "";
+      }
+      if (
+        alive &&
+        !controller.signal.aborted &&
+        selected.value?.id === id &&
+        ["queued", "running"].includes(selected.value.status)
+      ) {
+        if (streamError && !(streamError instanceof SseUnavailableError))
+          ++failures;
+        schedulePoll();
+      }
+    }
+  })();
 }
 async function load(initial = false) {
   const v = ++version;
@@ -88,15 +176,8 @@ async function load(initial = false) {
   } finally {
     if (alive && v === version) {
       request = undefined;
-      if (tracking() && failures < 3)
-        timer = setTimeout(
-          () => void load(),
-          document.visibilityState === "hidden"
-            ? 30000
-            : failures
-              ? 2500 * failures
-              : 5000,
-        );
+      syncStream();
+      schedulePoll();
     }
   }
 }
@@ -213,11 +294,15 @@ watch(
   },
 );
 watch(
+  () => [selected.value?.id, selected.value?.status],
+  () => syncStream(),
+);
+watch(
   () => route.query.task,
   () => void load(),
 );
 function visible() {
-  if (tracking()) {
+  if (tracking() && !streamRequest) {
     if (document.visibilityState === "visible") void load();
     else {
       clearTimeout(timer);
@@ -230,6 +315,7 @@ onBeforeUnmount(() => {
   alive = false;
   ++version;
   clearTimeout(timer);
+  stopStream();
   request?.abort();
   actionRequest?.abort();
   document.removeEventListener("visibilitychange", visible);

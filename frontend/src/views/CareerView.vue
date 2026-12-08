@@ -884,6 +884,36 @@ resume();
           }"
           @click="closeReport()"
           >检查经历证据</RouterLink
+        ><RouterLink
+          class="button"
+          :to="{
+            path: '/chat',
+            query: { skill: 'learning-sprint-coach', context: selected.run_id },
+          }"
+          @click="closeReport()"
+          >去对话拆解学习冲刺</RouterLink
+        ><RouterLink
+          class="button"
+          :to="{
+            path: '/chat',
+            query: { skill: 'career-strategy-diagnosis', context: selected.run_id },
+          }"
+          @click="closeReport()"
+          >诊断求职策略</RouterLink
+        >
+      </div>
+      <div
+        v-if="selected.task_type === 'learning_plan' && selected.status === 'completed'"
+        class="row wrap match-report-actions"
+      >
+        <RouterLink
+          class="primary"
+          :to="{
+            path: '/chat',
+            query: { skill: 'learning-sprint-coach', context: selected.run_id },
+          }"
+          @click="closeReport()"
+          >去对话开启冲刺教练</RouterLink
         >
       </div></template></Modal
     >

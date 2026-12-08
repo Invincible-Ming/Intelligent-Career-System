@@ -136,7 +136,7 @@
   },
   {
     "case_id": "tailor-resume-supported",
-    "case_sha256": "72cb64daa628c1353099c466c95fd846d61db2b86e5f0df75e2150e0cb1e3e69",
+    "case_sha256": "42025af6c08cf82cf879ad37ee49b1e2fba68a5add2a729d6166884fe9113145",
     "reviewed": false,
     "expected": null,
     "reviewer": "",
@@ -145,7 +145,7 @@
   },
   {
     "case_id": "tailor-resume-unsupported",
-    "case_sha256": "2721983ac84ed10059c4afc2a83ef2800d4a189a8ebaa420839d7a11e2716eb4",
+    "case_sha256": "2b9774014ecd3aedfc09c289a92e83033bd126681f2f9897e37cb3c9738d1506",
     "reviewed": false,
     "expected": null,
     "reviewer": "",
@@ -154,7 +154,7 @@
   },
   {
     "case_id": "tailor-resume-missing",
-    "case_sha256": "94c91bc0fc0c272719eb5859550b6e034dba0fe1df69eb6d76a9c25ac14fc0b2",
+    "case_sha256": "6428c9c4e198558aec29eb4425b5803029b8c5eaaee011a6e53b84a795dfcc72",
     "reviewed": false,
     "expected": null,
     "reviewer": "",
@@ -182,6 +182,87 @@
   {
     "case_id": "technical-fact-check-missing",
     "case_sha256": "152396d37cba5ea773402f0e7a36bd5adfc6ce81ed6c68501ef6ccc6dba68fa1",
+    "reviewed": false,
+    "expected": null,
+    "reviewer": "",
+    "reviewed_at": null,
+    "note": ""
+  },
+  {
+    "case_id": "learning-sprint-coach-supported",
+    "case_sha256": "dd3709a0c7ce502555bf48ad7bc19d4c0854160a5cae4e87c1c88bdd289ed4c1",
+    "reviewed": false,
+    "expected": null,
+    "reviewer": "",
+    "reviewed_at": null,
+    "note": ""
+  },
+  {
+    "case_id": "learning-sprint-coach-unsupported",
+    "case_sha256": "ba90a0fdd3689a4d3a2c957a39bde1a29eb8ab8d49c5bf1f144db42cda3e5b92",
+    "reviewed": false,
+    "expected": null,
+    "reviewer": "",
+    "reviewed_at": null,
+    "note": ""
+  },
+  {
+    "case_id": "learning-sprint-coach-missing",
+    "case_sha256": "f369e48fee0b65ce4fcf2220df769444ee6881e5e96a1abeffcfd2d11ef83394",
+    "reviewed": false,
+    "expected": null,
+    "reviewer": "",
+    "reviewed_at": null,
+    "note": ""
+  },
+  {
+    "case_id": "system-design-drill-supported",
+    "case_sha256": "9c0e3803d37d835c16e6a7c42715d02d808b8f77f369766ca565e249777a09ba",
+    "reviewed": false,
+    "expected": null,
+    "reviewer": "",
+    "reviewed_at": null,
+    "note": ""
+  },
+  {
+    "case_id": "system-design-drill-unsupported",
+    "case_sha256": "00df471951c2735f5bfb325420434b520b20babb7527fa91cc8e8222daaf7e42",
+    "reviewed": false,
+    "expected": null,
+    "reviewer": "",
+    "reviewed_at": null,
+    "note": ""
+  },
+  {
+    "case_id": "system-design-drill-missing",
+    "case_sha256": "2b02b43e64dc9399e8c550855ff2e7bfa7cf964d4cc4b76adc431b2de9cde120",
+    "reviewed": false,
+    "expected": null,
+    "reviewer": "",
+    "reviewed_at": null,
+    "note": ""
+  },
+  {
+    "case_id": "career-strategy-diagnosis-supported",
+    "case_sha256": "91fe5730235596176a56f5ebb9c7436a65c8f8484ba32feb0909716dee403d5f",
+    "reviewed": false,
+    "expected": null,
+    "reviewer": "",
+    "reviewed_at": null,
+    "note": ""
+  },
+  {
+    "case_id": "career-strategy-diagnosis-unsupported",
+    "case_sha256": "a60aba8f33b10b6b50f5e4b32f2bd3069c4c89e747585c78c8fd71dc55e7184c",
+    "reviewed": false,
+    "expected": null,
+    "reviewer": "",
+    "reviewed_at": null,
+    "note": ""
+  },
+  {
+    "case_id": "career-strategy-diagnosis-missing",
+    "case_sha256": "f412c958d795d913185ecd740234ecb92b80a62400b3833655e404cd8ef82c91",
     "reviewed": false,
     "expected": null,
     "reviewer": "",

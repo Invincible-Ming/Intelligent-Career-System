@@ -10,6 +10,7 @@ Three modes:
 """
 import argparse
 import base64
+import fcntl
 import json
 import os
 import re
@@ -218,13 +219,27 @@ def speak(model, task, *, sample_rate: int, memorized, default_instruct: str,
 
 
 def serve(args):
-    """Resident mode: one model load, many requests, idle timeout.
-
-    Protocol is deliberately plain: one JSON command line in, NDJSON events out
-    over sendall. No stdout redirection, no makefile wrappers — those broke the
-    connection lifecycle when a client hung up early.
-    """
+    """Load on demand in a dedicated process and exit after genuine inactivity."""
     path = Path(args.serve)
+    lock_fd = os.open(f"{path}.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if path.exists():
+            with socket.socket(socket.AF_UNIX) as probe:
+                probe.settimeout(.2)
+                try:
+                    probe.connect(str(path))
+                except ConnectionRefusedError:
+                    path.unlink(missing_ok=True)
+                else:
+                    raise RuntimeError("TTS socket is already occupied")
+        _serve_loaded(args, path)
+    finally:
+        os.close(lock_fd)
+
+
+def _serve_loaded(args, path):
+    model, sample_rate, load_seconds = load_shared(args)
     # os._exit skips finally blocks, so the socket must be removed here or a
     # stale file would make clients think the worker is still alive.
     def _stop(*_):
@@ -237,20 +252,19 @@ def serve(args):
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    try:
-        path.unlink()
-    except OSError:
-        pass
     listener.bind(str(path))
     os.chmod(str(path), 0o600)
     listener.listen(8)
-    listener.settimeout(args.idle)
 
-    model, sample_rate, load_seconds = load_shared(args)
     print(json.dumps({"type": "ready", "model": str(args.model), "sample_rate": sample_rate,
                       "load_seconds": round(load_seconds, 3)}), flush=True)
+    deadline = time.monotonic() + args.idle
     try:
         while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            listener.settimeout(remaining)
             try:
                 conn, _ = listener.accept()
             except TimeoutError:
@@ -258,7 +272,8 @@ def serve(args):
             except OSError:
                 break
             try:
-                handle(conn, model, sample_rate, load_seconds, args)
+                if handle(conn, model, sample_rate, load_seconds, args):
+                    deadline = time.monotonic() + args.idle
             except Exception:
                 pass  # a broken client must not take the worker down
             finally:
@@ -290,10 +305,10 @@ def handle(conn, model, sample_rate, load_seconds, args):
         conn.sendall(b'{"type":"error","message":"bad_request"}\n')
         return
 
-    if command.get("cmd") == "status":
+    if command.get("cmd") in ("status", "keepalive"):
         conn.sendall(json.dumps({"ok": True, "ready": True,
                                  "sample_rate": sample_rate}).encode() + b"\n")
-        return
+        return command["cmd"] == "keepalive"
 
     text = str(command.get("text") or "").strip()
     voice = str(command.get("voice") or "").strip()
@@ -323,6 +338,7 @@ def handle(conn, model, sample_rate, load_seconds, args):
                              "samples": samples, "chunks": chunks,
                              "generate_seconds": round(time.perf_counter() - started, 3),
                              "load_seconds": round(load_seconds, 3)}).encode() + b"\n")
+    return True
 
 
 def main():

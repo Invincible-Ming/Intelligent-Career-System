@@ -35,6 +35,18 @@ from app.evaluation.scope import (
     prepare_evaluation_scope,
     validate_scope_access,
 )
+from app.evaluation.wiki_comparison import (
+    BenchmarkError,
+    PassageMatch,
+    answer,
+    comparison_metrics,
+    raw_context,
+    score_citations,
+    wiki_context,
+    wiki_digest,
+)
+from app.services.bailian import bailian_service
+from app.services.chat_prefetch import needs_wiki_evidence
 from app.services.credits import InsufficientCredits
 from app.services.execution_manifest import fingerprint
 
@@ -175,7 +187,12 @@ class EvaluationRunner:
             self.experiment_config.experiment_name,
         )
         evaluation_llm.validate_configuration()
-        ragas_metrics.ensure_available()
+        is_wiki = self.experiment_config.design == 'wiki_ablation'
+        if self.experiment_config.citation_comparison:
+            # Validate the answer provider without issuing a model request.
+            _ = bailian_service.chat_client
+        else:
+            ragas_metrics.ensure_available()
 
         # All variants use the same owner-bound ready-document snapshot.
         if self.scope is None:
@@ -193,6 +210,10 @@ class EvaluationRunner:
             raise EvaluationSnapshotChanged('评测题库在准备后已变化，请重新创建实验')
         self.reproducibility = build_snapshot(self.experiment_config, self.test_dataset, self.scope,
             self.dataset_sha256, await local_model_artifacts())
+        if is_wiki:
+            self.reproducibility['wiki_catalog_sha256'] = await wiki_digest(self.scope)
+            self.reproducibility['fingerprint'] = fingerprint({key: value for key, value in self.reproducibility.items()
+                if key != 'fingerprint'})
         if self.checkpoint_path is not None:
             # A retry must match the original corpus, selected cases, models,
             # implementation and settings before any paid request is made.
@@ -215,25 +236,20 @@ class EvaluationRunner:
             *self.experiment_config.variants,
         ]
 
-        for config in all_configs:
-            logger.info(
-                "开始评测配置：%s",
-                config.name,
-            )
-
-            config_result = await self._evaluate_config(config)
-            self.config_results[config.name] = config_result
-
-            logger.info(
-                "配置 %s 评测完成：%d 成功，%d 失败，耗时 %.2f 秒",
-                config.name,
-                config_result.success_count,
-                config_result.failure_count,
-                config_result.duration,
-            )
+        if self.experiment_config.citation_comparison:
+            await self._evaluate_citation_configs(all_configs)
+        else:
+            for config in all_configs:
+                logger.info("开始评测配置：%s", config.name)
+                config_result = await self._evaluate_config(config)
+                self.config_results[config.name] = config_result
+                logger.info("配置 %s 评测完成：%d 成功，%d 失败，耗时 %.2f 秒", config.name,
+                            config_result.success_count, config_result.failure_count, config_result.duration)
 
         # 生成报告
         self._assert_run_snapshot()
+        if is_wiki and self.reproducibility['wiki_catalog_sha256'] != await wiki_digest(self.scope):
+            raise EvaluationSnapshotChanged('Wiki 在评测期间已更新，请重新创建实验')
         after = await local_model_artifacts()
         if artifact_drift(self.reproducibility['local_artifacts'], after):
             raise EvaluationSnapshotChanged('本地模型清单摘要在评测期间发生变化，请重新创建实验')
@@ -248,6 +264,134 @@ class EvaluationRunner:
         )
 
         return report_data
+
+    async def _evaluate_citation_configs(self, configs):
+        """Pair the two arms on the same original retrieval, alternating model-call order."""
+        source_ids = {row['file_sha256']: row['id'] for row in self.scope.corpus_documents}
+        semaphore = asyncio.Semaphore(self.experiment_config.max_concurrency)
+        raw_slot = asyncio.Lock()
+        progress_slot = asyncio.Lock()
+        total = self.test_dataset.size * 2
+        started = time.time()
+
+        async def paired(index, case):
+            async with semaphore:
+                await validate_scope_access(self.scope)
+                self._assert_run_snapshot()
+                expected = PassageMatch.from_case(case, source_ids)
+                results = await self._citation_case(configs, case, expected, raw_slot, reverse=bool(index % 2))
+                await validate_scope_access(self.scope)
+                async with progress_slot:
+                    self.finished_cases += len(results)
+                    if self.on_progress:
+                        await self.on_progress(self.finished_cases, total)
+                return results
+
+        tasks = [asyncio.create_task(paired(index, case)) for index, case in enumerate(self.test_dataset.test_cases)]
+        try:
+            pairs = await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        for config, rows in zip(configs, zip(*pairs, strict=True), strict=True):
+            result = ConfigResult(config)
+            result.start_time, result.end_time = started, time.time()
+            result.results = list(rows)
+            result.success_count = sum(row['status'] == 'success' for row in rows)
+            result.failure_count = len(rows) - result.success_count
+            self.config_results[config.name] = result
+
+    async def _citation_case(self, configs, case, expected, raw_slot, *, reverse):
+        steps = [self.checkpoint.case(config.model_dump(mode='json'), case.model_dump(mode='json'))
+                 if self.checkpoint else None for config in configs]
+        finished = [step.get('result') if step is not None else None for step in steps]
+        answers = [step.get('wiki_answer') if step is not None else None for step in steps]
+        todo = [i for i in (range(1, -1, -1) if reverse else range(2)) if finished[i] is None]
+        if not todo:
+            return finished
+        compare_topk = self.experiment_config.design == 'topk_ablation'
+        pool_config = configs[1] if compare_topk else configs[0]
+        timeout = self.experiment_config.timeout_seconds
+        budget = invocation_budget.set(InvocationBudget(time.monotonic() + timeout, max_calls=10,
+            model_timeout=settings.EVALUATION_LLM_REQUEST_TIMEOUT))
+        errors = {}
+        try:
+            async with asyncio.timeout(timeout):
+                if any(answers[i] is None for i in todo):
+                    async with raw_slot:
+                        started = time.perf_counter()
+                        original = await raw_context(rag_executor, self.scope, pool_config, case)
+                        raw_seconds = time.perf_counter() - started
+                    for i in todo:
+                        if answers[i] is not None:
+                            continue
+                        try:
+                            started = time.perf_counter()
+                            include_wiki = i == 1 and not compare_topk and needs_wiki_evidence(
+                                case.query, original, limit=configs[i].search.top_k)
+                            wiki = []
+                            if include_wiki:
+                                async with raw_slot:
+                                    started = time.perf_counter()
+                                    wiki = await wiki_context(self.scope, case.query, original)
+                            wiki_seconds = time.perf_counter() - started if include_wiki else 0.0
+                            rows = original[:configs[i].search.top_k] if compare_topk else original
+                            answers[i] = await answer(case, rows, wiki, raw_seconds, wiki_seconds, expected,
+                                stream_limit=None, use_tool_envelope=False, max_references=configs[i].search.top_k)
+                            if steps[i] is not None:
+                                steps[i].save('wiki_answer', answers[i])
+                        except (BudgetExceeded, InsufficientCredits):
+                            raise
+                        except Exception as exc:
+                            errors[i] = self._wiki_error(exc)
+                pending = [i for i in todo if answers[i] is not None]
+                if pending:
+                    order = (1, 0) if reverse else (0, 1)
+                    judgments = await score_citations(*(answers[i] if i in pending else None for i in order))
+                    for i, decisions in zip(order, judgments, strict=True):
+                        if i not in pending:
+                            continue
+                        item = answers[i]
+                        finished[i] = self._wiki_result(case, item, decisions)
+                        if steps[i] is not None:
+                            steps[i].save('result', finished[i])
+        except (BudgetExceeded, InsufficientCredits):
+            raise
+        except Exception as exc:
+            for i in todo:
+                if finished[i] is None:
+                    errors.setdefault(i, self._wiki_error(exc))
+        finally:
+            invocation_budget.reset(budget)
+        for i, error in errors.items():
+            finished[i] = {**self._wiki_result(case, answers[i], None), 'status': 'error', 'error': error}
+        return finished
+
+    @staticmethod
+    def _wiki_error(exc):
+        if isinstance(exc, BenchmarkError):
+            return {'output_truncated': '回答达到输出长度上限', 'stream_incomplete': '流式回答未完成',
+                'tool_result_budget': '引用超过输出预算', 'judge_citation_ids_mismatch': '裁判返回的引用编号不完整'}.get(
+                    exc.code, '引用对照未完成')
+        if isinstance(exc, TimeoutError):
+            return '本题超时'
+        return type(exc).__name__
+
+    @staticmethod
+    def _wiki_result(case, item, decisions):
+        result = {'status': 'success', 'case_id': case.metadata.get('case_id'), 'query': case.query,
+            'ground_truth': case.ground_truth, 'source_article': case.metadata.get('source_article')}
+        if item is not None:
+            sources = item['sources']
+            result.update(answer=item['answer'], retrieved_count=item['reference_count'],
+                contexts=[row['excerpt'] for row in sources], context_delivery={'sources': sources},
+                wiki_comparison={key: item[key] for key in ('ttft_ms', 'evidence_hit', 'cited_gold_evidence',
+                                                            'cited_ids', 'wiki_hits', 'merged_wiki_hits')})
+            result['wiki_comparison']['citation_support'] = decisions
+            result['wiki_comparison']['wiki_ms'] = item.get('wiki_ms', 0.0)
+        return result
 
     async def _evaluate_config(
             self,
@@ -463,7 +607,7 @@ class EvaluationRunner:
     def _build_report_data(self) -> dict[str, Any]:
         """构建报告数据。"""
 
-        return {
+        report = {
             "experiment_id": self.experiment_id,
             "experiment_name": self.experiment_config.experiment_name,
             'experiment_design': self.experiment_config.design,
@@ -525,6 +669,11 @@ class EvaluationRunner:
                 for config_result in self.config_results.values()
             ],
         }
+        if self.experiment_config.citation_comparison:
+            report['wiki_comparison'] = comparison_metrics(report['configs'])
+            report['evaluator'].update(backend='引用支持度裁判', version='', answer_model=settings.chat_model,
+                answer_prompt_version='citation-comparison-v1', reflection_prompt_version='未启用')
+        return report
 
     async def generate_html_report(
             self,

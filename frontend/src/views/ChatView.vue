@@ -16,6 +16,7 @@ import {
 } from "../lib/chat_skills";
 import Icon from "../components/Icon.vue";
 import ChatContextCard from "../components/ChatContextCard.vue";
+import CitationHeading from "../components/CitationHeading.vue";
 import Markdown from "../components/Markdown.vue";
 import ProgressSkeleton from "../components/ProgressSkeleton.vue";
 import SkillAcceptance from "../components/SkillAcceptance.vue";
@@ -226,7 +227,27 @@ onMounted(() => {
 const current = computed(() => String(route.params.id || "")),
   selectedSkill = computed(() =>
     skills.value.find((s) => s.id === skill.value),
-  );
+  ),
+  autoWebSkill = ref("");
+function onWebToggle(value: boolean) {
+  web.value = value;
+  autoWebSkill.value = "";
+}
+watch(
+  selectedSkill,
+  (nextSkill) => {
+    if (nextSkill?.web_recommended) {
+      if (!web.value) {
+        web.value = true;
+        autoWebSkill.value = String(nextSkill.id || "");
+      }
+    } else if (autoWebSkill.value) {
+      web.value = false;
+      autoWebSkill.value = "";
+    }
+  },
+  { flush: "sync" },
+);
 function skillContextTypeFor(id: string) {
   return resolveContextType(skills.value, id);
 }
@@ -594,6 +615,10 @@ async function send() {
         if (e !== epoch) return;
         receivedId = event.conversation_id || receivedId;
         if (event.user_message_id) user.id = event.user_message_id;
+        if (event.error?.message) {
+          target.interruption_reason = event.error.type;
+          target.interruption_message = event.error.message;
+        }
         const delta = event.choices?.[0]?.delta;
         if (delta?.content) target.content += delta.content;
         if (delta?.reasoning_content)
@@ -619,7 +644,10 @@ async function send() {
   } catch (err) {
     if (e === epoch) {
       target.incomplete = true;
-      if ((err as Error).name !== "AbortError") notify(err);
+      if (err instanceof Error && err.name !== "AbortError") {
+        target.interruption_message ||= err.message;
+      }
+      void bottom();
     }
   } finally {
     if (e === epoch) {
@@ -1002,7 +1030,7 @@ onBeforeUnmount(() => {
                       :key="source.citation_id"
                       class="reference"
                     >
-                      <strong>[{{ number }}] {{ source.title }}</strong>
+                      <CitationHeading :source="source" :number="number" />
                       <p>{{ source.excerpt }}</p>
                     </div>
                   </details>
@@ -1014,7 +1042,7 @@ onBeforeUnmount(() => {
                       {{ citations.length ? "其他检索资料" : "检索资料" }} · {{ uncitedSources.length }} 条
                     </summary>
                     <div v-for="source in uncitedSources" :key="source.citation_id" class="reference">
-                      <strong>{{ source.title }}</strong>
+                      <CitationHeading :source="source" />
                       <p>{{ source.excerpt }}</p>
                     </div>
                   </details>
@@ -1084,35 +1112,44 @@ onBeforeUnmount(() => {
                     积分</template
                   ></template
                 ></small
-              ><small v-if="m.incomplete" class="muted"
-                >本次回复已中断，已保留收到的内容。
+              ><div v-if="m.incomplete" class="reply-interruption">
+                <small :class="m.interruption_message ? 'reply-error' : 'muted'" role="status">{{
+                  m.interruption_message || (m.content || m.sources?.length
+                    ? "本次回复已中断，已保留收到的内容。"
+                    : "本次回复已中断。")
+                }}</small>
                 <button
                   v-if="!busy && i === messages.length - 1"
+                  type="button"
                   class="text-button"
                   @click="retry(i)"
                 >
                   重新生成
-                </button></small
+                </button></div
               ></div></template
             >
           </article>
         </div>
       </div>
-      <Transition name="toast">
-        <button
-          v-if="showScrollBottom && messages.length"
-          type="button"
-          class="scroll-bottom-btn"
-          aria-label="回到底部"
-          title="回到底部"
-          @click="jumpToBottom"
-        >
-          <Icon name="down" :size="15" />
-          <span>回到底部</span>
-        </button>
-      </Transition>
+      <div class="chat-scroll-overlay">
+        <Transition name="toast">
+          <button
+            v-if="showScrollBottom && messages.length"
+            type="button"
+            class="scroll-bottom-btn"
+            aria-label="回到底部"
+            title="回到底部"
+            @click="jumpToBottom"
+          >
+            <Icon name="arrow-down" :size="18" />
+          </button>
+        </Transition>
+      </div>
       <form class="composer" @submit.prevent="send">
-        <div v-if="selectedSkill || brief.goal.trim()" class="composer-chips">
+        <div
+          v-if="selectedSkill || resolvedSkillContext.id || brief.goal.trim()"
+          class="composer-chips"
+        >
           <div
             v-if="selectedSkill"
             class="skill-note"
@@ -1132,6 +1169,24 @@ onBeforeUnmount(() => {
             </button>
           </div>
           <button
+            v-if="selectedSkill?.web_recommended && !web"
+            type="button"
+            class="web-hint-chip"
+            title="开启联网搜索以查询公开信息"
+            @click="onWebToggle(true)"
+          >
+            <Icon name="globe" :size="13" />
+            <span>需开启联网检索 · 点击开启</span>
+          </button>
+          <ChatContextCard
+            v-if="resolvedSkillContext.id"
+            :context="resolvedSkillContext"
+            :preview="contextPreview"
+            :loading="contextPreviewLoading"
+            :error="contextPreviewError"
+            @dismiss="dismissContext"
+          />
+          <button
             v-if="brief.goal.trim()"
             type="button"
             class="goal-note"
@@ -1142,14 +1197,6 @@ onBeforeUnmount(() => {
             <span>目标：{{ brief.goal }}</span>
           </button>
         </div>
-        <ChatContextCard
-          v-if="resolvedSkillContext.id"
-          :context="resolvedSkillContext"
-          :preview="contextPreview"
-          :loading="contextPreviewLoading"
-          :error="contextPreviewError"
-          @dismiss="dismissContext"
-        />
         <textarea
           ref="composerInput"
           v-model="draft"
@@ -1242,7 +1289,7 @@ onBeforeUnmount(() => {
                 </button>
               </div>
             </div>
-            <SearchSwitch v-model="web" />
+            <SearchSwitch :model-value="web" @update:model-value="onWebToggle" />
           </div>
           <div class="composer-actions">
           <button

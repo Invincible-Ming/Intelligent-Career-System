@@ -188,6 +188,7 @@ async def test_voice_preview_uses_admission_and_only_accepts_a_preset(db, monkey
 
 @pytest.mark.parametrize("low_memory", [True, False])
 async def test_native_worker_receives_memory_mode_and_returns_valid_wav(db, monkeypatch, low_memory):
+    monkeypatch.setattr(settings, "TTS_RESIDENT_ENABLED", False)
     monkeypatch.setattr(settings, "QWEN_TTS_LOW_MEMORY", low_memory)
     commands = []
 
@@ -220,6 +221,7 @@ async def test_native_worker_receives_memory_mode_and_returns_valid_wav(db, monk
 
 @pytest.mark.parametrize("interruption", ["cancel", "timeout"])
 async def test_native_worker_interruption_reaps_child_and_releases_lease(db, monkeypatch, interruption):
+    monkeypatch.setattr(settings, "TTS_RESIDENT_ENABLED", False)
     if interruption == "timeout":
         monkeypatch.setattr(settings, "QWEN_TTS_TIMEOUT", .05)
     started = asyncio.Event()
@@ -305,6 +307,7 @@ async def test_stream_route_keeps_admission_and_checks_ticket_before_streaming(d
 
 
 async def test_worker_stream_chunk_is_delivered_before_process_exit(db, monkeypatch):
+    monkeypatch.setattr(settings, "TTS_RESIDENT_ENABLED", False)
     entered, release = asyncio.Event(), asyncio.Event()
     observed = []
     buffer = io.BytesIO()

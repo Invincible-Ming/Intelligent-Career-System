@@ -201,6 +201,68 @@ async def load_match_full_texts(session, owner_id, skill_context, *, max_chars=3
     return texts
 
 
+async def learning_context(session, owner_id, identifier=None):
+    """Return an explicitly selected owned learning plan or match context for learning sprint coaching."""
+    if identifier is None:
+        return None
+    row = await session.scalar(select(AgentRun).where(
+        AgentRun.id == identifier,
+        AgentRun.owner_id == owner_id,
+        AgentRun.status == 'completed',
+        AgentRun.task_type.in_(('learning_plan', 'match')),
+    ))
+    if row is None:
+        raise HTTPException(404, '学习计划或匹配记录不存在或不可访问')
+    if row.task_type == 'match':
+        return await match_context(session, owner_id, identifier)
+    result = row.result_data or {}
+    inputs = row.input_data or {}
+    target_role = str(result.get('target_role') or '目标岗位')[:80]
+    items = []
+    for raw in (result.get('items') or [])[:8]:
+        if not isinstance(raw, dict):
+            continue
+        items.append({
+            'skill': str(raw.get('skill') or '')[:80],
+            'priority': str(raw.get('priority') or '')[:16],
+            'estimated_days': raw.get('estimated_days'),
+            'reason': str(raw.get('reason') or '')[:180],
+            'tasks': _bounded_items(raw.get('tasks'), limit=4, item_chars=140),
+        })
+    payload = {
+        'status': 'found',
+        'learning_id': str(row.id),
+        'display_title': f'{target_role} · 学习计划',
+        'target_role': target_role,
+        'available_weeks': inputs.get('available_weeks'),
+        'hours_per_week': inputs.get('hours_per_week'),
+        'summary': str(result.get('summary') or '')[:500],
+        'items': items,
+        'weekly_plan': _bounded_items(result.get('weekly_plan'), limit=8, item_chars=200),
+        'note': '这是用户明确指定的学习计划记录。计划条目属于历史生成建议，可用时长与基础水平以用户本轮实际陈述为准，'
+                '不得把公共知识或学习建议写成用户已完成的项目经历。',
+    }
+    match_run_id = inputs.get('match_run_id')
+    if match_run_id:
+        try:
+            match_uid = UUID(str(match_run_id))
+        except ValueError:
+            match_uid = None
+        if match_uid is not None:
+            match_row = await session.scalar(select(AgentRun).where(
+                AgentRun.id == match_uid,
+                AgentRun.owner_id == owner_id,
+                AgentRun.task_type == 'match',
+                AgentRun.status == 'completed',
+            ))
+            if match_row is not None:
+                summary = _match_summary(_match_report_body(match_row))
+                if summary:
+                    payload['match_summary'] = summary
+    await session.commit()
+    return payload
+
+
 async def match_context_preview(session, owner_id, identifier):
     """Return lightweight, owner-filtered metadata preview for the chat UI."""
     row, report, _job, documents, title = await _load_match_materials(session, owner_id, identifier, text_limit=4000)
@@ -238,6 +300,33 @@ async def interview_context_preview(session, owner_id, identifier):
     }
 
 
+async def learning_context_preview(session, owner_id, identifier):
+    row = await session.scalar(select(AgentRun).where(
+        AgentRun.id == identifier,
+        AgentRun.owner_id == owner_id,
+        AgentRun.status == 'completed',
+        AgentRun.task_type.in_(('learning_plan', 'match')),
+    ))
+    if row is None:
+        raise HTTPException(404, '学习计划或匹配记录不存在或不可访问')
+    if row.task_type == 'match':
+        return await match_context_preview(session, owner_id, identifier)
+    result = row.result_data or {}
+    inputs = row.input_data or {}
+    target_role = str(result.get('target_role') or '目标岗位')[:80]
+    await session.commit()
+    return {
+        'context_type': 'learning',
+        'context_id': str(row.id),
+        'title': f'{target_role} · 学习计划',
+        'target_role': target_role,
+        'available_weeks': inputs.get('available_weeks'),
+        'hours_per_week': inputs.get('hours_per_week'),
+        'item_count': len(result.get('items') or []),
+        'created_at': row.created_at.isoformat() if row.created_at else None,
+    }
+
+
 def context_block(value, *, max_bytes=6000):
     if not value:
         return ''
@@ -268,6 +357,15 @@ def context_block(value, *, max_bytes=6000):
 
     while len(render().encode('utf-8')) > max_bytes and len(data.get('turns', [])) > 1:
         data['turns'].pop(0)
+        data['truncated'] = True
+    while len(render().encode('utf-8')) > max_bytes and len(data.get('weekly_plan', [])) > 1:
+        data['weekly_plan'].pop()
+        data['truncated'] = True
+    while len(render().encode('utf-8')) > max_bytes and len(data.get('items', [])) > 1:
+        data['items'].pop()
+        data['truncated'] = True
+    if len(render().encode('utf-8')) > max_bytes and data.get('summary'):
+        data['summary'] = str(data['summary'])[:120]
         data['truncated'] = True
     if len(render().encode('utf-8')) > max_bytes:
         data['truncated'] = True

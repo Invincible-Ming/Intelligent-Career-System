@@ -352,15 +352,15 @@ async def warm_previews() -> dict:
                if _cache_get(_cache_key(PREVIEW_TEXT, voice, active)) is None]
     if not pending:
         return {"warmed": 0, "cached": len(voices)}
-    if qwen_tts.tts_resident.available():
+    if settings.TTS_RESIDENT_ENABLED:
         warmed = 0
         for voice in pending:
             key = _cache_key(PREVIEW_TEXT, voice, active)
             try:
-                wav = await qwen_tts.tts_resident.synthesize(PREVIEW_TEXT, voice)
+                wav = await qwen_tts.synthesize_local(PREVIEW_TEXT, voice)
                 _cache_put(key, wav)
                 warmed += 1
-            except qwen_tts.tts_resident.ResidentUnavailable:
+            except qwen_tts.QwenTtsError:
                 break
         if warmed == len(pending):
             return {"warmed": warmed, "total": len(voices)}

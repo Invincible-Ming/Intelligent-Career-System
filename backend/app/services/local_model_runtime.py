@@ -87,6 +87,10 @@ async def prepare_runtime(kind, *, recovering=False):
 async def recover_runtime(kind):
     """On timeout/disconnect, confirm the active HTTP model stopped before reuse."""
     async with asyncio.timeout(settings.LOCAL_INFERENCE_HANDOFF_TIMEOUT):
+        if kind == 'tts':
+            from app.services import tts_resident
+            await tts_resident.close()
+            return
         async with httpx.AsyncClient(trust_env=False, timeout=settings.LOCAL_INFERENCE_HANDOFF_TIMEOUT) as client:
             if kind == 'asr':
                 from app.services import asr_resident

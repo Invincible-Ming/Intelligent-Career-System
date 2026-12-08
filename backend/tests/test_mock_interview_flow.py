@@ -70,6 +70,76 @@ async def test_feedback_arrives_before_model_finishes_and_retry_is_idempotent(pr
         assert replay['version'] == 1 and len(calls) == 1
 
 
+async def test_retry_uses_selected_question_and_persists_grounded_comparison(practice, monkeypatch):
+    original_id = practice.identifier
+    chosen = {'question': '为什么选择混合检索？', 'answer_points': ['说明关键词召回', '解释融合的收益']}
+    previous_answer = '我用关键词找到岗位术语。'
+    next_answer = '关键词匹配岗位术语，向量检索找近义表达，融合两路提升覆盖。'
+    async with practice.db() as db:
+        source = await db.get(MockInterviewSession, original_id)
+        source.questions = [*source.questions, chosen, {'question': '未作答', 'answer_points': ['举例']}]
+        source.turns = [{'answer': '第一题回答'}, {'answer': previous_answer}]
+        source.status = 'ended'
+        source.finished_at = datetime.now(UTC)
+        await db.commit()
+
+    calls = []
+
+    async def stream(**kwargs):
+        calls.append(kwargs)
+        payload = kwargs['messages'][-1]['content']
+        for text in (chosen['question'], previous_answer, next_answer, *chosen['answer_points']):
+            assert text in payload
+        yield json.dumps({
+            'comment': '本次说明了融合的收益。', 'strengths': ['有具体做法'], 'improvements': ['可补实验数据'],
+            'example_answer': '融合两路结果后再做对照。', 'accuracy': 85, 'clarity': 80, 'structure': 80,
+            'point_checks': [
+                {'point_number': 1, 'before': {'status': 'covered', 'quote': '我用关键词找到岗位术语'},
+                 'after': {'status': 'covered', 'quote': '编造的摘录'}},
+                {'point_number': 2, 'before': {'status': 'missing'},
+                 'after': {'status': 'covered', 'quote': '融合两路提升覆盖'}},
+            ],
+        }, ensure_ascii=False)
+        kwargs['on_finish']('stop')
+
+    monkeypatch.setattr(api.bailian_service, 'stream_messages', stream)
+    body = api.StartQuestionRetry(request_id=uuid.uuid4(), question_number=2)
+    async with practice.db() as db:
+        created = await api.retry_question(original_id, body, practice.owner, db)
+        assert created['retry'] == {'session_id': str(original_id), 'question_number': 2}
+        assert created['question']['text'] == chosen['question'] and created['question_count'] == 1
+        assert 'retry_comparison' not in created
+        assert await api.retry_question(original_id, body, practice.owner, db) == created
+        with pytest.raises(HTTPException) as mismatch:
+            await api.retry_question(original_id, body.model_copy(update={'question_number': 1}), practice.owner, db)
+        assert mismatch.value.status_code == 409
+        with pytest.raises(HTTPException) as unanswered:
+            await api.retry_question(original_id, body.model_copy(update={'question_number': 3}), practice.owner, db)
+        assert unanswered.value.status_code == 422
+        with pytest.raises(HTTPException) as forbidden:
+            await api.retry_question(original_id, body, SimpleNamespace(id=uuid.uuid4()), db)
+        assert forbidden.value.status_code == 404
+
+    submission = api.PracticeAnswer(request_id=uuid.uuid4(), version=0, answer=next_answer)
+    async with practice.db() as db:
+        events = api._answer_events(body.request_id, submission, practice.owner, db, stream_feedback=True)
+        finished = [event async for event in events][-1]['practice']
+        assert finished['status'] == 'completed'
+        comparison = finished['retry_comparison']
+        assert comparison['before_answer'] == previous_answer and comparison['after_answer'] == next_answer
+        assert comparison['points'][0]['after'] == {'status': 'unverified', 'quote': ''}
+        assert comparison['points'][1] == {
+            'point': chosen['answer_points'][1],
+            'before': {'status': 'missing', 'quote': ''},
+            'after': {'status': 'covered', 'quote': '融合两路提升覆盖'},
+        }
+    async with practice.db() as db:
+        assert await api.answer_practice(body.request_id, submission, practice.owner, db) == finished
+        assert len(calls) == 1
+        source = await db.get(MockInterviewSession, original_id)
+        assert source.turns == [{'answer': '第一题回答'}, {'answer': previous_answer}]
+
+
 async def test_invalid_stream_does_not_save_partial_scores(practice, monkeypatch):
     async def broken(**kwargs):
         yield '{"comment":"不完整的反馈"'

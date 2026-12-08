@@ -69,7 +69,7 @@ class ExperimentConfig(BaseModel):
     """A/B 实验配置。"""
 
     experiment_name: str = Field(description="实验名称")
-    design: Literal['custom', 'retrieval_ablation', 'rerank_ablation'] = 'custom'
+    design: Literal['custom', 'retrieval_ablation', 'rerank_ablation', 'wiki_ablation', 'topk_ablation'] = 'custom'
     document_scope: Literal["owner", "public"] = "owner"
     case_limit: int | None = Field(default=None, ge=1, le=100)
     experiment_timeout_seconds: int = Field(default=14400, ge=60, le=86400)
@@ -94,11 +94,32 @@ class ExperimentConfig(BaseModel):
         description="单个查询超时时间（秒）",
     )
 
+    @property
+    def citation_comparison(self) -> bool:
+        return self.design in {'wiki_ablation', 'topk_ablation'}
+
     @model_validator(mode="after")
     def unique_config_names(self) -> ExperimentConfig:
         names = [self.baseline.name, *(item.name for item in self.variants)]
         if len(set(names)) != len(names):
             raise ValueError("基线和变体的配置名称必须唯一")
+        if self.citation_comparison:
+            base = self.baseline.search
+            if (self.document_scope != 'public' or len(self.variants) != 1 or
+                    self.baseline.reflection.enable_reflection or
+                    self.variants[0].reflection.enable_reflection or base.context_mode != 'chat' or
+                    base.reference_window != 'query' or base.search_mode != 'hybrid' or not base.enable_reranker):
+                raise ValueError('引用对照要求公共资料、两组使用聊天混合检索与重排，并关闭反思')
+            variant = self.variants[0].search
+            if self.design == 'wiki_ablation' and (variant != base or base.top_k != 4 or base.reranker_top_k < 4):
+                raise ValueError('Wiki 对照要求两组使用同一原文 Top-4 配置')
+            if self.design == 'topk_ablation':
+                output_fields = {'top_k', 'reranker_top_k'}
+                if ((base.top_k, base.reranker_top_k, variant.top_k, variant.reranker_top_k) != (4, 4, 6, 6)
+                        or base.model_dump(exclude=output_fields) != variant.model_dump(exclude=output_fields)
+                        or (base.fusion_k or base.candidate_k) < 6):
+                    raise ValueError('Top-K 对照要求相同候选池与排序，最终输出分别为 4 条和 6 条')
+            return self
         if self.design != 'custom':
             groups = [self.baseline, *self.variants]
             expected = {('bm25', False), ('dense', False), ('hybrid', False), ('hybrid', True)}

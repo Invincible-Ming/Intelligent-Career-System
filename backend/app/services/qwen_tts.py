@@ -1,4 +1,4 @@
-"""Bounded, offline Qwen3-TTS synthesis in a short-lived credential-free process.
+"""Bounded, offline Qwen3-TTS synthesis in a credential-free process.
 
 All four project-local model paths share one PostgreSQL execution lease.
 The scheduler unloads resident retrieval models before starting MLX synthesis.
@@ -22,7 +22,7 @@ from app.core.config import settings
 from app.services import tts_resident
 from app.services.local_inference import LocalInferenceBusy, local_inference
 
-WORKER = Path(__file__).resolve().parents[3] / "deploy/asr/synthesize.py"
+WORKER = tts_resident.WORKER
 logger = logging.getLogger(__name__)
 
 
@@ -51,19 +51,23 @@ async def synthesize_local(text: str, voice: str, *, on_chunk=None) -> bytes:
     """Return a PCM WAV synthesized by the local MLX model."""
     if not availability()["available"]:
         raise QwenTtsError("本地语音模型未就绪，请检查 QWEN_TTS_MODEL_PATH 与 speech_tokenizer/")
-    # Resident worker first: the model stays warm, so a second sentence is fast.
-    if tts_resident.available():
-        try:
-            return await tts_resident.synthesize(text, voice, on_chunk=on_chunk)
-        except tts_resident.ResidentUnavailable:
-            logger.warning("常驻语音服务不可用，回退到短进程合成")
     try:
         async with local_inference('tts', execution_seconds=settings.QWEN_TTS_TIMEOUT):
+            if settings.TTS_RESIDENT_ENABLED:
+                try:
+                    await tts_resident.ensure_started()
+                except tts_resident.ResidentUnavailable:
+                    await tts_resident.close()
+                    logger.warning('语音 Worker 启动失败，使用单次合成')
+                else:
+                    return await tts_resident.synthesize(text, voice, on_chunk=on_chunk)
             return await _synthesize(text, voice, on_chunk=on_chunk)
     except LocalInferenceBusy as exc:
         raise QwenTtsError(str(exc)) from None
     except TimeoutError:
         raise QwenTtsError("本地语音合成超时，请稍后重试") from None
+    except tts_resident.ResidentUnavailable as exc:
+        raise QwenTtsError(str(exc)) from None
 
 
 async def synthesize_batch(tasks: list[dict], *, budget_seconds: float) -> dict[str, bytes]:

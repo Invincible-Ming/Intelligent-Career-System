@@ -1,5 +1,10 @@
 import { ref, onBeforeUnmount, watch } from "vue";
 import { api } from "../lib/api";
+import {
+  canSubscribeEvents,
+  subscribeEvents,
+  SseUnavailableError,
+} from "../lib/events";
 import { session, notify } from "./session";
 import type { Row } from "../lib/types";
 
@@ -19,11 +24,14 @@ export function useJob(onComplete: (job: Row) => void | Promise<void>) {
     cancellation: AbortController | undefined;
   let flight:
     { controller: AbortController; promise: Promise<void> } | undefined;
+  let streamFlight:
+    { controller: AbortController; promise: Promise<void> } | undefined;
   const owner = () => session.user?.id;
   let account = owner();
   const key = () => `jmzs.job.${account}`;
   const valid = (version: number) =>
     active && epoch === version && owner() === account;
+  const hasEventStream = () => canSubscribeEvents();
 
   function saved() {
     try {
@@ -45,6 +53,8 @@ export function useJob(onComplete: (job: Row) => void | Promise<void>) {
     clearTimer();
     flight?.controller.abort();
     flight = undefined;
+    streamFlight?.controller.abort();
+    streamFlight = undefined;
   }
   function delay() {
     return document.visibilityState === "hidden"
@@ -55,7 +65,13 @@ export function useJob(onComplete: (job: Row) => void | Promise<void>) {
   }
   function schedule(milliseconds = delay()) {
     clearTimer();
-    if (active && pending.value && currentId && owner() === account) {
+    if (
+      active &&
+      pending.value &&
+      currentId &&
+      owner() === account &&
+      !streamFlight
+    ) {
       timer = setTimeout(() => {
         timer = undefined;
         void poll();
@@ -74,12 +90,74 @@ export function useJob(onComplete: (job: Row) => void | Promise<void>) {
     currentId = "";
     pending.value = false;
     clearTimer();
+    streamFlight?.controller.abort();
+    streamFlight = undefined;
     if (saved()?.id === finishedId) sessionStorage.removeItem(key());
     try {
       await onComplete(result);
     } catch (e) {
       if (active) notify(e);
     }
+  }
+  function openEvents(): Promise<void> {
+    if (
+      !active ||
+      !pending.value ||
+      !currentId ||
+      owner() !== account ||
+      canceling ||
+      !hasEventStream()
+    )
+      return Promise.resolve();
+    if (streamFlight) return streamFlight.promise;
+    clearTimer();
+    const version = epoch,
+      id = currentId;
+    const stream = {
+      controller: new AbortController(),
+      promise: Promise.resolve(),
+    };
+    streamFlight = stream;
+    let streamError: unknown;
+    stream.promise = (async () => {
+      try {
+        await subscribeEvents(
+          "/mobile/jobs/" + encodeURIComponent(id) + "/events",
+          (event) => {
+            if (valid(version) && id === currentId) void apply(event);
+          },
+          stream.controller.signal,
+        );
+      } catch (e) {
+        streamError = e;
+      } finally {
+        if (streamFlight === stream) streamFlight = undefined;
+        if (
+          valid(version) &&
+          id === currentId &&
+          pending.value &&
+          !canceling &&
+          !stream.controller.signal.aborted
+        ) {
+          if (streamError instanceof SseUnavailableError) {
+            void poll();
+          } else if (
+            streamError &&
+            [401, 403, 404].includes((streamError as any)?.status)
+          ) {
+            pending.value = false;
+            notify(streamError);
+          } else if (streamError && ++failures < 3) {
+            schedule(Math.max(delay(), 2500 * failures));
+          } else if (!streamError) {
+            schedule(500);
+          } else {
+            void poll();
+          }
+        }
+      }
+    })();
+    return stream.promise;
   }
   function poll(): Promise<void> {
     if (
@@ -190,7 +268,11 @@ export function useJob(onComplete: (job: Row) => void | Promise<void>) {
       currentId = result.job_id;
       job.value = result;
       if (cancelRequested) await cancel();
-      else await poll();
+      else if (hasEventStream()) {
+        if (["running", "pending", "queued"].includes(result.status))
+          void openEvents();
+        else await apply(result);
+      } else await poll();
     } catch (e) {
       if (valid(version)) {
         pending.value = false;
@@ -243,14 +325,17 @@ export function useJob(onComplete: (job: Row) => void | Promise<void>) {
       failures = 0;
       startedAt = Date.now();
     }
-    void poll();
+    if (hasEventStream()) void openEvents();
+    else void poll();
   }
   function visibilityChanged() {
-    if (!currentId || !pending.value || submitting || canceling) return;
+    if (!currentId || !pending.value || submitting || canceling || streamFlight)
+      return;
     if (document.visibilityState === "hidden") schedule();
     else {
       clearTimer();
-      void poll();
+      if (hasEventStream()) void openEvents();
+      else void poll();
     }
   }
   document.addEventListener("visibilitychange", visibilityChanged);

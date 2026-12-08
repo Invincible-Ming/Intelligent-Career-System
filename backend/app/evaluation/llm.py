@@ -7,7 +7,7 @@ import time
 from typing import Any
 
 import httpx
-from openai import APIConnectionError, AsyncOpenAI
+from openai import APIConnectionError
 
 from app.core.config import settings
 from app.services.bailian import BailianService, ModelServiceError
@@ -49,21 +49,6 @@ class EvaluationLLM(BailianService):
         if self.provider == "bailian" and not settings.DASHSCOPE_API_KEY.strip():
             raise RuntimeError("评测使用百炼，请先在后端配置 DASHSCOPE_API_KEY。")
 
-    @property
-    def chat_client(self) -> AsyncOpenAI:
-        if self.provider == "bailian":
-            return super().chat_client
-        self.validate_configuration()
-        if self._chat_client is None:
-            self._chat_client = AsyncOpenAI(
-                api_key=settings.MIMO_API_KEY.strip(),
-                base_url=settings.MIMO_BASE_URL,
-                timeout=settings.MODEL_TIMEOUT,
-                max_retries=0,
-                http_client=httpx.AsyncClient(trust_env=False, follow_redirects=False),
-            )
-        return self._chat_client
-
     async def chat(self, messages: list[dict[str, str]], **kwargs: Any) -> str:
         self.validate_configuration()
         kwargs["model"] = kwargs.get("model") or self.model
@@ -90,20 +75,5 @@ class EvaluationLLM(BailianService):
                     raise
                 logger.warning("模型请求临时失败，用时 %.1f 秒，准备重试", time.monotonic() - started)
                 await asyncio.sleep(2 ** attempt)
-
-    async def _chat_retry(self, retry_limit=None, client=None, **request_params):
-        if self.provider == "mimo":
-            # MiMo uses different thinking and output-limit parameter names.
-            # Keep evaluation thinking disabled to bound latency and token use.
-            request_params["max_completion_tokens"] = request_params.pop("max_tokens")
-            request_params.pop("reasoning_effort", None)
-            extra = dict(request_params.pop("extra_body", None) or {})
-            extra.pop("enable_thinking", None)
-            extra["thinking"] = {"type": "disabled"}
-            request_params["extra_body"] = extra
-        return await super()._chat_retry(
-            retry_limit=retry_limit, client=client, **request_params,
-        )
-
 
 evaluation_llm = EvaluationLLM()

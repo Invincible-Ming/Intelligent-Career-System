@@ -3,11 +3,13 @@ from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Query
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.core.schemas import MatchRequest
 from app.security.auth import CurrentUser
 from app.services.preparations import preparation_store
+from app.services.task_events import preparation_channel, stream_state_events
 
 router = APIRouter(prefix='/preparations', tags=['一站式求职准备'])
 
@@ -51,6 +53,23 @@ async def index(user: CurrentUser, limit: int = Query(20, ge=1, le=50)):
 @router.get('/{identifier}')
 async def detail(identifier: UUID, user: CurrentUser):
     return await preparation_store.read(user.id, identifier)
+
+
+@router.get('/{identifier}/events')
+async def events(identifier: UUID, user: CurrentUser):
+    async def fetch():
+        return await preparation_store.read(user.id, identifier)
+
+    await fetch()
+    return StreamingResponse(
+        stream_state_events(
+            preparation_channel(user.id, identifier),
+            fetch,
+            lambda plan: plan["status"] in ("completed", "cancelled"),
+        ),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.delete('/{identifier}')

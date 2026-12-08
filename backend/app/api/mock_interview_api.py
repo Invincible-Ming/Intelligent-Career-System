@@ -10,7 +10,7 @@ import time
 import uuid
 import wave
 from datetime import UTC, datetime, timedelta
-from typing import Annotated
+from typing import Annotated, Literal
 
 import anyio
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Request, Response, UploadFile, WebSocket
@@ -27,12 +27,13 @@ from app.core.models import AgentRun, MockInterviewSession, User
 from app.core.prompts import prompt_data
 from app.core.schemas import InterviewPlan
 from app.security.auth import CurrentUser, owned_record, token_hash
-from app.services import asr_resident, live_asr, tts
+from app.services import asr_resident, live_asr, tts, tts_resident
 from app.services.bailian import bailian_service, clean_json
 from app.services.credits import InsufficientCredits
 from app.services.execution_tracing import trace_span
 from app.services.local_asr import availability, transcribe
 from app.services.run_labels import display_name, run_display_titles
+from app.services.task_events import publish_execution_event
 from app.services.tts import TtsError, issue_ticket, normalize_voice, verify_ticket
 from app.services.tts_admission import speech_admission
 
@@ -49,6 +50,11 @@ class StartPractice(StrictBody):
     request_id: uuid.UUID
     plan_run_id: uuid.UUID
     question_count: int = Field(default=5, ge=1, le=15)
+
+
+class StartQuestionRetry(StrictBody):
+    request_id: uuid.UUID
+    question_number: int = Field(ge=1, le=15)
 
 
 class PracticeAnswer(StrictBody):
@@ -83,6 +89,25 @@ class AnswerFeedback(StrictBody):
     example_answer: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1500)]
 
 
+class PointCoverage(StrictBody):
+    status: Literal['covered', 'partial', 'missing']
+    quote: str = Field(default='', max_length=240)
+
+
+class RetryPointCheck(StrictBody):
+    point_number: int = Field(ge=1, le=5)
+    before: PointCoverage
+    after: PointCoverage
+
+
+class RetryAnswerFeedback(AnswerFeedback):
+    point_checks: list[RetryPointCheck] = Field(default_factory=list, max_length=5)
+
+
+def _retry_source(row):
+    return row.questions[0].get('retry_source') if len(row.questions) == 1 else None
+
+
 def practice_title(value: str) -> str:
     """A JD without a company should read as the role, not "未注明公司 · 岗位"."""
     text = (value or "").strip()
@@ -97,6 +122,14 @@ def view(row, *, brief=False):
     if brief:
         return response
     response["turns"] = row.turns
+    if source := _retry_source(row):
+        response['retry'] = {key: source[key] for key in ('session_id', 'question_number')}
+        if row.turns:
+            turn = row.turns[0]
+            response['retry_comparison'] = {
+                'question': turn['question'], 'before_answer': source['answer'], 'after_answer': turn['answer'],
+                'points': turn.get('retry_points', []),
+            }
     response["question"] = ({"number": answered + 1, "text": row.questions[answered]["question"],
                              "type": row.questions[answered].get("question_type", "岗位练习")}
                             if row.status == "active" and answered < total else None)
@@ -158,6 +191,16 @@ class LiveTicketBody(StrictBody):
     version: int = Field(ge=0, le=15)
 
 
+@router.post("/{identifier}/voice-keepalive", status_code=204)
+async def voice_keepalive(identifier: uuid.UUID, user: CurrentUser, session: Database):
+    row = await owned_record(session, MockInterviewSession, identifier, user.id)
+    active = row.status == 'active'
+    await session.commit()
+    if active and tts.provider() == 'qwen':
+        await tts_resident.keep_warm()
+    return Response(status_code=204)
+
+
 @router.post("/{identifier}/live-ticket")
 async def live_ticket(identifier: uuid.UUID, body: LiveTicketBody, request: Request, user: CurrentUser, session: Database):
     row = await owned_record(session, MockInterviewSession, identifier, user.id)
@@ -204,7 +247,7 @@ async def start_practice(body: StartPractice, user: CurrentUser, session: Databa
     if existing is not None:
         if existing.owner_id != user.id:
             raise HTTPException(409, "请求编号不可复用")
-        if existing.source_plan_id != body.plan_run_id:
+        if existing.source_plan_id != body.plan_run_id or _retry_source(existing):
             raise HTTPException(409, "相同请求编号不能更换面试题库")
         return view(existing)
     plan_run = await owned_record(session, AgentRun, body.plan_run_id, user.id)
@@ -229,9 +272,36 @@ async def start_practice(body: StartPractice, user: CurrentUser, session: Databa
     ).on_conflict_do_nothing(index_elements=[MockInterviewSession.id]))
     await session.commit()
     row = await owned_record(session, MockInterviewSession, body.request_id, user.id)
-    if row.source_plan_id != body.plan_run_id:
+    if row.source_plan_id != body.plan_run_id or _retry_source(row):
         raise HTTPException(409, "相同请求编号不能更换面试题库")
     return view(row)
+
+
+@router.post("/{identifier}/retry-question", status_code=201)
+async def retry_question(identifier: uuid.UUID, body: StartQuestionRetry, user: CurrentUser, session: Database):
+    original = await owned_record(session, MockInterviewSession, identifier, user.id)
+    if original.status == 'active':
+        raise HTTPException(409, '请先结束原场面试，再选择复练题目')
+    index = body.question_number - 1
+    if index >= min(len(original.turns), len(original.questions)):
+        raise HTTPException(422, '只能复练已提交回答的题目')
+    turn = original.turns[index]
+    question = original.questions[index]
+    if not turn.get('answer') or not question.get('answer_points'):
+        raise HTTPException(422, '这道题缺少原回答或考察点，无法进行对照')
+    # Snapshot the chosen turn and its rubric so both answers are evaluated
+    # against the same question even if the source plan is edited or removed.
+    source = {'session_id': str(identifier), 'question_number': body.question_number, 'answer': turn['answer']}
+    await session.execute(insert(MockInterviewSession).values(
+        id=body.request_id, owner_id=user.id, source_plan_id=original.source_plan_id,
+        title=f'{original.title[:191]} · 弱项复练', questions=[{**question, 'retry_source': source}],
+        turns=[], status='active', version=0,
+    ).on_conflict_do_nothing(index_elements=[MockInterviewSession.id]))
+    await session.commit()
+    retry = await owned_record(session, MockInterviewSession, body.request_id, user.id)
+    if _retry_source(retry) != source:
+        raise HTTPException(409, '相同请求编号不能更换复练题目')
+    return view(retry)
 
 
 @router.get("/{identifier}")
@@ -471,6 +541,38 @@ FEEDBACK_SYSTEM = (
     "指出真实优点和具体缺口，示范回答使用条件表述，不捏造候选人经历或指标。"
     "本结果仅用于练习，不作招聘录用或人格判断。")
 
+RETRY_FEEDBACK_SYSTEM = FEEDBACK_SYSTEM + (
+    "这是同一道题的复练。常规点评与分数仅评价这次 answer。"
+    "在 point_checks 中逐条比较 previous_answer 与 answer，point_number 对应 reference_points 的顺序，从1开始，每项只评一次。"
+    "每次作答分别判定：covered 表示准确、具体地说明了该要点，partial 表示有提及但不完整，"
+    "missing 表示未回答或回答错误。covered 和 partial 必须附该次回答的原句作为 quote，missing 的 quote 为空。"
+    "不能从参考要点、另一份回答或示范答案中摘句当作作答依据。")
+
+
+def _retry_points(reference_points, checks, before_answer, after_answer):
+    by_number = {}
+    duplicates = set()
+    for check in checks:
+        if check.point_number in by_number:
+            duplicates.add(check.point_number)
+        by_number[check.point_number] = check
+
+    def coverage(item, answer):
+        if item is not None:
+            if item.status == 'missing':
+                return {'status': 'missing', 'quote': ''}
+            quote = item.quote.strip()
+            if quote and quote in answer:
+                return {'status': item.status, 'quote': quote}
+        return {'status': 'unverified', 'quote': ''}
+
+    result = []
+    for number, point in enumerate(reference_points, 1):
+        check = by_number.get(number) if number not in duplicates else None
+        result.append({'point': point, 'before': coverage(check.before if check else None, before_answer),
+                       'after': coverage(check.after if check else None, after_answer)})
+    return result
+
 
 def _feedback_preview(partial):
     if not isinstance(partial, dict):
@@ -488,14 +590,15 @@ def _feedback_preview(partial):
     return text
 
 
-async def _feedback_stream(user_prompt):
-    schema = json.dumps(AnswerFeedback.model_json_schema(), ensure_ascii=False)
-    messages = [{'role': 'system', 'content': FEEDBACK_SYSTEM + '\n只返回符合以下 Schema 的完整 JSON。'
-                 '先输出 comment，再输出优点、改进和示范回答，最后输出分数。\n' + schema},
+async def _feedback_stream(user_prompt, *, system_prompt=FEEDBACK_SYSTEM, response_model=AnswerFeedback,
+                           max_output_tokens=1800):
+    schema = json.dumps(response_model.model_json_schema(), ensure_ascii=False)
+    messages = [{'role': 'system', 'content': system_prompt + '\n只返回符合以下 Schema 的完整 JSON。'
+                 '先输出 comment，再输出优点、改进和示范回答，然后输出分数和其余字段。\n' + schema},
                 {'role': 'user', 'content': user_prompt}]
     content, previous, last_emit = '', '', 0
     reasons = []
-    chunks = bailian_service.stream_messages(messages=messages, max_output_tokens=1800,
+    chunks = bailian_service.stream_messages(messages=messages, max_output_tokens=max_output_tokens,
                                             json_mode=True, on_finish=reasons.append)
     try:
         async for chunk in chunks:
@@ -515,7 +618,7 @@ async def _feedback_stream(user_prompt):
             await chunks.aclose()
     if reasons and reasons[-1] != 'stop':
         raise ValueError('Incomplete structured feedback')
-    feedback = AnswerFeedback.model_validate_json(clean_json(content))
+    feedback = response_model.model_validate_json(clean_json(content))
     yield {'type': 'validated', 'feedback': feedback}
 
 
@@ -553,11 +656,19 @@ async def _answer_events_inner(identifier, body, user, session, *, stream_feedba
     question, turns, title = row.questions[body.version], list(row.turns), row.title
     try:
         yield {'type': 'started'}
-        user_prompt = prompt_data(job_title=title, question=question["question"][:2000],
-            reference_points=[point[:600] for point in question["answer_points"]], answer=body.answer)
+        reference_points = [point[:600] for point in question["answer_points"]]
+        source = _retry_source(row)
+        data = {'job_title': title, 'question': question["question"][:2000],
+                'reference_points': reference_points, 'answer': body.answer}
+        system_prompt, response_model, output_limit = FEEDBACK_SYSTEM, AnswerFeedback, 1800
+        if source:
+            data['previous_answer'] = source['answer']
+            system_prompt, response_model, output_limit = RETRY_FEEDBACK_SYSTEM, RetryAnswerFeedback, 3200
+        user_prompt = prompt_data(**data)
         if stream_feedback:
             feedback = None
-            feedback_events = _feedback_stream(user_prompt)
+            feedback_events = _feedback_stream(user_prompt, system_prompt=system_prompt,
+                                               response_model=response_model, max_output_tokens=output_limit)
             try:
                 async for event in feedback_events:
                     if event['type'] == 'validated':
@@ -570,13 +681,16 @@ async def _answer_events_inner(identifier, body, user, session, *, stream_feedba
             if feedback is None:
                 raise ValueError('No validated feedback')
         else:
-            feedback = await bailian_service.structured_chat(system_prompt=FEEDBACK_SYSTEM, user_prompt=user_prompt,
-                response_model=AnswerFeedback, max_output_tokens=1800, schema_attempts=1, max_retries=0)
-        result = feedback.model_dump(mode="json")
+            feedback = await bailian_service.structured_chat(system_prompt=system_prompt, user_prompt=user_prompt,
+                response_model=response_model, max_output_tokens=output_limit, schema_attempts=1, max_retries=0)
+        result = feedback.model_dump(mode="json", exclude={'point_checks'})
         result["score"] = round(feedback.accuracy * .5 + feedback.clarity * .25 + feedback.structure * .25, 1)
         turns.append({"request_id": str(body.request_id), "number": body.version + 1,
                       "question": question["question"], "answer": body.answer, "feedback": result,
                       "reference_points": question["answer_points"]})
+        if source and isinstance(feedback, RetryAnswerFeedback):
+            turns[-1]['retry_points'] = _retry_points(reference_points, feedback.point_checks,
+                                                    source['answer'], body.answer)
         completed = len(turns) == len(row.questions)
         changed = (await session.execute(update(MockInterviewSession).where(
             MockInterviewSession.id == identifier, MockInterviewSession.owner_id == user.id,
@@ -588,6 +702,7 @@ async def _answer_events_inner(identifier, body, user, session, *, stream_feedba
         await session.commit()
         if changed is None:
             raise HTTPException(409, "本次点评已失效，请刷新后查看面试进度")
+        await publish_execution_event(user.id, f"practice:{identifier}")
         await session.refresh(row)
         yield {'type': 'result', 'practice': view(row)}
     except (HTTPException, InsufficientCredits):
@@ -616,6 +731,8 @@ async def finish_practice(identifier: uuid.UUID, user: CurrentUser, session: Dat
     row = await owned_record(session, MockInterviewSession, identifier, user.id)
     if changed is None and row.status == "active":
         raise HTTPException(409, "正在点评当前回答，请等待点评完成后结束")
+    if changed is not None:
+        await publish_execution_event(user.id, f"practice:{identifier}")
     return view(row)
 
 

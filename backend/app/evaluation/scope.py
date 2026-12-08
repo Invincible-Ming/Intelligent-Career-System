@@ -93,7 +93,7 @@ def _validate_chunk_layout(rows: list[Any], config: ExperimentConfig) -> None:
 
 
 async def prepare_evaluation_scope(
-    *, owner_id: str, config: ExperimentConfig,
+    *, owner_id: str, config: ExperimentConfig, verify_rechunking: bool = True,
 ) -> EvaluationScope:
     owner_id = normalize_owner_id(owner_id)
     public = config.document_scope == "public"
@@ -127,9 +127,27 @@ async def prepare_evaluation_scope(
     cases = dataset.test_cases[:config.case_limit] if config.case_limit else dataset.test_cases
     for case in cases:
         expected = case.metadata.get("source_sha256")
+        if config.citation_comparison and (not expected or not case.reference_contexts):
+            raise ValueError('引用对照需要题库包含原文文件指纹和参考段落')
         if expected and expected not in hashes:
             raise ValueError(f"参考文章未入库或内容已改变：{case.metadata.get('source_article', '未知文章')}")
-    await asyncio.to_thread(_validate_chunk_layout, [row[:5] for row in rows], config)
+    alternatives = [item for case in cases for item in case.alternative_evidence]
+    if alternatives:
+        identifiers = [row[0] for row in rows]
+        async with AsyncSessionLocal() as session:
+            approved = (await session.execute(select(Document.filename, Document.file_hash, DocumentParse.text)
+                .join(DocumentParse, DocumentParse.document_id == Document.id)
+                .where(Document.id.in_(identifiers), Document.file_hash.in_({item.source_sha256 for item in alternatives}))
+            )).all()
+        texts = {(name, file_hash): text for name, file_hash, text in approved}
+        for item in alternatives:
+            lines = (texts.get((item.source_article, item.source_sha256)) or '').splitlines()
+            if item.passage not in '\n'.join(lines[item.start_line - 1:item.end_line]):
+                raise ValueError(f'替代证据未在指定原文位置找到：{item.source_article}')
+    if verify_rechunking and not config.citation_comparison:
+        await asyncio.to_thread(_validate_chunk_layout, [row[:5] for row in rows], config)
+    elif any(not row[1] or not row[3] for row in rows):
+        raise ValueError("现有索引缺少已保存的解析版本或分块记录")
     identifiers = tuple(str(row[0]) for row in rows)
     documents = tuple(document_snapshot(row) for row in rows)
     return EvaluationScope(owner_id, identifiers, identifiers if public else (), documents,

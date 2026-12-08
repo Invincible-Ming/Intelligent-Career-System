@@ -31,7 +31,7 @@ def prediction(case, status):
 
 def test_synthetic_cases_cover_all_skills_but_never_count_as_human_gold():
     cases = dataset()
-    assert len(cases.cases) == 21 and {c.skill_id for c in cases.cases} == set(catalog())
+    assert len(cases.cases) == 30 and {c.skill_id for c in cases.cases} == set(catalog())
     result = score(cases, [prediction(c,c.suggested_label) for c in cases.cases],
                    [Annotation.model_validate(row) for row in annotation_template(cases)])
     assert result['counts']['reviewed'] == 0 and result['false_accept_rate'] is None

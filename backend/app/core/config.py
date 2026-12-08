@@ -119,14 +119,15 @@ class Settings(BaseSettings):
     )
     CHAT_MAX_OUTPUT_TOKENS: int = 8192
     SKILL_ACCEPTANCE_ENABLED: bool = True
+    SKILL_ACCEPTANCE_MODEL: str = ""
     SKILL_ACCEPTANCE_TIMEOUT: float = Field(default=25, ge=2, le=45)
-    SKILL_ACCEPTANCE_MAX_OUTPUT_TOKENS: int = Field(default=1800, ge=512, le=4096)
+    SKILL_ACCEPTANCE_MAX_OUTPUT_TOKENS: int = Field(default=768, ge=256, le=4096)
     CHAT_WEB_SEARCH_PROVIDER: Literal['bailian', 'mcp'] = 'bailian'
     # 对话前确定性检索：只注入分数达标的片段，降低对模型自觉调用工具的依赖。
     CHAT_PREFETCH_ENABLED: bool = True
     CHAT_PREFETCH_TOP_K: int = Field(default=4, ge=1, le=8)
     CHAT_PREFETCH_MIN_SCORE: float = Field(default=0.01, ge=0.0, le=1.0)
-    CHAT_PREFETCH_KEEP_RATIO: float = Field(default=0.15, ge=0.0, le=1.0)
+    CHAT_PREFETCH_KEEP_RATIO: float = Field(default=0.35, ge=0.0, le=1.0)
     CHAT_WEB_SEARCH_MAX_OUTPUT_TOKENS: int = Field(default=768, ge=128, le=2048)
     # Native search adds provider-side context, beyond the user's short query.
     CHAT_WEB_SEARCH_INPUT_RESERVE: int = Field(default=8192, ge=1024, le=64000)
@@ -153,8 +154,6 @@ class Settings(BaseSettings):
     EVALUATION_METRIC_MAX_RETRIES: int = Field(default=1, ge=0, le=2)
     MATCH_REASONING_EFFORT: Literal["none", "low", "medium", "xhigh"] = "none"
     MATCH_ENABLE_THINKING: bool = False
-    # GLM-5.3 always thinks and uses a different effort vocabulary from Qwen.
-    GLM_MATCH_REASONING_EFFORT: Literal["low", "high", "max"] = "low"
     ANALYSIS_CACHE_ENABLED: bool = True
     REDIS_URL: str = "redis://127.0.0.1:6379/0"
     ANALYSIS_CACHE_TTL: int = 86400
@@ -194,16 +193,17 @@ class Settings(BaseSettings):
     # 阿里云百炼
     DASHSCOPE_API_KEY: str = ""
 
-    # 聊天模型继续使用百炼 OpenAI 兼容接口。
+    # 主语言模型可独立切换，百炼 OCR 和 Embedding 仍使用百炼凭据。
+    CHAT_LLM_PROVIDER: Literal["bailian", "mimo"] = "bailian"
     BAILIAN_BASE_URL: str = (
         "https://dashscope.aliyuncs.com/compatible-mode/v1"
     )
     BAILIAN_CHAT_MODEL: str = "deepseek-v4.1-flash"
     BAILIAN_SUMMARY_MODEL: str = "deepseek-v4.1-flash"
     BAILIAN_EXPLICIT_CACHE_ENABLED: bool = True
-    BAILIAN_EXPLICIT_CACHE_MODELS: str = "qwen3.8-flash,qwen3.7-flash,qwen-flash,qwen-plus"
+    BAILIAN_EXPLICIT_CACHE_MODELS: str = "auto"
     # Character heuristic; provider's >=1024-token requirement remains authoritative.
-    BAILIAN_CACHE_MIN_PREFIX_CHARS: int = Field(default=8192, ge=1024, le=200000)
+    BAILIAN_CACHE_MIN_PREFIX_CHARS: int = Field(default=2048, ge=512, le=200000)
 
     # 文档解析 OCR 使用的视觉模型；qwen-vl-ocr 系列为文档文字提取专精。
     BAILIAN_OCR_MODEL: str = "qwen-vl-ocr-2025-11-20"
@@ -212,6 +212,7 @@ class Settings(BaseSettings):
     OCR_PROVIDER: Literal["bailian", "mimo", "openai", "local"] = "bailian"
     MIMO_API_KEY: str = Field(default="", repr=False)
     MIMO_BASE_URL: str = "https://api.xiaomimimo.com/v1"
+    MIMO_CHAT_MODEL: str = "mimo-v2.6-flash"
     MIMO_OCR_MODEL: str = "mimo-v2.6-flash"
     # Any OpenAI-compatible OCR endpoint: LM Studio, Ollama, vLLM, etc.
     # OCR_API_KEY may stay empty for local servers that do not authenticate.
@@ -272,10 +273,10 @@ class Settings(BaseSettings):
     QWEN_TTS_STREAMING_INTERVAL: float = Field(default=.48, ge=.32, le=2.0)
     # 试听音频落盘缓存：内存缓存重启即失，落盘后每个音色只需冷启动一次。
     TTS_CACHE_DIR: str = str(Path(__file__).resolve().parents[3] / "deploy/.local/cache/tts")
-    # 常驻语音合成进程：模型只加载一次，像 ASR 一样走 unix socket。
+    # 首次合成时启动模型进程，通过 Unix socket 复用，空闲后退出。
     TTS_RESIDENT_ENABLED: bool = True
     TTS_WORKER_SOCKET: str = str(Path(__file__).resolve().parents[3] / "deploy/.local/tts-worker.sock")
-    TTS_RESIDENT_IDLE_SECONDS: int = Field(default=7200, ge=60, le=86400)
+    TTS_RESIDENT_IDLE_SECONDS: int = Field(default=180, ge=60, le=86400)
     TTS_RESIDENT_TIMEOUT: float = Field(default=180, ge=10, le=600)
 
     # 云端朗读。MIMO_TTS_MODEL 留空时 TTS_PROVIDER=mimo 会自动降级到浏览器本机语音，
@@ -376,6 +377,11 @@ class Settings(BaseSettings):
     KNOWLEDGE_PROVIDER: Literal["milvus"] = "milvus"
     KNOWLEDGE_INDEX_TIMEOUT: float = 300.0
     KNOWLEDGE_INDEX_MAX_CALLS: int = 200
+    # 共享知识库轻量 LLM Wiki 编译与上下文控制
+    WIKI_AUTO_COMPILE_ENABLED: bool = True
+    WIKI_COMPILE_BATCH_SIZE: int = Field(default=3, ge=1, le=10)
+    WIKI_COMPILE_CONCURRENCY: int = Field(default=2, ge=1, le=4)
+    WIKI_PAGE_MAX_SOURCE_CHARS: int = Field(default=12000, ge=2000, le=40000)
 
     # MCP：仅允许经过加固的本地镜像；绝不回退到本机 npx。
     MCP_ENABLED: bool = True
@@ -554,33 +560,34 @@ class Settings(BaseSettings):
 
     @property
     def web_search_provider(self) -> Literal['bailian', 'mcp']:
-        # Bailian's GLM chat endpoint supports tool calling but has no native web_search tool.
-        model = self.BAILIAN_CHAT_MODEL.strip().casefold().removeprefix('zhipu/')
-        return 'mcp' if model.startswith('glm-') else self.CHAT_WEB_SEARCH_PROVIDER
+        return self.CHAT_WEB_SEARCH_PROVIDER
+
+    @property
+    def chat_model(self) -> str:
+        return self.MIMO_CHAT_MODEL if self.CHAT_LLM_PROVIDER == "mimo" else self.BAILIAN_CHAT_MODEL
+
+    @property
+    def summary_model(self) -> str:
+        return self.MIMO_CHAT_MODEL if self.CHAT_LLM_PROVIDER == "mimo" else self.BAILIAN_SUMMARY_MODEL
 
     @property
     def chat_model_options(self) -> dict:
-        model = self.BAILIAN_CHAT_MODEL.strip().casefold().removeprefix('zhipu/')
-        return {'reasoning_effort': 'low'} if model == 'glm-5.3' else {}
+        return {}
 
     @property
     def match_model_options(self) -> dict:
         # Only pass this option to models with documented provider support.
-        if self.BAILIAN_CHAT_MODEL.lower() in ("glm-5.3", "zhipu/glm-5.3"):
-            return {"reasoning_effort": self.GLM_MATCH_REASONING_EFFORT}
-        if self.BAILIAN_CHAT_MODEL.startswith("qwen3.8-flash"):
+        if self.chat_model.startswith("qwen3.8-"):
             return {"reasoning_effort": self.MATCH_REASONING_EFFORT}
-        if self.BAILIAN_CHAT_MODEL.startswith("qwen3.7-flash"):
+        if self.chat_model.startswith("qwen3.7-flash"):
             return {"enable_thinking": self.MATCH_ENABLE_THINKING}
         return {}
 
     @property
     def plan_model_options(self) -> dict:
-        if self.BAILIAN_CHAT_MODEL.strip().casefold().removeprefix("zhipu/") == "glm-5.3":
-            return {"reasoning_effort": "low"}
-        if self.BAILIAN_CHAT_MODEL.startswith("qwen3.8-flash"):
+        if self.chat_model.startswith("qwen3.8-"):
             return {"reasoning_effort": self.PLAN_REASONING_EFFORT}
-        if self.BAILIAN_CHAT_MODEL.startswith("qwen3.7-flash"):
+        if self.chat_model.startswith("qwen3.7-flash"):
             return {"enable_thinking": self.PLAN_ENABLE_THINKING}
         return {}
 

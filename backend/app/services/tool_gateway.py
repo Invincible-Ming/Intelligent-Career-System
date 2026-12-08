@@ -168,12 +168,13 @@ class ToolGateway:
                 logger.warning("工具中断记录未完成，将保留未确认的执行尝试")
 
     def __init__(self, owner_id, *, scope_id=None, scope_type="chat", web_allowed=False, store=None, guard=None,
-                 allowed_tools=None, artifact_store=None):
+                 allowed_tools=None, artifact_store=None, public_knowledge_only=False):
         self.owner_id = uuid.UUID(str(owner_id))
         self.scope_id = uuid.UUID(str(scope_id)) if scope_id else uuid.uuid4()
         self.id = uuid.uuid5(self.owner_id, f"{scope_type}:{self.scope_id}")
         self.scope_type, self.web_allowed = scope_type, bool(web_allowed)
         self.allowed_tools = ALLOWED_TOOLS if allowed_tools is None else ALLOWED_TOOLS.intersection(allowed_tools)
+        self.public_knowledge_only = bool(public_knowledge_only)
         self.store, self.guard = store or ToolStore(), guard
         self.artifact_store = artifact_store or ContextArtifactStore(self.owner_id, self.scope_id)
         self.handlers = {}
@@ -285,6 +286,8 @@ class ToolGateway:
         check_operation_deadline()
         if self.guard:
             self.guard()
+        if self.public_knowledge_only and name == "search_career_knowledge":
+            args = {**args, "document_type": "knowledge"}
         canonical = json.dumps(args, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
         digest = hashlib.sha256(canonical.encode()).hexdigest()
         if self.halted:
@@ -304,17 +307,22 @@ class ToolGateway:
                 await self.store.reject(self.id, tool=name, args_hash=digest, error_code=denied)
                 self.halted = True
                 return failure(denied)
-            if name == "search_web" and (
-                not isinstance(args.get("query"), str)
-                or not args["query"].strip()
-                or len(args["query"]) > 300
-                or type(args.get("count", 5)) is not int
-                or not 1 <= args.get("count", 5) <= 5
-            ):
-                await self.store.reject(
-                    self.id, tool=name, args_hash=digest, error_code="invalid_parameters", terminal=False
-                )
-                return failure("invalid_parameters")
+            if name == "search_web":
+                raw_count = args.get("count", 5)
+                if type(raw_count) is int:
+                    clamped = max(1, min(5, raw_count))
+                    if clamped != raw_count:
+                        args = {**args, "count": clamped}
+                else:
+                    await self.store.reject(
+                        self.id, tool=name, args_hash=digest, error_code="invalid_parameters", terminal=False
+                    )
+                    return failure("invalid_parameters")
+                if not isinstance(args.get("query"), str) or not args["query"].strip() or len(args["query"]) > 300:
+                    await self.store.reject(
+                        self.id, tool=name, args_hash=digest, error_code="invalid_parameters", terminal=False
+                    )
+                    return failure("invalid_parameters")
         except Exception:
             self.halted = True
             return failure("audit_unavailable")

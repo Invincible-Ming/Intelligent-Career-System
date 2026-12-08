@@ -99,7 +99,10 @@ async def test_receipt_stream_repair_history_execution_and_owner_scope(db, monke
         detail = (await client.get('/api/executions/skill:' + message_id)).json()
         assert detail['skill_acceptance'] == receipt and detail['answer'] == draft
         assert detail['next_action']['href'] == '/chat/' + conversation_id
+        status = (await client.get('/api/executions/skill:' + message_id + '/status')).json()
+        assert status['status'] == 'completed' and 'answer' not in status
         client.headers['Authorization'] = 'Bearer ' + other_token
+        assert (await client.get('/api/executions/skill:' + message_id + '/status')).status_code == 404
         assert (await client.get('/api/executions/skill:' + message_id)).status_code == 404
         assert (await client.get('/api/executions?kind=skill')).json()['items'] == []
 

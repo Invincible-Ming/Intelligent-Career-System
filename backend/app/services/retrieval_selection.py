@@ -8,6 +8,11 @@ def chunk_identity(row):
             'chunk_hash': hashlib.sha256(str(row.get('content') or '').encode()).hexdigest()}
 
 
+_REFERENCE_HEADING = re.compile(
+    r'#{1,6}\s*(?:参考资料|参考文献|参考来源|延伸阅读|references)\s*$', re.I,
+)
+
+
 def heading_only(content: str) -> bool:
     """Recognise structural Markdown, not short factual answers.
 
@@ -24,9 +29,22 @@ def heading_only(content: str) -> bool:
     return all(re.fullmatch(r'#{1,6}\s+\S.*', line) for line in lines)
 
 
+def reference_only(content: str) -> bool:
+    """Exclude standalone bibliography/attribution sections that lack primary evidence."""
+    lines = [line.strip() for line in content.splitlines() if line.strip()]
+    if lines and lines[0].startswith('章节：'):
+        lines = lines[1:]
+    if not lines or not _REFERENCE_HEADING.fullmatch(lines[0]):
+        return False
+    return not any(re.fullmatch(r'#{1,6}\s+\S.*', line) for line in lines[1:])
+
+
 def evidence_candidates(results):
-    """Remove empty/structural hits before score-relative thresholding."""
-    return [row for row in results if not heading_only(str(row.get('content') or ''))]
+    """Remove empty, structural, or bibliography-only hits before thresholding."""
+    return [
+        row for row in results
+        if not heading_only(text := str(row.get('content') or '')) and not reference_only(text)
+    ]
 
 
 def select_distinct(results, *, top_k, enabled=True, threshold=0.9):
@@ -40,10 +58,10 @@ def select_distinct(results, *, top_k, enabled=True, threshold=0.9):
     for row in results:
         if len(selected) >= top_k:
             break
-        # No verified body belongs to a title-only hit. Do not guess a neighbour
-        # or consume a final slot: backfill from the remaining ranked pool. This
-        # evidence guard applies independently of the overlap ablation switch.
-        if heading_only(str(row.get('content') or '')):
+        # No verified body belongs to a title-only or bibliography-only hit.
+        # Do not consume a final slot: backfill from the remaining ranked pool.
+        raw_text = str(row.get('content') or '')
+        if heading_only(raw_text) or reference_only(raw_text):
             continue
         if not enabled:
             selected.append(row)

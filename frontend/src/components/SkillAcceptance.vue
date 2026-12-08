@@ -18,6 +18,9 @@ const labels: Record<string, string> = {
       /><span>{{ labels[receipt.status] || "技能验收记录" }}</span
       ><small v-if="receipt.corrections"
         >已自动修正 {{ receipt.corrections }} 次</small
+      ><small v-if="receipt.headings_aligned">已对齐章节标题</small
+      ><small v-if="receipt.draft_retained">已保留初稿</small
+      ><small v-if="receipt.draft_retained && receipt.quote_diagnostics?.length">引用待核对</small
       ><small v-if="receipt.status === 'not_checked' && receipt.issues?.length">
         · {{ receipt.issues[0].label }}
       </small>
@@ -50,6 +53,18 @@ const labels: Record<string, string> = {
           {{ issue.label }}
         </li>
       </ul>
+      <div v-if="receipt.missing_sections?.length">
+        <p class="muted">未通过的章节</p>
+        <ul>
+          <li v-for="section in receipt.missing_sections" :key="section">{{ section }}</li>
+        </ul>
+      </div>
+      <div v-if="receipt.quote_diagnostics?.length">
+        <p class="muted">建议核对原文后再使用这份初稿。</p>
+        <ul>
+          <li v-for="diagnostic in receipt.quote_diagnostics" :key="diagnostic">{{ diagnostic }}</li>
+        </ul>
+      </div>
       <details v-if="receipt.evidence?.length" class="plain-details">
         <summary>原文依据 · {{ receipt.evidence.length }} 项代表性主张</summary>
         <article
@@ -61,6 +76,7 @@ const labels: Record<string, string> = {
           <blockquote>{{ proof.quote }}</blockquote>
           <small class="muted"
             >{{ proof.source_label
+            }}{{ proof.paragraph_id ? " · 段落 " + proof.paragraph_id : ""
             }}{{ proof.truncated ? " · 原文为节选" : "" }}</small
           >
         </article>

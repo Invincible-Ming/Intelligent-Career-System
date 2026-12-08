@@ -201,8 +201,6 @@ async function exit() {
 }
 onMounted(() => {
   void load();
-  // Warm every voice preview in the background so switching voices is instant.
-  void api("/interview-sessions/voice-preview/warm", "POST").catch(() => {});
   void api("/interview-sessions/options")
     .then((r) => (options.value = r))
     .catch(notify);

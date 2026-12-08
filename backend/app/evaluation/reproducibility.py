@@ -20,7 +20,8 @@ def runtime_snapshot():
              'services/knowledge_index.py', 'services/local_models.py', 'services/reranker_service.py',
              'services/chunk_context.py', 'services/retrieval_context.py', 'services/bm25_service.py',
              'services/document_projection.py', 'services/retrieval_access.py', 'services/chat_prefetch.py',
-             'services/chat_evidence.py', 'services/retrieval_selection.py', 'evaluation/runner.py')
+             'services/chat_evidence.py', 'services/retrieval_selection.py', 'evaluation/runner.py',
+             'evaluation/wiki_comparison.py', 'services/public_wiki.py')
     root = Path(__file__).parents[1]
     packages = {}
     for package in ('ragas', 'langchain-core', 'pydantic'):

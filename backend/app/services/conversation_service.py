@@ -7,13 +7,13 @@ from sqlalchemy import func, select, update
 from sqlalchemy.orm import raiseload
 
 from app.core.config import settings
-from app.core.models import Conversation, Message
+from app.core.models import Conversation, Message, SkillDraft
 
 
 class ConversationService:
     async def create_conversation(self, *, session, owner_id: uuid.UUID, title='新对话'):
         conversation = Conversation(owner_id=owner_id, user_id=str(owner_id), title=title,
-                                    model=settings.BAILIAN_CHAT_MODEL, meta_data={})
+                                    model=settings.chat_model, meta_data={})
         session.add(conversation)
         await session.commit()
         return conversation
@@ -22,7 +22,8 @@ class ConversationService:
         return (await session.execute(select(Conversation).options(raiseload(Conversation.messages)).where(
             Conversation.id == conversation_id, Conversation.owner_id == owner_id))).scalar_one_or_none()
 
-    async def add_message(self, *, session, owner_id, conversation_id, role, content, tokens=None, metadata=None):
+    async def add_message(self, *, session, owner_id, conversation_id, role, content, tokens=None, metadata=None,
+                          skill_draft=None, draft_finish_reason='stop'):
         if role not in ('user', 'assistant'):
             raise ValueError('不支持的消息角色')
         result = await session.execute(update(Conversation).where(
@@ -33,6 +34,9 @@ class ConversationService:
         message = Message(conversation_id=conversation_id, role=role, content=content,
                           tokens=tokens, meta_data=metadata or {})
         session.add(message)
+        if skill_draft is not None:
+            await session.flush()
+            session.add(SkillDraft(message_id=message.id, content=skill_draft, finish_reason=draft_finish_reason[:40]))
         await session.commit()
         return message
 

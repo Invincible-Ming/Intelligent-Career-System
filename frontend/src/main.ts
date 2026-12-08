@@ -31,6 +31,10 @@ const router = createRouter({
     {
       path: "/knowledge",
       component: () => import("./views/KnowledgeView.vue"),
+      props: ({ query }) => ({
+        wikiSlug: typeof query.wiki === "string" && /^[a-z0-9][a-z0-9_-]{0,127}$/i.test(query.wiki)
+          ? query.wiki : undefined,
+      }),
     },
     {
       path: "/career",

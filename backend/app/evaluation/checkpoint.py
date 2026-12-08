@@ -44,6 +44,8 @@ class EvaluationCheckpoint:
                 raise ValueError("评测进度文件包含无效的结果记录")
             if result is not None and result.get("status") == "success":
                 cases[key] = {"result": result}
+            elif isinstance(case.get("wiki_answer"), dict):
+                cases[key] = {"wiki_answer": case["wiki_answer"]}
         return cases
 
     def case(self, config: dict, test_case: dict):

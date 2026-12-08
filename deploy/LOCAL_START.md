@@ -31,6 +31,8 @@ CAREER_PYTHON=/你的环境/bin/python ./start.sh
 5. 优先复用小程序配置中仍可用的 cpolar HTTPS 隧道；否则启动 cpolar，验证公网地址后自动更新 `backend/.env` 的 `CORS_ORIGINS`。
 6. 启动本机 `127.0.0.1:8000` 的后端，验证数据库健康、登录来源校验和公网连通性，将同一个地址写入小程序 `config.local.ts`，再输出地址。
 
+cpolar 无法建立可用的 HTTPS 入口时，启动器会提示公网失败，并继续启动本机 Web、后端和 Worker。本次保留小程序原有的开发地址。公网恢复后，重新运行原启动命令即可获取并同步可用地址。
+
 完成后可以关闭启动终端，服务仍在后台运行。启动过程及各服务日志保存在：
 
 ```text
@@ -108,7 +110,7 @@ Redis 配置不存在时调用项目已有 `setup_redis.py` 生成；已有配�
 cpolar 地址；手工启动的 cpolar 始终保留，不归脚本停止。脚本新建的隧道由脚本管理，
 请求检查器仅绑定本机回环地址，不对公网开放。
 
-默认使用 `cn` 节点，指定其他地区可使用：
+默认使用 `cn` 节点。在 `backend/.env` 中设置 `CAREER_CPOLAR_REGION=cn_top` 可以让项目后续启动时使用指定节点。临时指定其他地区可使用：
 
 ```bash
 CAREER_CPOLAR_REGION=hk ./start.sh

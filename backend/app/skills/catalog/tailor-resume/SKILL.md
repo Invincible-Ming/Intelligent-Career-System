@@ -10,7 +10,7 @@ metadata:
   web-recommended: 'false'
 acceptance:
   profile: career-delivery-v1
-  version: '1.0'
+  version: '1.1'
   sections:
   - 岗位与经历对应
   - 建议替换段落

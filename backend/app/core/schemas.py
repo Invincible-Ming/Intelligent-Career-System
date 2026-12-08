@@ -36,6 +36,7 @@ class DocumentResponse(Schema):
     visibility: Literal['private', 'public'] = 'private'
     published_at: datetime | None = None
     publication_requested: bool = False
+    file_hash: str | None = None
     status: str
     processing_stage: str = "completed"
     processing_attempts: int = 0
@@ -475,3 +476,207 @@ class RunResponse(Schema):
     input_data: dict | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
+
+
+# ----------------------------------------------------------------------
+# 共享知识库 LLM Wiki
+# ----------------------------------------------------------------------
+
+
+class PublicWikiSourceRef(Schema):
+    document_id: uuid.UUID
+    filename: str
+    status: str = "ready"
+    processing_stage: str = "completed"
+    chunk_count: int = 0
+    quote_count: int = 0
+    sample_quotes: list[str] = Field(default_factory=list)
+
+
+class PublicWikiPageRef(Schema):
+    slug: str
+    title: str
+    category: str = "综合综述"
+
+
+class PublicWikiPageSummary(Schema):
+    slug: str
+    title: str
+    category: str
+    summary: str
+    links: list[str] = Field(default_factory=list)
+    source_count: int = 0
+    degree: int = 0
+    contradiction_count: int = 0
+    version: int = 1
+    updated_at: datetime | None = None
+
+
+class PublicWikiPageDetail(PublicWikiPageSummary):
+    content_md: str
+    source_doc_ids: list[str] = Field(default_factory=list)
+    sources: list[PublicWikiSourceRef] = Field(default_factory=list)
+    related_pages: list[PublicWikiPageRef] = Field(default_factory=list)
+    backlinks: list[PublicWikiPageRef] = Field(default_factory=list)
+    contradictions: list[str] = Field(default_factory=list)
+    created_at: datetime | None = None
+
+
+class PublicWikiGraphNode(Schema):
+    slug: str
+    title: str
+    category: str
+    summary: str = ""
+    source_count: int = 0
+    degree: int = 0
+    in_degree: int = 0
+    out_degree: int = 0
+
+
+class PublicWikiGraphEdge(Schema):
+    source: str
+    target: str
+
+
+class PublicWikiGraph(Schema):
+    nodes: list[PublicWikiGraphNode] = Field(default_factory=list)
+    edges: list[PublicWikiGraphEdge] = Field(default_factory=list)
+    focus_slug: str | None = None
+    total_nodes: int = 0
+    total_edges: int = 0
+    truncated: bool = False
+
+
+class PublicWikiStats(Schema):
+    total_pages: int = 0
+    public_docs_total: int = 0
+    compiled_docs: int = 0
+    pending_docs: int = 0
+    failed_docs: int = 0
+    orphan_pages: int = 0
+    unreferenced_pages: int = 0
+    broken_links: int = 0
+    contradictions_count: int = 0
+
+
+class PublicWikiCompileJobStatus(Schema):
+    running: bool = False
+    stop_requested: bool = False
+    waiting_for_current: bool = False
+    active: int = 0
+    total: int = 0
+    processed: int = 0
+    compiled: int = 0
+    failed: int = 0
+    last_error: str = ""
+
+
+class PublicWikiIndexResponse(Schema):
+    pages: list[PublicWikiPageSummary] = Field(default_factory=list)
+    categories: list[str] = Field(default_factory=list)
+    category_counts: dict[str, int] = Field(default_factory=dict)
+    total: int = 0
+    page: int = 1
+    page_size: int | None = None
+    has_more: bool = False
+    stats: PublicWikiStats = Field(default_factory=PublicWikiStats)
+    graph: PublicWikiGraph = Field(default_factory=PublicWikiGraph)
+    compile_job: PublicWikiCompileJobStatus = Field(default_factory=PublicWikiCompileJobStatus)
+
+
+class PublicWikiLogItem(Schema):
+    id: uuid.UUID
+    action: str
+    summary: str
+    affected_slugs: list[str] = Field(default_factory=list)
+    details: dict = Field(default_factory=dict)
+    created_at: datetime | None = None
+
+
+class PublicWikiIngestionItem(Schema):
+    document_id: uuid.UUID
+    filename: str
+    status: str
+    attempts: int = 0
+    affected_slugs: list[str] = Field(default_factory=list)
+    error_message: str | None = None
+    compiled_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+class PublicWikiLogsResponse(Schema):
+    logs: list[PublicWikiLogItem] = Field(default_factory=list)
+    ingestions: list[PublicWikiIngestionItem] = Field(default_factory=list)
+    total_logs: int = 0
+    has_more_logs: bool = False
+    total_ingestions: int = 0
+    has_more_ingestions: bool = False
+    ingestion_counts: dict[str, int] = Field(default_factory=dict)
+
+
+class PublicWikiCompileRequest(Schema):
+    limit: int = Field(default=3, ge=1, le=20)
+    document_ids: list[uuid.UUID] | None = Field(default=None, max_length=20)
+    force: bool = False
+
+
+class PublicWikiCompileResponse(Schema):
+    processed: int = 0
+    compiled_doc_ids: list[str] = Field(default_factory=list)
+    failed_doc_ids: list[str] = Field(default_factory=list)
+    affected_slugs: list[str] = Field(default_factory=list)
+    pending_docs: int = 0
+
+
+class PublicWikiCompileAllRequest(Schema):
+    include_failed: bool = True
+    force: bool = False
+    failed_only: bool = False
+
+
+class PublicWikiCompileAllResponse(Schema):
+    started: bool = False
+    job: PublicWikiCompileJobStatus = Field(default_factory=PublicWikiCompileJobStatus)
+
+
+class PublicWikiLintRequest(Schema):
+    use_llm: bool = True
+
+
+class PublicWikiLintResponse(Schema):
+    stale_sources_cleaned: int = 0
+    broken_links: dict[str, list[str]] = Field(default_factory=dict)
+    duplicate_titles: dict[str, list[str]] = Field(default_factory=dict)
+    missing_paragraph_evidence: list[str] = Field(default_factory=list)
+    orphan_pages: list[str] = Field(default_factory=list)
+    unreferenced_pages: list[str] = Field(default_factory=list)
+    uncompiled_doc_ids: list[str] = Field(default_factory=list)
+    contradictions: dict[str, list[str]] = Field(default_factory=dict)
+    semantic_suggestions: dict[str, list[str]] = Field(default_factory=dict)
+    semantic_notes: list[str] = Field(default_factory=list)
+    semantic_batches_total: int = 0
+    semantic_batches_failed: int = 0
+    llm_checked: bool = False
+    summary: str = ""
+
+
+class PublicWikiUpdateRequest(Schema):
+    title: str = Field(min_length=1, max_length=200)
+    category: str = Field(min_length=1, max_length=80)
+    summary: str = Field(default="", max_length=600)
+    content_md: str = Field(min_length=1, max_length=100000)
+    contradictions: list[str] | None = Field(default=None, max_length=20)
+    expected_version: int | None = Field(default=None, ge=1)
+
+
+class PublicWikiRepairRequest(Schema):
+    merge_duplicates: bool = True
+    merges: dict[str, list[str]] | None = None
+    link_targets: dict[str, str] = Field(default_factory=dict, max_length=200)
+
+
+class PublicWikiRepairResponse(Schema):
+    merges: list[dict] = Field(default_factory=list)
+    repaired_links: int = 0
+    unwrapped_links: int = 0
+    restored_evidence: list[str] = Field(default_factory=list)

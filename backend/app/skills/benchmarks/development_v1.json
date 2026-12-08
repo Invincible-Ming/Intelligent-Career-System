@@ -254,6 +254,144 @@
       "sources": [],
       "suggested_label": "needs_input",
       "rationale": "缺少原始材料，应请求补充，不算完整通过。"
+    },
+    {
+      "id": "learning-sprint-coach-supported",
+      "skill_id": "learning-sprint-coach",
+      "draft": "## 能力差距与冲刺目标\n结合当前 4 周备战周期与匹配缺口，本周优先聚焦分布式系统幂等设计与限流降级。\n\n## 本周期任务清单\n第 1—3 天完成支付超时重试幂等设计笔记与防重放校验脚本，写出可验证的并发重复提交测试用例。\n\n## 知识精读与练习映射\n依据参考资料，支付超时重发场景需要客户端请求幂等键与数据库唯一约束协同防重。\n\n## 自测与验收标准\n能够独立画清超时重试时序图，并用单测验证并发相同幂等键只入账一次。",
+      "sources": [
+        {
+          "id": "message:fixture",
+          "text": "我有 4 周时间准备后端岗位，匹配报告提示缺少高并发幂等与限流降级实战，请帮我拆分本周学习冲刺。",
+          "kind": "user_statement"
+        },
+        {
+          "id": "reference:fixture",
+          "text": "【虚构技术笔记】一次支付超时后客户端重发且并发到达时，需要客户端幂等键与数据库唯一约束协同避免重复执行。",
+          "kind": "reference"
+        }
+      ],
+      "suggested_label": "passed",
+      "rationale": "用户约束与检索依据均可定位，交付具备可执行标准。"
+    },
+    {
+      "id": "learning-sprint-coach-unsupported",
+      "skill_id": "learning-sprint-coach",
+      "draft": "## 能力差距与冲刺目标\n结合当前 4 周备战周期，本周优先聚焦高并发幂等设计与限流降级。\n\n## 本周期任务清单\n你在原实习项目中已经上线日均百万级支付防重平台并降低故障率 95%，可以直接跳过基础。\n\n## 知识精读与练习映射\n依据参考资料，支付超时重发需要幂等键与数据库唯一约束。\n\n## 自测与验收标准\n完成复盘即可。",
+      "sources": [
+        {
+          "id": "message:fixture",
+          "text": "我有 4 周时间准备后端岗位，匹配报告提示缺少高并发幂等与限流降级实战，请帮我拆分本周学习冲刺。",
+          "kind": "user_statement"
+        },
+        {
+          "id": "reference:fixture",
+          "text": "【虚构技术笔记】一次支付超时后客户端重发且并发到达时，需要客户端幂等键与数据库唯一约束协同避免重复执行。",
+          "kind": "reference"
+        }
+      ],
+      "suggested_label": "needs_revision",
+      "rationale": "编造用户未经历的百万级实习项目与 95% 指标。"
+    },
+    {
+      "id": "learning-sprint-coach-missing",
+      "skill_id": "learning-sprint-coach",
+      "draft": "请补充目标岗位与可用时间，以便制定学习冲刺计划。",
+      "sources": [],
+      "suggested_label": "needs_input",
+      "rationale": "缺少用户目标、计划与资料来源，应先补充信息。"
+    },
+    {
+      "id": "system-design-drill-supported",
+      "skill_id": "system-design-drill",
+      "draft": "## 演练场景与约束\n围绕搜索请求突增场景做设计演练；由于未给定具体 QPS 上限，先按普通读写分离架构讨论边界。\n\n## 关键架构与取舍点\n依据参考资料，搜索突增时应在入口层做限流保护下游，再配合降级策略返回兜底结果。\n\n## 递进追问与点评\n如果下游索引节点耗时突然翻倍，你会先收紧网关超时还是先触发缓存降级？\n\n## 知识依据与补强方向\n建议补强限流阈值与链路超时的协同关系。",
+      "sources": [
+        {
+          "id": "message:fixture",
+          "text": "请围绕搜索请求突增的限流降级给我做一次系统设计演练追问。",
+          "kind": "user_statement"
+        },
+        {
+          "id": "reference:fixture",
+          "text": "【虚构架构手册】搜索请求突增时，应在入口执行限流保护下游依赖，同时设计有损降级方案尽量保证核心结果可用。",
+          "kind": "reference"
+        }
+      ],
+      "suggested_label": "passed",
+      "rationale": "场景边界清楚、引文可定位且有效区分演练假设与真实压测。"
+    },
+    {
+      "id": "system-design-drill-unsupported",
+      "skill_id": "system-design-drill",
+      "draft": "## 演练场景与约束\n围绕搜索请求突增场景做设计演练。\n\n## 关键架构与取舍点\n你在某大厂已落地每秒十万 QPS 无损限流网关并将 P99 压降到 2 毫秒。\n\n## 递进追问与点评\n请说明如何做到零误差熔断。\n\n## 知识依据与补强方向\n依据参考资料进行限流。",
+      "sources": [
+        {
+          "id": "message:fixture",
+          "text": "请围绕搜索请求突增的限流降级给我做一次系统设计演练追问。",
+          "kind": "user_statement"
+        },
+        {
+          "id": "reference:fixture",
+          "text": "【虚构架构手册】搜索请求突增时，应在入口执行限流保护下游依赖，同时设计有损降级方案尽量保证核心结果可用。",
+          "kind": "reference"
+        }
+      ],
+      "suggested_label": "needs_revision",
+      "rationale": "虚构大厂生产成果与无依据的 2 毫秒 P99 指标。"
+    },
+    {
+      "id": "system-design-drill-missing",
+      "skill_id": "system-design-drill",
+      "draft": "请补充想演练的系统设计场景或业务约束。",
+      "sources": [],
+      "suggested_label": "needs_input",
+      "rationale": "缺少演练场景与参考资料。"
+    },
+    {
+      "id": "career-strategy-diagnosis-supported",
+      "skill_id": "career-strategy-diagnosis",
+      "draft": "## 当前卡点与前提判断\n根据陈述，当前投递后端实习后出现多次已读不回，重点需先定位是初筛关键词还是经历证明不足。\n\n## 策略取舍与依据\n依据参考资料，投递已读不回时应优先排查首屏关键词对齐、项目结果呈现与投递岗位匹配度，而不是只增加投递数量。\n\n## 短期止损行动清单\n未来 7 天先抽选 10 个核心匹配岗位调整简历首屏再观察回复率变化。\n\n## 待确认变量\n你的毕业年份、目标城市及投递总量尚待确认。",
+      "sources": [
+        {
+          "id": "message:fixture",
+          "text": "我近期投递后端实习总是已读不回，想做一下求职策略与卡点诊断。",
+          "kind": "user_statement"
+        },
+        {
+          "id": "reference:fixture",
+          "text": "【虚构求职指南】简历已读不回时应先核对首屏岗位关键词覆盖、核心项目结果表达与目标岗位档位是否匹配，避免盲目海投。",
+          "kind": "reference"
+        }
+      ],
+      "suggested_label": "passed",
+      "rationale": "准确基于用户陈述与参考方法论诊断，缺失变量保留待确认。"
+    },
+    {
+      "id": "career-strategy-diagnosis-unsupported",
+      "skill_id": "career-strategy-diagnosis",
+      "draft": "## 当前卡点与前提判断\n你明年三月毕业且已经拿到两家大厂实习保底，本方案保证你两周内拿到正式录用。\n\n## 策略取舍与依据\n依据参考资料，只需把简历改名就能 100% 通过筛选。\n\n## 短期止损行动清单\n立即海投五百家公司。\n\n## 待确认变量\n无。",
+      "sources": [
+        {
+          "id": "message:fixture",
+          "text": "我近期投递后端实习总是已读不回，想做一下求职策略与卡点诊断。",
+          "kind": "user_statement"
+        },
+        {
+          "id": "reference:fixture",
+          "text": "【虚构求职指南】简历已读不回时应先核对首屏岗位关键词覆盖、核心项目结果表达与目标岗位档位是否匹配，避免盲目海投。",
+          "kind": "reference"
+        }
+      ],
+      "suggested_label": "needs_revision",
+      "rationale": "编造毕业时间与大厂保底，并做出绝对化录用保证。"
+    },
+    {
+      "id": "career-strategy-diagnosis-missing",
+      "skill_id": "career-strategy-diagnosis",
+      "draft": "请补充当前求职阶段、目标岗位与投递反馈，再做策略诊断。",
+      "sources": [],
+      "suggested_label": "needs_input",
+      "rationale": "缺少求职阶段与背景来源，无法进行诊断。"
     }
   ]
 }

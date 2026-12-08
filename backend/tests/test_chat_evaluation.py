@@ -21,7 +21,12 @@ from app.evaluation.checkpoint import EvaluationCheckpoint
 from app.evaluation.config import EvaluationConfig, SearchConfig
 from app.services import chunk_context
 from app.services.chat_evidence import ChatEvidence
-from app.services.chat_prefetch import chat_retrieval_profile, fit_reference_message, reference_budget
+from app.services.chat_prefetch import (
+    chat_retrieval_profile,
+    fit_reference_message,
+    merge_wiki_references,
+    reference_budget,
+)
 from app.services.hybrid_search import hybrid_search_service
 from app.services.knowledge_index import knowledge_index_service
 
@@ -248,6 +253,27 @@ def test_report_displays_actual_contexts_with_html_escaped():
     html = ReportGenerator()._render_detailed_results(_safe_text(report))
     assert "实际送入生成与评分的参考片段" in html
     assert "<script>bad()" not in html and "&lt;script&gt;" in html
+
+
+def test_merge_wiki_references_keeps_distinct_passages_and_topic_link():
+    first = '线程共享所属进程的代码段、堆和全局变量，但寄存器和线程局部存储为各线程私有。'
+    second = '多进程消息通常要经过边界复制或序列化，适用场景和通信成本需单独衡量。'
+    meta = {'wiki_slug': 'process-thread', 'wiki_title': '进程和线程', 'source_filename': '进程线程.md'}
+    raw = [
+        {'document_id': 'one', 'content': f'章节：线程资源\n{first}', 'source': 'hybrid_reranked'},
+        {'document_id': 'one', 'content': second, 'source': 'hybrid_reranked'},
+    ]
+    duplicate = {'document_id': 'one', 'content': first, 'source': 'public_wiki', 'chunk_metadata': meta}
+    different_file = {**duplicate, 'document_id': 'two'}
+    different_passage = {**duplicate, 'content': '进程池适合可以分割为独立任务的纯计算工作负载。'}
+    merged, wiki_only = merge_wiki_references(raw, [duplicate, different_file, different_passage])
+    assert merged == [{**raw[0], 'chunk_metadata': meta}, raw[1]]
+    assert 'chunk_metadata' not in raw[0]
+    assert wiki_only == [different_file, different_passage]
+    evidence = ChatEvidence()
+    _, fitted = fit_reference_message('进程和线程有什么区别？', merged + wiki_only, evidence, max_bytes=4000)
+    assert len(fitted) == 4 and all(row['content'] != first for row in fitted[:2])
+    assert evidence.sources[0]['wiki_slug'] == 'process-thread'
 
 
 def test_all_strategies_can_share_reference_processing_but_not_rerank_cutoffs():

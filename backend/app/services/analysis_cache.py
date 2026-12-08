@@ -41,7 +41,7 @@ class AnalysisCache:
 
     def key(self, *, owner_id, kind, text, system_prompt, prompt_version, response_model):
         fingerprint = json.dumps({
-            "kind": kind, "text": text, "model": settings.BAILIAN_CHAT_MODEL,
+            "kind": kind, "text": text, "model": settings.chat_model,
             "generation_options": settings.match_model_options,
             "prompt": system_prompt, "version": prompt_version,
             "schema": response_model.model_json_schema(),

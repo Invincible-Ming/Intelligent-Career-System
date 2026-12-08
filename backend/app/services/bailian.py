@@ -1,8 +1,8 @@
 """
-阿里云百炼客户端。
+模型服务客户端。
 
 聊天模型：
-    使用百炼 OpenAI 兼容接口。
+    使用百炼或小米 MiMo 的 OpenAI 兼容接口。
 
 Embedding：
     按 EMBEDDING_PROVIDER 调用本地 Ollama 或 DashScope。
@@ -30,7 +30,13 @@ from app.core.logging_setup import log_event
 from app.core.prompts import JSON_REPAIR_INSTRUCTIONS, JSON_SCHEMA_INSTRUCTIONS, OCR_PROMPT, prompt_data
 from app.services.credits import ModelCharge
 from app.services.embed_cache import embed_cache
-from app.services.model_cache import DYNAMIC_CONTEXT_MARKER, cache_parameter_error, cached_messages, has_cache_markers
+from app.services.model_cache import (
+    DYNAMIC_CONTEXT_MARKER,
+    cache_parameter_error,
+    cached_messages,
+    has_cache_markers,
+    record_cache_unsupported,
+)
 from app.services.model_metrics import ModelObservation
 from app.services.task_memory import attach_task_memory
 
@@ -53,9 +59,12 @@ class ModelServiceError(RuntimeError):
 class StructuredOutputError(RuntimeError):
     """Safe diagnostics without retaining the model's response or source documents."""
 
-    def __init__(self, code: str, fields: list[dict[str, Any]] | None = None):
+    def __init__(self, code: str, fields: list[dict[str, Any]] | None = None, *,
+                 output_tokens: int | None = None, max_output_tokens: int | None = None):
         self.code = code
         self.fields = fields or []
+        self.output_tokens = output_tokens
+        self.max_output_tokens = max_output_tokens
         super().__init__(code)
 
 
@@ -65,7 +74,7 @@ class OcrServiceError(RuntimeError):
 
 def public_model_error(exc):
     if getattr(exc, 'code', None) in ('AllocationQuota.FreeTierOnly', 'insufficient_quota'):
-        return {'message': '百炼模型免费额度已用完，当前开启“用完即停”；请联系管理员处理模型额度。',
+        return {'message': '模型 API 额度不足，请联系管理员检查额度。',
                 'type': 'model_quota_exceeded'}
     return {'message': '回复生成失败，请稍后重试', 'type': 'server_error'}
 
@@ -88,17 +97,22 @@ def public_ocr_error(exc, provider="bailian"):
 
 
 class BailianService:
-    """百炼聊天和 Embedding，以及可独立切换的文档 OCR。"""
+    """聊天、Embedding 与 OCR 使用各自配置的服务。"""
 
     def __init__(self) -> None:
         self._chat_client: AsyncOpenAI | None = None
+        self._mimo_chat_client: AsyncOpenAI | None = None
         self._ocr_client: AsyncOpenAI | None = None
+
+    @property
+    def provider(self) -> str:
+        return settings.CHAT_LLM_PROVIDER
 
     @property
     def ocr_client(self) -> AsyncOpenAI:
         """MiMo 凭证只保留在后端，不传给文档沙箱。"""
         if settings.OCR_PROVIDER == "bailian":
-            return self.chat_client
+            return self.bailian_chat_client
         if settings.OCR_PROVIDER == "openai":
             # Local servers (LM Studio, Ollama, vLLM) usually ignore the key but
             # the SDK still requires a non-empty string.
@@ -124,8 +138,20 @@ class BailianService:
 
     @property
     def chat_client(self) -> AsyncOpenAI:
-        """延迟创建聊天模型客户端。"""
+        if self.provider != "mimo":
+            return self.bailian_chat_client
+        if not settings.MIMO_API_KEY.strip():
+            raise RuntimeError("未配置 MIMO_API_KEY")
+        if self._mimo_chat_client is None:
+            self._mimo_chat_client = AsyncOpenAI(
+                api_key=settings.MIMO_API_KEY.strip(), base_url=settings.MIMO_BASE_URL,
+                timeout=settings.MODEL_TIMEOUT, max_retries=0,
+                http_client=httpx.AsyncClient(trust_env=False, follow_redirects=False),
+            )
+        return self._mimo_chat_client
 
+    @property
+    def bailian_chat_client(self) -> AsyncOpenAI:
         if not settings.DASHSCOPE_API_KEY:
             raise RuntimeError(
                 "未配置 DASHSCOPE_API_KEY"
@@ -141,6 +167,27 @@ class BailianService:
 
         return self._chat_client
 
+    @staticmethod
+    def _mimo_options() -> dict[str, Any]:
+        # Tool turns in thinking mode require reasoning_content to be replayed.
+        return {"thinking": {"type": "disabled"}}
+
+    def _completion_params(self, params):
+        if self.provider != "mimo":
+            return params
+        if 'max_tokens' in params:
+            params['max_completion_tokens'] = params.pop('max_tokens')
+        params.pop('reasoning_effort', None)
+        extra = dict(params.get('extra_body') or {})
+        extra.pop('enable_thinking', None)
+        params['extra_body'] = {**extra, **self._mimo_options()}
+        return params
+
+    def agent_model_kwargs(self) -> dict[str, Any]:
+        client = self.chat_client
+        options = ({"extra_body": self._mimo_options()} if self.provider == "mimo" else settings.chat_model_options)
+        return {"api_key": client.api_key, "base_url": str(client.base_url), "model": settings.chat_model, **options}
+
     async def chat(
             self,
             messages: list[dict[str, str]],
@@ -155,14 +202,14 @@ class BailianService:
             max_retries: int | None = None,
             cache_reuse: bool = False,
     ) -> str:
-        """调用百炼聊天模型。"""
+        """调用已配置的聊天模型。"""
 
         if not messages:
             raise ValueError("messages 不能为空")
 
         token_limit = settings.MODEL_MAX_OUTPUT_TOKENS if output_token_limit is None else output_token_limit
         request_params: dict[str, Any] = {
-            "model": model or settings.BAILIAN_CHAT_MODEL,
+            "model": model or settings.chat_model,
             "messages": messages,
             "temperature": temperature,
             "max_tokens": min(max_output_tokens or token_limit, token_limit),
@@ -183,12 +230,13 @@ class BailianService:
         )
 
         if not response.choices:
-            raise RuntimeError(
-                "百炼聊天模型没有返回结果"
-            )
+            raise RuntimeError("聊天模型没有返回结果")
 
         if getattr(response.choices[0], "finish_reason", None) == "length":
-            raise StructuredOutputError("output_truncated")
+            raise StructuredOutputError(
+                "output_truncated", output_tokens=getattr(getattr(response, 'usage', None), 'completion_tokens', None),
+                max_output_tokens=request_params['max_tokens'],
+            )
 
         content = response.choices[0].message.content
 
@@ -209,7 +257,7 @@ class BailianService:
             model: str | None = None,
     ) -> AsyncGenerator[str, None]:
         """
-        流式调用百炼聊天模型。
+        流式调用已配置的聊天模型。
         接收系统提示词和用户提示词，返回异步生成器，逐块产出内容。
         """
 
@@ -228,8 +276,14 @@ class BailianService:
                               cache_reuse=False, on_finish=None, json_mode=False, reasoning_effort: str | None = None):
         validate_model_input(messages)
         cap = min(max_output_tokens or settings.MODEL_MAX_OUTPUT_TOKENS, settings.MODEL_MAX_OUTPUT_TOKENS)
-        model = model or settings.BAILIAN_CHAT_MODEL
-        wire = cached_messages(messages, model=model, reuse=cache_reuse)
+        model = model or settings.chat_model
+        wire = cached_messages(messages, model=model, reuse=cache_reuse and self.provider == 'bailian')
+        params = self._completion_params({
+            'model': model, 'temperature': temperature, 'stream': True,
+            'stream_options': {'include_usage': True}, 'max_tokens': cap,
+            **({'response_format': {'type': 'json_object'}} if json_mode else {}),
+            **({'reasoning_effort': reasoning_effort} if reasoning_effort else {}),
+        })
         for cache_attempt in range(2):
             charge_model_call()
             charge = await ModelCharge.begin(model, messages, cap)
@@ -240,11 +294,7 @@ class BailianService:
             retry_plain = False
             try:
                 stream = await self.chat_client.chat.completions.create(
-                    model=model, messages=wire, temperature=temperature,
-                    stream=True, stream_options={"include_usage": True}, max_tokens=cap,
-                    timeout=model_request_timeout(),
-                    **({'response_format': {'type': 'json_object'}} if json_mode else {}),
-                    **({'reasoning_effort': reasoning_effort} if reasoning_effort else {}),
+                    messages=wire, timeout=model_request_timeout(), **params,
                 )
                 async for chunk in stream:
                     usage = getattr(chunk, 'usage', None) or usage
@@ -262,6 +312,7 @@ class BailianService:
                 completed = True
             except Exception as exc:
                 if cache_attempt == 0 and not output and has_cache_markers(wire) and cache_parameter_error(exc):
+                    record_cache_unsupported(model)
                     wire, retry_plain = messages, True
                 else:
                     raise
@@ -384,6 +435,7 @@ class BailianService:
             system_prompt: str,
             user_prompt: str,
             response_model: type[SchemaType],
+            model: str | None = None,
             reasoning_effort: str | None = None,
             enable_thinking: bool | None = None,
             validation_context: dict[str, Any] | None = None,
@@ -427,6 +479,7 @@ class BailianService:
                 json_mode=True,
                 max_output_tokens=max_output_tokens,
                 max_retries=max_retries, cache_reuse=cache_reuse,
+                **({"model": model} if model is not None else {}),
                 **({"output_token_limit": output_token_limit} if output_token_limit is not None else {}),
                 **({"reasoning_effort": reasoning_effort} if reasoning_effort is not None else {}),
                 **({"enable_thinking": enable_thinking} if enable_thinking is not None else {}),
@@ -593,10 +646,14 @@ class BailianService:
     async def _chat_retry(self, retry_limit=None, client=None, cache_reuse=False, **request_params):
         if 'max_completion_tokens' not in request_params:
             request_params.setdefault('max_tokens', settings.MODEL_MAX_OUTPUT_TOKENS)
+        if client is None:
+            request_params = self._completion_params(request_params)
         output_cap = request_params.get('max_completion_tokens', request_params.get('max_tokens'))
         original = request_params['messages']
         validate_model_input(original)
-        request_params['messages'] = cached_messages(original, model=request_params['model'], reuse=cache_reuse and client is None)
+        request_params['messages'] = cached_messages(
+            original, model=request_params['model'], reuse=cache_reuse and client is None and self.provider == 'bailian',
+        )
         retry_limit = settings.MODEL_MAX_RETRIES if retry_limit is None else retry_limit
         if retry_limit < 0:
             raise ValueError('max_retries 不能为负数')
@@ -622,6 +679,7 @@ class BailianService:
             except Exception as exc:
                 last_error = exc
                 if not cache_fallback and has_cache_markers(request_params['messages']) and cache_parameter_error(exc):
+                    record_cache_unsupported(request_params['model'])
                     request_params['messages'] = original
                     cache_fallback, retry_plain = True, True
                     continue
@@ -713,33 +771,33 @@ class BailianService:
         if self._chat_client is not None:
             await self._chat_client.close()
             self._chat_client = None
+        if self._mimo_chat_client is not None:
+            await self._mimo_chat_client.close()
+            self._mimo_chat_client = None
         if self._ocr_client is not None:
             await self._ocr_client.close()
             self._ocr_client = None
 
 
-# 🌟 修复点：替换为基于正则的稳健清洗逻辑
 def clean_json(content: str) -> str:
-    """提取模型返回内容中的 JSON 部分，忽略前后的废话。"""
+    """Extract the outer JSON value, preserving Markdown fences inside strings."""
     content = content.strip()
-
-    # 使用正则非贪婪匹配 ```json 和 ``` 之间的内容
-    match = re.search(r"```(?:json)?(.*?)```", content, re.DOTALL | re.IGNORECASE)
-    if match:
-        return match.group(1).strip()
-
-    # 如果没找到代码块，可能模型直接返回了纯 JSON，尝试寻找首尾的 {} 或 []
-    start_idx = content.find("{")
-    end_idx = content.rfind("}")
-    if start_idx != -1 and end_idx != -1 and end_idx > start_idx:
-        return content[start_idx:end_idx + 1]
-
-    start_idx_arr = content.find("[")
-    end_idx_arr = content.rfind("]")
-    if start_idx_arr != -1 and end_idx_arr != -1 and end_idx_arr > start_idx_arr:
-        return content[start_idx_arr:end_idx_arr + 1]
-
-    return content
+    if content.startswith(('{', '[')):
+        opening = 0
+    else:
+        fence = re.search(r'```(?:json)?\s*(?=[{\[])', content, re.IGNORECASE)
+        opening = fence.end() if fence is not None else content.find('{')
+        if opening < 0:
+            opening = content.find('[')
+        if opening < 0:
+            return content
+    try:
+        _, end = json.JSONDecoder().raw_decode(content, opening)
+    except (ValueError, RecursionError):
+        # Leave malformed JSON for schema validation. An inner object could be
+        # valid on its own even when the outer response is incomplete.
+        return content[opening:]
+    return content[opening:end]
 
 
 bailian_service = BailianService()

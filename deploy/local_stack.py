@@ -28,6 +28,7 @@ from deploy.gateway.configure_origin import allow_origin, normalize_origin  # no
 from dotenv import dotenv_values  # noqa: E402 -- bootstrap the repository import path
 
 LOCAL = ROOT / "deploy/.local/launcher"
+LOCAL_ORIGIN = "http://127.0.0.1:8080"
 PUBLIC_URL = re.compile(r"https://(?:[a-z0-9-]+\.)+cpolar\.(?:top|cn|io|com)\b")
 CONTAINERS = ("career-web-gateway", "career-milvus", "milvus-standalone", "career-milvus-minio", "career-milvus-etcd",
               "career-mcp-search-broker-1", "career-rabbitmq", "career-redis", "career-minio", "career-postgres")
@@ -187,12 +188,6 @@ def worker_status(path):
 
 def asr_worker_ready(path):
     return worker_status(path).get('service') == 'career-asr-v1'
-
-
-def tts_worker_ready(path):
-    status = worker_status(path)
-    return (status.get('ok') is True and status.get('ready') is True
-            and status.get('sample_rate') == 24000)
 
 
 def ocr_worker_ready(path):
@@ -460,11 +455,17 @@ class Stack:
         url = origin or self.state.get("public_url", "")
         return bool(PUBLIC_URL.fullmatch(url)) and ready_http(url + "/_stcore/health")
 
+    def cpolar_log_urls(self, record):
+        try:
+            with Path(record["log"]).open("rb") as log:
+                log.seek(max(0, log.seek(0, 2) - 65536))
+                urls = PUBLIC_URL.findall(log.read().decode(errors="replace"))
+        except FileNotFoundError:
+            return []
+        return list(dict.fromkeys(reversed(urls)))
+
     def cpolar_log_origin(self, record):
-        with Path(record["log"]).open("rb") as log:
-            log.seek(max(0, log.seek(0, 2) - 65536))
-            urls = PUBLIC_URL.findall(log.read().decode(errors="replace"))
-        for origin in reversed(list(dict.fromkeys(urls))):
+        for origin in self.cpolar_log_urls(record):
             if self.tunnel_online(origin):
                 return normalize_origin(origin)
         return None
@@ -511,10 +512,11 @@ class Stack:
         }}
         # cpolar reads its own account config. Do not pass application keys, or
         # expose its inspector outside the loopback interface.
-        region = os.environ.get("CAREER_CPOLAR_REGION", "cn")
+        region = (os.environ.get("CAREER_CPOLAR_REGION")
+                  or dotenv_values(ROOT / "backend/.env").get("CAREER_CPOLAR_REGION") or "cn")
         if not re.fullmatch(r"[a-z_]+", region):
-            raise StartError("CAREER_CPOLAR_REGION 格式错误，例如 cn、hk 或 us")
-        say("创建 cpolar HTTPS 隧道…")
+            raise StartError("CAREER_CPOLAR_REGION 格式错误，例如 cn、cn_top 或 hk")
+        say(f"创建 cpolar HTTPS 隧道（{region}）…")
         record = self.spawn("tunnel", ["cpolar", "http", "-daemon=off", "-processMode=single",
                                      "-log=stdout", "-log-level=INFO",
                                      "-inspect-addr=127.0.0.1:0", "-proto=https", "-tunnelName=career-web",
@@ -532,8 +534,18 @@ class Stack:
                 return True
             return False
 
-        self.wait(found, "cpolar 公网隧道（请确认 cpolar 账号已配置）", service="tunnel", timeout=90)
+        try:
+            self.wait(found, "cpolar 公网隧道", service="tunnel", timeout=45)
+        except StartError as exc:
+            if self.cpolar_log_urls(record):
+                raise StartError(f"cpolar 已分配 HTTPS 地址，但公网健康检查失败，日志：{record['log']}") from exc
+            raise
         return self.state["public_url"]
+
+    def use_local_after_tunnel_error(self, error):
+        say(f"公网入口暂不可用，本次继续使用本机入口。{error}")
+        self.stop_service("tunnel")
+        return LOCAL_ORIGIN
 
     def wait_port_free(self, port, timeout=8.0):
         deadline = time.monotonic() + timeout
@@ -656,7 +668,8 @@ class Stack:
     def start_local_models(self, config):
         """Start and check the configured local model services."""
         self.start_asr_worker(config)
-        self.start_tts_worker(config)
+        if 'tts_worker' in self.state['services']:
+            self.stop_service('tts_worker')  # Retire the previous eagerly loaded worker.
         self.start_ocr_worker(config)
         embedding = config.get('EMBEDDING_PROVIDER', 'bailian') == 'ollama'
         rerank = (config.get('RERANKER_PROVIDER', 'bge') == 'qwen'
@@ -705,31 +718,6 @@ class Stack:
         env = {'PATH': os.defpath, 'PYTHONUNBUFFERED': '1', 'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1'}
         self.ensure('asr_worker', command, ROOT, lambda: asr_worker_ready(path), lambda: runner_connected(path), env)
 
-    def start_tts_worker(self, config):
-        if str(config.get('TTS_RESIDENT_ENABLED', 'true')).lower() in ('false', '0', 'no'):
-            return
-        python = config.get('QWEN_TTS_PYTHON') or str(ROOT / 'deploy/.local/asr/venv/bin/python')
-        model = config.get('QWEN_TTS_MODEL_PATH') or str(
-            Path.home() / '.lmstudio/models/mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-4bit')
-        if not Path(python).is_file() or not (Path(model) / 'model.safetensors').is_file():
-            return
-        path = config.get('TTS_WORKER_SOCKET') or str(ROOT / 'deploy/.local/tts-worker.sock')
-        instruct = config.get('QWEN_TTS_INSTRUCTION')
-        if not instruct:
-            instruct = "语气平和稳定，吐字清晰干脆，句间衔接紧凑流畅。"
-        command = [python, str(ROOT / 'deploy/asr/synthesize.py'),
-                   '--model', model, '--serve', path,
-                   '--idle', str(config.get('TTS_RESIDENT_IDLE_SECONDS') or 7200),
-                   '--timeout', str(int(config.get('QWEN_TTS_TIMEOUT') or 300)),
-                   '--memory-mode', 'optimized' if str(
-                       config.get('QWEN_TTS_LOW_MEMORY', 'true')).lower() in ('true', '1', 'yes') else 'standard',
-                   '--instruct', instruct,
-                   '--lang-code', config.get('QWEN_TTS_LANG_CODE') or 'auto']
-        env = {'PATH': os.defpath, 'PYTHONUNBUFFERED': '1',
-               'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1'}
-        self.ensure('tts_worker', command, ROOT, lambda: tts_worker_ready(path),
-                    lambda: runner_connected(path), env)
-
     def start_ocr_worker(self, config):
         if str(config.get('OCR_RESIDENT_ENABLED', 'true')).lower() in ('false', '0', 'no'):
             return
@@ -777,12 +765,15 @@ class Stack:
         self.ensure("sandbox", [sys.executable, str(ROOT / "deploy/sandbox/start.py")], ROOT,
                     lambda: runner_ready(runner_socket), lambda: runner_connected(runner_socket), runner_env)
         self.start_frontend(auto_reload=auto_reload)
-        self.wait(lambda: ready_http("http://127.0.0.1:8080/_stcore/health"), "网关转发")
+        self.wait(lambda: ready_http(LOCAL_ORIGIN + "/_stcore/health"), "网关转发")
         if local_only:
             self.stop_service("tunnel")
-            origin = "http://127.0.0.1:8080"
+            origin = LOCAL_ORIGIN
         else:
-            origin = self.tunnel()
+            try:
+                origin = self.tunnel()
+            except StartError as exc:
+                origin = self.use_local_after_tunnel_error(exc)
         old_origins = (dotenv_values(ROOT / "backend/.env").get("CORS_ORIGINS") or "").split(",")
         allow_origin(origin)
         backend = self.state["services"].get("backend")
@@ -800,10 +791,15 @@ class Stack:
                 self.wait(lambda: login_origin_ready(origin), "登录来源校验")
             else:
                 raise StartError("手工启动的后端尚未加载新域名。请在原终端停止它，再运行 ./start.sh；未终止该进程")
-        if not local_only:
+        if origin != LOCAL_ORIGIN:
             say("等待公网入口连通…")
-            self.wait(lambda: ready_http(origin + "/_stcore/health"), "公网入口", service="tunnel" if self.state["services"].get("tunnel", {}).get("managed") else None, timeout=90)
-        sync_miniprogram_origin(origin)
+            service = "tunnel" if self.state["services"].get("tunnel", {}).get("managed") else None
+            try:
+                self.wait(lambda: self.tunnel_online(origin), "公网入口", service=service, timeout=15)
+            except StartError as exc:
+                origin = self.use_local_after_tunnel_error(exc)
+        if local_only or origin != LOCAL_ORIGIN:
+            sync_miniprogram_origin(origin)
         self.state["ready_at"] = datetime.now(UTC).isoformat()
         self.save()
         say("\n启动完成")
@@ -811,7 +807,7 @@ class Stack:
             say("开发模式已开启：Vue 前端保存后热更新，后端 app/*.py 保存后自动重启")
         say("本地页面：http://127.0.0.1:8501")
         say("统一入口：http://127.0.0.1:8080")
-        if not local_only:
+        if origin != LOCAL_ORIGIN:
             say(f"公网页面：{origin}")
         say(f"查看日志：./start.sh logs backend --follow\n日志目录：{self.logs}\n查看状态：./start.sh status\n停止服务：./start.sh stop")
 

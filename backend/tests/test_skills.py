@@ -31,7 +31,7 @@ from app.skills.registry import catalog, get_skill, instruction_block
 
 
 def test_catalog_is_discoverable_and_only_selected_instructions_load():
-    assert len(catalog()) == 7
+    assert len(catalog()) == 10
     summary = [item.summary() for item in catalog().values()]
     assert all('instructions' not in item for item in summary)
     skill = get_skill('tailor-resume')
@@ -136,7 +136,7 @@ async def test_owned_interview_context_and_chat_skill_lifecycle(db, monkeypatch)
     async with asyncio.timeout(20), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test',
             headers={'Authorization': 'Bearer ' + token}) as client:
         assert (await client.get('/api/chat/skills', headers={'Authorization': ''})).status_code == 401
-        assert len((await client.get('/api/chat/skills')).json()) == 7
+        assert len((await client.get('/api/chat/skills')).json()) == 10
         body = {'message': '帮我复盘面试回答', 'skill_id': 'interview-retrospective',
                 'skill_context_id': str(practice_id), 'stream': False}
         response = await client.post('/api/chat/completions', json=body)
@@ -392,7 +392,7 @@ async def test_mcp_search_results_populate_acceptance_reference_sources(monkeypa
     from app.skills.acceptance import SkillAcceptance
 
     monkeypatch.setattr(settings, 'CHAT_WEB_SEARCH_PROVIDER', 'mcp')
-    monkeypatch.setattr(settings, 'BAILIAN_CHAT_MODEL', 'glm-5.3')
+    monkeypatch.setattr(settings, 'BAILIAN_CHAT_MODEL', 'deepseek-v4.1-flash')
     monkeypatch.setattr(settings, 'MCP_ENABLED', True)
     monkeypatch.setattr(workflow.mcp_service, 'get_tools', lambda kind: [object()] if kind == 'search' else [])
 
@@ -607,3 +607,212 @@ async def test_match_context_offloads_full_resume_and_exposes_workspace_reader(m
     assert 'read_workspace_artifact' in tools and 'grep_workspace_artifact' in tools
     sliced = await tools['read_workspace_artifact'].ainvoke({'artifact_id': desc['artifact_id'], 'offset': max(0, len(full_resume) - 100), 'limit': 200})
     assert '基于 MCP 与 FastAPI' in sliced.get('content', '')
+
+
+@pytest.mark.asyncio
+async def test_public_knowledge_only_gateway_ignores_private_resumes_and_keeps_wiki(monkeypatch):
+    """绑定上下文开启 public_knowledge_only 时，search_career_knowledge 强制走公开知识+Wiki且不碰私人简历。"""
+    import json
+    from types import SimpleNamespace
+
+    from app.agents.workflow import get_chat_agent_tools
+    from app.core import database
+    from app.services import knowledge_service as ks_mod
+    from app.services import public_wiki as pw_mod
+
+    owner = uuid.uuid4()
+    public_doc_id = uuid.uuid4()
+    seen_search_args = []
+
+    async def fake_search(**kwargs):
+        seen_search_args.append(kwargs)
+        assert kwargs.get('public_only') is True
+        assert kwargs.get('document_type') == 'knowledge'
+        return [{
+            'document_id': str(public_doc_id),
+            'document_type': 'knowledge',
+            'content': '限流与降级应优先保护下游依赖，核心接口保留兜底返回。',
+            'source': 'hybrid_reranked',
+            'score': 0.88,
+            'rerank_score': 0.88,
+            'chunk_metadata': {'visibility': 'public'},
+        }]
+
+    async def fake_attach(_session, rows):
+        return rows
+
+    async def fake_wiki(_session, _query, *, max_pages, original=()):
+        return []
+
+    class FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return False
+
+        async def execute(self, *_):
+            return SimpleNamespace(all=lambda: [(public_doc_id, '108-限流与降级的决策顺序.md')])
+
+    monkeypatch.setattr(ks_mod.knowledge_service, 'search', fake_search)
+    monkeypatch.setattr(pw_mod.public_wiki_service, 'attach_wiki_metadata', fake_attach)
+    monkeypatch.setattr(pw_mod.public_wiki_service, 'search_wiki_context', fake_wiki)
+    monkeypatch.setattr(database, 'AsyncSessionLocal', lambda: FakeSession())
+
+    class InMemoryStore:
+        async def ensure(self, *_):
+            return None
+
+        async def reserve(self, *_, **__):
+            return uuid.uuid4()
+
+        async def finish(self, *_, **__):
+            pass
+
+        async def reject(self, *_, **__):
+            return None
+
+    skill = get_skill('tailor-resume')
+    evidence = ChatEvidence()
+    evidence.skill = {'id': skill.name}
+    evidence.gateway = ToolGateway(
+        owner,
+        store=InMemoryStore(),
+        allowed_tools=skill.tools,
+        public_knowledge_only=True,
+    )
+    tools = {t.name: t for t in get_chat_agent_tools(owner_id=str(owner), evidence=evidence, web_search=False)}
+    assert 'search_career_knowledge' in tools
+
+    # Even if the caller passes document_type='resume', gateway forces public knowledge only.
+    raw = await tools['search_career_knowledge'].ainvoke({'query': '限流降级怎么设计', 'document_type': 'resume'})
+    payload = json.loads(raw)
+    assert len(seen_search_args) == 1
+    assert payload['found'] is True
+    assert payload['references'][0]['chunk_metadata']['title'] == '108-限流与降级的决策顺序.md'
+
+
+@pytest.mark.asyncio
+async def test_learning_context_preview_and_scoped_prefetch_with_public_isolation(monkeypatch):
+    """learning_context/preview 支持学习计划与匹配记录并隔离跨用户访问；context_block 严格守预算。"""
+    from types import SimpleNamespace
+
+    from app.skills.context import learning_context, learning_context_preview
+
+    owner, other = uuid.uuid4(), uuid.uuid4()
+    plan_id = uuid.uuid4()
+    long_items = [
+        {'skill': f'专题{i}', 'priority': 'high', 'estimated_days': 5, 'reason': '详细原因' * 30, 'tasks': ['具体任务' * 25]}
+        for i in range(6)
+    ]
+    plan_row = SimpleNamespace(
+        id=plan_id,
+        owner_id=owner,
+        task_type='learning_plan',
+        status='completed',
+        created_at=datetime.now(UTC),
+        input_data={'available_weeks': 4, 'hours_per_week': 12},
+        result_data={
+            'target_role': 'AI Agent 后端研发',
+            'summary': '强化检索与异步任务' * 10,
+            'items': long_items,
+            'weekly_plan': [f'第 {i} 周安排：' + ('练习' * 40) for i in range(1, 5)],
+        },
+    )
+
+    class FakeSession:
+        def __init__(self, scalar_rows):
+            self._rows = iter(scalar_rows)
+
+        async def scalar(self, *_):
+            return next(self._rows, None)
+
+        async def commit(self):
+            return None
+
+    with pytest.raises(HTTPException) as denied:
+        await learning_context(FakeSession([None]), other, plan_id)
+    assert denied.value.status_code == 404
+
+    loaded = await learning_context(FakeSession([plan_row]), owner, plan_id)
+    assert loaded['learning_id'] == str(plan_id)
+    assert loaded['available_weeks'] == 4
+    bounded = context_block(loaded, max_bytes=1200)
+    assert len(bounded.encode('utf-8')) <= 1200
+
+    preview = await learning_context_preview(FakeSession([plan_row]), owner, plan_id)
+    assert preview['context_type'] == 'learning'
+    assert preview['available_weeks'] == 4 and preview['hours_per_week'] == 12
+    assert preview['item_count'] == 6
+
+
+@pytest.mark.asyncio
+async def test_public_only_retrieval_isolation_and_policy_normalization(monkeypatch):
+    """public_only=True 只编译/放行公开知识文档，并在网关策略层统一按 document_type='knowledge' 判定。"""
+    from types import SimpleNamespace
+
+    from sqlalchemy.dialects import postgresql
+
+    from app.services.knowledge_index import knowledge_index_service
+    from app.services.retrieval_access import readable_results
+
+    owner, pub_id, priv_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    compiled_sql = []
+
+    class RecordingSession:
+        def __init__(self, rows_seq):
+            self._seq = iter(rows_seq)
+
+        async def execute(self, stmt):
+            compiled_sql.append(str(stmt.compile(dialect=postgresql.dialect(), compile_kwargs={'literal_binds': False})))
+            rows = next(self._seq, [])
+            return SimpleNamespace(all=lambda r=rows: r, scalars=lambda r=rows: SimpleNamespace(all=lambda: r))
+
+    rows = await readable_results(
+        RecordingSession([[(pub_id, '公开指南.md', 'public')]]),
+        owner,
+        [
+            {'document_id': str(pub_id), 'content': '公开正文'},
+            {'document_id': str(priv_id), 'content': '私有简历正文'},
+        ],
+        public_only=True,
+    )
+    assert len(rows) == 1 and rows[0]['document_id'] == str(pub_id)
+    assert "documents.visibility = " in compiled_sql[0]
+    assert "documents.document_type = " in compiled_sql[0]
+
+    # public_only=True rejects non-knowledge document_type and skips private unready errors.
+    assert await knowledge_index_service._prepare_search(RecordingSession([]), owner, 'resume', public_only=True) == []
+    assert await knowledge_index_service._prepare_search(RecordingSession([[]]), owner, 'knowledge', public_only=True) == []
+
+    # Gateway policy normalizes document_type='knowledge' when public_knowledge_only=True.
+    class InMemoryStore:
+        async def ensure(self, *_):
+            return None
+
+        async def reserve(self, *_, **__):
+            return uuid.uuid4()
+
+        async def finish(self, *_, **__):
+            pass
+
+        async def reject(self, *_, **__):
+            return uuid.uuid4()
+
+    seen_args = []
+
+    async def fake_kb(query: str, document_type: str | None = None):
+        seen_args.append((query, document_type))
+        return {'references': [], 'wiki_pages': [], 'found': False, 'reused': False}
+
+    gateway = ToolGateway(owner, store=InMemoryStore(), allowed_tools={'search_career_knowledge'}, public_knowledge_only=True)
+    gateway.register(StructuredTool.from_function(coroutine=fake_kb, name='search_career_knowledge', description='kb'), provider='local')
+    gateway.knowledge_policy.finish_prefetch('分布式幂等', document_type='knowledge')
+
+    duplicate = await gateway.execute('search_career_knowledge', {'query': '分布式幂等'})
+    assert duplicate['error']['code'] == 'knowledge_query_rewrite_required'
+    assert seen_args == []
+
+    rewritten = await gateway.execute('search_career_knowledge', {'query': '支付超时幂等设计'})
+    assert rewritten.get('found') is False
+    assert seen_args == [('支付超时幂等设计', 'knowledge')]

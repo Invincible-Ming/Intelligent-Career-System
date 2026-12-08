@@ -17,11 +17,23 @@ interface MarkdownEnv {
   sourcesById: Map<string, Source>;
   citationsById: Map<string, Citation>;
   insideLink: boolean;
+  wikiLinks: boolean;
 }
 
 md.renderer.rules.text = (tokens, index, _options, env: MarkdownEnv) => {
-  const text = md.utils.escapeHtml(tokens[index].content);
-  if (env.insideLink || env.sourcesById.size === 0) return text;
+  let text = md.utils.escapeHtml(tokens[index].content);
+  if (env.insideLink) return text;
+  if (env.wikiLinks) {
+    text = text.replace(
+      /\[\[([a-zA-Z0-9][a-zA-Z0-9_-]{0,127})(?:\|([^\]]+))?\]\]/g,
+      (_raw, rawSlug: string, label?: string) => {
+        const slug = rawSlug.toLowerCase();
+        const display = (label || rawSlug).trim();
+        return `<button type="button" class="wiki-link" data-wiki-slug="${md.utils.escapeHtml(slug)}">${display}</button>`;
+      },
+    );
+  }
+  if (env.sourcesById.size === 0) return text;
   return text.replace(/\[S?([1-9]\d*)\]/g, (original, id: string) => {
     const source = env.sourcesById.get(id);
     if (!source) return original;
@@ -37,6 +49,13 @@ md.renderer.rules.text = (tokens, index, _options, env: MarkdownEnv) => {
 
 md.renderer.rules.link_open = (tokens, index, options, env, self) => {
   env.insideLink = true;
+  const href = tokens[index].attrGet("href") || "";
+  if (href.startsWith("#wiki:")) {
+    const slug = href.slice(6).replace(/[^a-zA-Z0-9_-]/g, "").toLowerCase();
+    tokens[index].attrSet("class", "wiki-link");
+    tokens[index].attrSet("data-wiki-slug", slug);
+    return self.renderToken(tokens, index, options);
+  }
   tokens[index].attrSet("target", "_blank");
   tokens[index].attrSet("rel", "noopener noreferrer");
   return self.renderToken(tokens, index, options);
@@ -59,13 +78,18 @@ md.renderer.rules.fence = (tokens, idx, options, env, self) => {
   return `<div class="code-block"><div class="code-block-bar"><span>${lang || "code"}</span><button type="button" class="copy-code" data-copy="1">复制</button></div>${codeHtml}</div>`;
 };
 
-export function renderMarkdown(text: string, sources: Source[] = []) {
+export function renderMarkdown(
+  text: string,
+  sources: Source[] = [],
+  options: { wikiLinks?: boolean } = {},
+) {
   const env: MarkdownEnv = {
     sourcesById: new Map(
       sources.map((source) => [String(source.citation_id).replace(/^S/, ""), source]),
     ),
     citationsById: new Map(),
     insideLink: false,
+    wikiLinks: Boolean(options.wikiLinks),
   };
   const html = DOMPurify.sanitize(md.render(text || "", env));
   const citations = Array.from(env.citationsById.values());

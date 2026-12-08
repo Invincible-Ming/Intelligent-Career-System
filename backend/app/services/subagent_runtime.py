@@ -157,7 +157,7 @@ class SubagentCoordinator:
         from langgraph.prebuilt import create_react_agent
 
         from app.agents.workflow import get_chat_agent_tools
-        from app.services.bailian import CreditModelCallback, ModelBudgetCallback
+        from app.services.bailian import CreditModelCallback, ModelBudgetCallback, bailian_service
 
         child_evidence = ChatEvidence()
         child_evidence.gateway = gateway
@@ -180,16 +180,13 @@ class SubagentCoordinator:
             }
 
         llm = ChatOpenAI(
-            api_key=settings.DASHSCOPE_API_KEY,
-            base_url=settings.BAILIAN_BASE_URL,
-            model=settings.BAILIAN_CHAT_MODEL,
+            **bailian_service.agent_model_kwargs(),
             temperature=0.2,
             timeout=min(settings.MODEL_TIMEOUT, 35.0),
             max_retries=0,
             max_tokens=1400,
             callbacks=[ModelBudgetCallback(), CreditModelCallback()],
             streaming=False,
-            **settings.chat_model_options,
         )
         agent = create_react_agent(llm, scoped_tools)
         system_msg = (

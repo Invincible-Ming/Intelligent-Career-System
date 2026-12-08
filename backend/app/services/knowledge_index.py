@@ -132,10 +132,12 @@ class KnowledgeIndexService:
             self._bm25_locks[key] = lock
         return lock
 
-    async def prepare_search(self, session, owner_id, document_type=None, *, require_complete=False):
+    async def prepare_search(self, session, owner_id, document_type=None, *, require_complete=False, public_only=False):
         from app.services.retrieval_trace import retrieval_stage
         async with retrieval_stage('index'):
-            return await self._prepare_search(session, owner_id, document_type, require_complete=require_complete)
+            return await self._prepare_search(
+                session, owner_id, document_type, require_complete=require_complete, public_only=public_only,
+            )
 
     async def _require_complete_indexes(self, session, owner_id, document_type):
         status = await self.status(session, owner_id, document_type)
@@ -144,12 +146,14 @@ class KnowledgeIndexService:
         if status["failed"]:
             raise KnowledgeIndexUnavailable("部分文件索引建立失败，请在知识库页面重试，或联系管理员检查模型额度与检索服务。")
 
-    async def _prepare_search(self, session, owner_id, document_type=None, *, require_complete=False):
+    async def _prepare_search(self, session, owner_id, document_type=None, *, require_complete=False, public_only=False):
+        if public_only and document_type not in (None, "knowledge"):
+            return []
         if require_complete:
             # Evaluation must not silently assess only a subset of its corpus.
             await self._require_complete_indexes(session, owner_id, document_type)
         signature = self.signature()
-        rows = (await session.execute(select(Document.id, Document.document_type, DocumentSearchIndex.updated_at).join(
+        rows = [] if public_only else (await session.execute(select(Document.id, Document.document_type, DocumentSearchIndex.updated_at).join(
             DocumentSearchIndex, DocumentSearchIndex.document_id == Document.id,
         ).where(
             Document.owner_id == owner_id, Document.status == "ready", DocumentSearchIndex.status == "ready",
@@ -167,6 +171,8 @@ class KnowledgeIndexService:
             # Public ready files count too. An unready private file cannot block
             # them, but a wholly unready requested scope is still an availability
             # error, not a claim that its contents have no matching passages.
+            if public_only:
+                return []
             if not require_complete:
                 await self._require_complete_indexes(session, owner_id, document_type)
         public_ids = {identifier for identifier, _, _ in published}
@@ -186,6 +192,8 @@ class KnowledgeIndexService:
                     ])
                 self._bm25_versions[PUBLIC_BM25_SCOPE] = public_version
         rows = [row for row in rows if row[0] not in public_ids]
+        if public_only:
+            return allowed_ids
         # Every backend process materializes each private owner partition separately.
         version = tuple(sorted((str(identifier), updated.isoformat()) for identifier, _, updated in rows))
         async with self._owner_lock(owner_id):
@@ -242,8 +250,8 @@ class KnowledgeIndexService:
                         await before_commit(session)
                     state.status = "ready"
                     state.error_message = None
-                    from app.services.document_publication import publish_if_requested
-                    await publish_if_requested(session, document, self.signature())
+                    from app.services.document_publication import sync_public_wiki_after_index
+                    await sync_public_wiki_after_index(session, document, self.signature())
             except (Exception, BudgetExceeded, InsufficientCredits) as exc:
                 failure = exc
                 state.status = "failed"
@@ -255,6 +263,9 @@ class KnowledgeIndexService:
                 operation_actor_is_admin.reset(actor_token)
             state.updated_at = datetime.now(UTC)
             await session.commit()
+            from app.services.task_events import publish_document_event
+
+            await publish_document_event(document.owner_id, document.id, "completed" if failure is None else "failed")
             if document_id is not None and failure is not None:
                 # Let RabbitMQ's durable execution policy decide whether/when to retry.
                 raise failure

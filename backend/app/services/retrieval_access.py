@@ -5,18 +5,28 @@ import uuid
 from sqlalchemy import select
 
 from app.core.models import Document, DocumentSearchIndex
-from app.services.document_access import readable_document_clause
+from app.services.document_access import public_document_clause, readable_document_clause
 
 
 async def readable_results(
-    session, owner_id, results, *, document_type=None, index_signature=None, allowed_document_ids=None
+    session,
+    owner_id,
+    results,
+    *,
+    document_type=None,
+    index_signature=None,
+    allowed_document_ids=None,
+    public_only: bool = False,
 ):
     ids = {uuid.UUID(row["document_id"]) for row in results}
     if not ids:
         return []
+    visibility_clause = public_document_clause() if public_only else readable_document_clause(owner_id)
     statement = select(Document.id, Document.filename, Document.visibility).where(
-        Document.id.in_(ids), readable_document_clause(owner_id), Document.status == "ready"
+        Document.id.in_(ids), visibility_clause, Document.status == "ready"
     )
+    if public_only:
+        statement = statement.where(Document.document_type == "knowledge")
     if allowed_document_ids is not None:
         statement = statement.where(Document.id.in_([uuid.UUID(str(i)) for i in allowed_document_ids]))
     if index_signature is not None:

@@ -19,7 +19,7 @@ from app.core.database import AsyncSessionLocal
 from app.core.execution_context import execution_context
 from app.core.limits import BudgetExceeded, invocation_budget
 from app.services.bailian import ModelServiceError, bailian_service, public_model_error
-from app.services.chat_evidence import ChatEvidence
+from app.services.chat_evidence import ChatEvidence, has_lookup_tools
 from app.services.chat_intent import IntentAnalysis
 from app.services.chat_lease import ChatLeaseLost
 from app.services.chat_stream import stream_agent_reply, stream_with_heartbeats
@@ -38,6 +38,8 @@ CHAT_INTERRUPTION_MESSAGES = {
     'lease_expired': '会话执行已超时，请重新载入聊天记录后重试。',
     'lease_renewal_failed': '暂时无法确认会话状态，本次回复已停止。请重新载入聊天记录后重试。',
     'total_timeout': '本次回复超过总耗时上限，请稍后重试。',
+    'operation_limit': '本次操作已达到调用次数上限，已保留已获取来源，请重试或缩小范围。',
+    'insufficient_credits': '当前可用积分不足，本次回复已停止。',
     'upstream_cancelled': '模型或工具调用意外中断，请稍后重试。',
     'client_disconnected': '连接已断开，请查看聊天记录后重试。',
     'request_cancelled': '本次回复已中断，请查看聊天记录后重试。',
@@ -134,6 +136,7 @@ async def stream_chat_with_persistence(*, owner_id, conversation_id, messages, t
     session_factory = session_factory or AsyncSessionLocal
     tool_factory = tool_factory or get_chat_agent_tools
     full_content = ''
+    skill_draft = None
     completed = False
     finish_reason = 'stop'
     evidence = evidence or ChatEvidence()
@@ -176,7 +179,7 @@ async def stream_chat_with_persistence(*, owner_id, conversation_id, messages, t
     async def plain_events():
         finish = {}
         async with aclosing(bailian_service.stream_messages(messages=messages, temperature=temperature,
-                max_output_tokens=settings.CHAT_MAX_OUTPUT_TOKENS, cache_reuse=len(messages) > 2,
+                max_output_tokens=settings.CHAT_MAX_OUTPUT_TOKENS, cache_reuse=len(messages) >= 2,
                 on_finish=lambda reason: finish.update(reason=reason), **settings.chat_model_options)) as tokens:
             async for token in tokens:
                 yield {'kind': 'delta', 'text': token}
@@ -187,18 +190,36 @@ async def stream_chat_with_persistence(*, owner_id, conversation_id, messages, t
             yield intent_event(conversation_id, intent_analysis, user_message_id)
         yield progress('preparing', '我在梳理问题，准备回答…')
         if prepare_messages is not None:
-            # Send headers and observable progress before prefetch. No tokens
-            # or claims of reading sources are fabricated while waiting.
+            # Send headers and observable progress before prefetch. Event-driven wakeup
+            # replaces tight polling while preserving SSE heartbeats.
+            prepare_wake = asyncio.Event()
+            previous_notify = evidence._notify
+            evidence._notify = prepare_wake.set
             preparing = asyncio.create_task(prepare_messages())
             heartbeat = time.monotonic()
-            while not preparing.done():
-                lease.check()
-                for frame in activity_events():
-                    yield frame
-                if time.monotonic() - heartbeat >= SSE_HEARTBEAT_SECONDS:
-                    yield ': keep-alive\n\n'
-                    heartbeat = time.monotonic()
-                await asyncio.wait({preparing}, timeout=PREPARE_POLL_SECONDS)
+            try:
+                while not preparing.done():
+                    lease.check()
+                    for frame in activity_events():
+                        yield frame
+                    if time.monotonic() - heartbeat >= SSE_HEARTBEAT_SECONDS:
+                        yield ': keep-alive\n\n'
+                        heartbeat = time.monotonic()
+                    prepare_wake.clear()
+                    wait_for_wake = asyncio.create_task(prepare_wake.wait())
+                    try:
+                        await asyncio.wait(
+                            {preparing, wait_for_wake},
+                            timeout=SSE_HEARTBEAT_SECONDS,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    finally:
+                        if not wait_for_wake.done():
+                            wait_for_wake.cancel()
+                            with anyio.CancelScope(shield=True):
+                                await asyncio.gather(wait_for_wake, return_exceptions=True)
+            finally:
+                evidence._notify = previous_notify
             messages = preparing.result()
             yield evidence_event(conversation_id, evidence, full_content)
             yield progress('organizing', '资料查找已结束，我在整理回答…')
@@ -233,20 +254,24 @@ async def stream_chat_with_persistence(*, owner_id, conversation_id, messages, t
                  if not research_sufficient and not prefetch_sufficient
                  and (not intent_analysis or intent_analysis.allow_tools) else [])
         stopped_reply = blocked_research_reply(evidence)
-        has_lookup_tools = any(
-            t.name in ('search_career_knowledge', 'search_web', 'fetch_web_page', 'delegate_research_subagents')
-            for t in tools
+        lookup_tools_ready = has_lookup_tools(tools, evidence.gateway)
+        user_prompt = ''
+        for msg in reversed(messages):
+            if msg.get('role') == 'user' and isinstance(msg.get('content'), str):
+                user_prompt = msg['content']
+                break
+        early_reply = (
+            evidence.acceptance.early_missing_material_reply(
+                has_lookup_tools=lookup_tools_ready,
+                reference_sources_count=len(evidence.sources),
+                selection=(evidence.skill or {}).get('selection'),
+                skill_context_status=getattr(evidence, 'skill_context_status', None),
+                web_search=web_search,
+                current_message=user_prompt,
+            )
+            if evidence.acceptance is not None
+            else None
         )
-        can_early_reply = (
-            not has_lookup_tools
-            and evidence.acceptance is not None
-            and not evidence.sources
-            and (evidence.skill or {}).get('selection') != 'automatic'
-            and evidence.acceptance.skill.name != 'interview-retrospective'
-            and getattr(evidence, 'skill_context_status', None) != 'found'
-            and not (evidence.acceptance.contract.profile == 'research-delivery-v1' and web_search)
-        )
-        early_reply = evidence.acceptance.missing_material_reply() if can_early_reply else None
         if early_reply and not stopped_reply:
             stopped_reply, evidence.acceptance_receipt = early_reply
         if stopped_reply:
@@ -285,20 +310,40 @@ async def stream_chat_with_persistence(*, owner_id, conversation_id, messages, t
         if not full_content.strip():
             raise ModelServiceError(code='empty_response')
         if evidence.acceptance and evidence.acceptance_receipt is None:
+            if not stopped_reply:
+                skill_draft = full_content
             yield progress('skill_acceptance', '我在核对原文依据和交付要求…')
+            phase_wake = asyncio.Event()
+            previous_phase_cb = getattr(evidence.acceptance, 'on_phase_change', None)
+            evidence.acceptance.on_phase_change = lambda _: phase_wake.set()
             reviewing = asyncio.create_task(evidence.acceptance.finish(full_content, messages, lease.check,
                                                                        finish_reason=finish_reason))
             phase = 'skill_acceptance'
             heartbeat = time.monotonic()
-            while not reviewing.done():
-                lease.check()
-                if evidence.acceptance.phase != phase:
-                    phase = evidence.acceptance.phase
-                    yield progress(phase, '我在修正不符合要求的内容…' if phase == 'skill_correction' else '我在复核修正后的回答…')
-                if time.monotonic() - heartbeat >= SSE_HEARTBEAT_SECONDS:
-                    yield ': keep-alive\n\n'
-                    heartbeat = time.monotonic()
-                await asyncio.wait({reviewing}, timeout=PREPARE_POLL_SECONDS)
+            try:
+                while not reviewing.done():
+                    lease.check()
+                    if evidence.acceptance.phase != phase:
+                        phase = evidence.acceptance.phase
+                        yield progress(phase, '我在修正不符合要求的内容…' if phase == 'skill_correction' else '我在复核修正后的回答…')
+                    if time.monotonic() - heartbeat >= SSE_HEARTBEAT_SECONDS:
+                        yield ': keep-alive\n\n'
+                        heartbeat = time.monotonic()
+                    phase_wake.clear()
+                    wait_for_phase = asyncio.create_task(phase_wake.wait())
+                    try:
+                        await asyncio.wait(
+                            {reviewing, wait_for_phase},
+                            timeout=SSE_HEARTBEAT_SECONDS,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    finally:
+                        if not wait_for_phase.done():
+                            wait_for_phase.cancel()
+                            with anyio.CancelScope(shield=True):
+                                await asyncio.gather(wait_for_phase, return_exceptions=True)
+            finally:
+                evidence.acceptance.on_phase_change = previous_phase_cb
             checked_content, evidence.acceptance_receipt = reviewing.result()
             if checked_content != full_content:
                 full_content = checked_content
@@ -311,7 +356,8 @@ async def stream_chat_with_persistence(*, owner_id, conversation_id, messages, t
             await lease.guard(session)
             assistant = await conversation_service.add_message(session=session, owner_id=owner_id,
                                                                conversation_id=conversation_id,
-                                                               role='assistant', content=full_content, metadata=metadata)
+                                                               role='assistant', content=full_content, metadata=metadata,
+                                                               skill_draft=skill_draft, draft_finish_reason=finish_reason)
         completed = True
         yield complete_event
         yield 'data: ' + json.dumps({'conversation_id': str(conversation_id), 'message_id': str(assistant.id),
@@ -335,8 +381,18 @@ async def stream_chat_with_persistence(*, owner_id, conversation_id, messages, t
             yield 'data: [DONE]\n\n'
         else:
             raise  # Disconnects and outer deadlines belong to the response/middleware.
-    except (BudgetExceeded, InsufficientCredits) as exc:
-        interrupted('insufficient_credits' if isinstance(exc, InsufficientCredits) else 'operation_limit')
+    except InsufficientCredits as exc:
+        interrupted('insufficient_credits')
+        metadata['interruption_message'] = str(exc)
+        yield 'data: ' + json.dumps({
+            'error': {'type': 'insufficient_credits', 'message': str(exc)},
+            'reply_stats': reply_metadata(started, billing_summary)['reply_stats'],
+        }, ensure_ascii=False) + '\n\n'
+        yield 'data: [DONE]\n\n'
+    except BudgetExceeded as exc:
+        interrupted('operation_limit')
+        if str(exc):
+            metadata['interruption_message'] = str(exc)
         raise
     except Exception as exc:
         error = lease_error(lease) if isinstance(exc, ChatLeaseLost) else public_model_error(exc)
@@ -369,8 +425,14 @@ async def stream_chat_with_persistence(*, owner_id, conversation_id, messages, t
                         if reviewing is not None and not reviewing.done():
                             reviewing.cancel()
                             await asyncio.gather(reviewing, return_exceptions=True)
-                        if (full_content or evidence.calls or (evidence.gateway and (evidence.gateway.plan or evidence.gateway.calls))) and not completed:
-                            if evidence.acceptance_receipt and evidence.acceptance_receipt['status'] == 'passed':
+                        if not completed and (
+                            full_content or evidence.calls
+                            or (evidence.gateway and (evidence.gateway.plan or evidence.gateway.calls))
+                            or metadata.get('interruption_reason') == 'insufficient_credits'
+                        ):
+                            if skill_draft is not None and evidence.acceptance_receipt is None:
+                                evidence.acceptance_receipt = evidence.acceptance.receipt('not_checked', ['interrupted'])
+                            elif evidence.acceptance_receipt and evidence.acceptance_receipt['status'] == 'passed':
                                 evidence.acceptance_receipt = {**evidence.acceptance_receipt, 'status': 'not_checked',
                                     'issues': [{'code': 'interrupted', 'label': '执行已中断，验收结果未完成交付'}]}
                             evidence.interrupt()
@@ -380,7 +442,8 @@ async def stream_chat_with_persistence(*, owner_id, conversation_id, messages, t
                                 await conversation_service.add_message(session=session, owner_id=owner_id,
                                                                        conversation_id=conversation_id,
                                                                        role='assistant', content=full_content,
-                                                                       metadata={**metadata, **evidence.snapshot(full_content), 'incomplete': True})
+                                                                       metadata={**metadata, **evidence.snapshot(full_content), 'incomplete': True},
+                                                                       skill_draft=skill_draft, draft_finish_reason=finish_reason)
                     finally:
                         if release_once:
                             await release_once()

@@ -81,6 +81,16 @@ def tool_payload(content):
     return {}
 
 
+def has_lookup_tools(tools, gateway=None) -> bool:
+    """Return True when tools can search beyond a match/learning public-only KB subset."""
+    public_only_kb = bool(getattr(gateway, 'public_knowledge_only', False))
+    return any(
+        t.name in ('search_web', 'fetch_web_page', 'delegate_research_subagents')
+        or (t.name == 'search_career_knowledge' and not public_only_kb)
+        for t in (tools or ())
+    )
+
+
 class ChatEvidence:
     def __init__(self):
         self.sources = []
@@ -102,6 +112,11 @@ class ChatEvidence:
         self.skill_context_status = None
         self.subagent_runs = []
         self.generated_artifacts = []
+        self._notify = None
+
+    def touch(self):
+        if self._notify is not None:
+            self._notify()
 
     def record_subagents(self, digests):
         for row in digests or []:
@@ -127,12 +142,12 @@ class ChatEvidence:
                 continue
             key = (webpage or identifier, hashlib.sha256(content.encode()).hexdigest())
             citation_id = self._source_keys.get(key)
+            meta = row.get('chunk_metadata') or {}
             if not citation_id and len(self.sources) < 30:
-                meta = row.get('chunk_metadata') or {}
                 citation_id = str(len(self.sources) + 1)
                 source = {
                     'citation_id': citation_id, 'document_id': identifier,
-                    'title': str(meta.get('title') or '未命名资料')[:300],
+                    'title': str(meta.get('source_filename') or meta.get('title') or '未命名资料')[:300],
                     'source': 'web' if webpage else 'local',
                     'visibility': 'public' if meta.get('visibility') == 'public' else 'private',
                     'document_type': str(row.get('document_type') or 'knowledge'),
@@ -148,8 +163,17 @@ class ChatEvidence:
                         source[field] = value
                 self.sources.append(source)
                 self._source_keys[key] = citation_id
+            if citation_id and meta.get('wiki_slug'):
+                # Hybrid retrieval can register the same document and excerpt first.
+                source = self.sources[int(citation_id) - 1]
+                if meta.get('source_filename'):
+                    source['title'] = str(meta['source_filename'])[:300]
+                source.setdefault('wiki_slug', str(meta['wiki_slug'])[:128])
+                if meta.get('wiki_title') and source['wiki_slug'] == meta['wiki_slug']:
+                    source.setdefault('wiki_title', str(meta['wiki_title'])[:200])
             clean = {k: v for k, v in row.items() if k != 'citation_id'}
             output.append({**clean, **({'citation_id': citation_id} if citation_id else {})})
+        self.touch()
         return output
 
     def observe(self, message, *, measure_time=True):
@@ -195,6 +219,7 @@ class ChatEvidence:
             if call['name'] == 'search_web' and isinstance(rows, list):
                 call['web_results'] = [{'title': str(row.get('title') or '网页来源')[:300], 'url': public_link(row.get('url'))}
                                        for row in rows[:5] if isinstance(row, dict) and public_link(row.get('url'))]
+        self.touch()
 
     def interrupt(self, status='interrupted'):
         for identifier, call in self.calls.items():

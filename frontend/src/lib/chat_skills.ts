@@ -1,6 +1,6 @@
 import type { Message, Row } from "./types";
 
-export type SkillContextType = "match" | "interview" | "";
+export type SkillContextType = "match" | "interview" | "learning" | "";
 
 export interface ResolvedSkillContext {
   id: string;
@@ -9,20 +9,25 @@ export interface ResolvedSkillContext {
 
 export const SKILL_ICONS: Record<string, string> = {
   "behavioral-interview-stories": "chat",
+  "career-strategy-diagnosis": "sparkles",
   "company-research": "career",
   "interview-retrospective": "refresh",
+  "learning-sprint-coach": "book",
   "project-interview": "mic",
   "resume-evidence-check": "check",
+  "system-design-drill": "target",
   "tailor-resume": "edit",
   "technical-fact-check": "search",
 };
 
-export const DEFAULT_SKILL_CONTEXT: Record<string, "match" | "interview"> = {
+export const DEFAULT_SKILL_CONTEXT: Record<string, "match" | "interview" | "learning"> = {
   "tailor-resume": "match",
   "resume-evidence-check": "match",
   "behavioral-interview-stories": "match",
   "project-interview": "match",
+  "career-strategy-diagnosis": "match",
   "interview-retrospective": "interview",
+  "learning-sprint-coach": "learning",
 };
 
 export const CONTEXT_STARTER_PROMPTS: Record<string, string> = {
@@ -36,6 +41,10 @@ export const CONTEXT_STARTER_PROMPTS: Record<string, string> = {
     "请结合本次岗位匹配绑定的简历与目标岗位，围绕核心项目帮我梳理可能被深挖的技术追问与答题思路。",
   "behavioral-interview-stories":
     "请结合本次岗位匹配绑定的简历经历，帮我整理可用于该岗位的 STAR 行为面试故事与待补充事实。",
+  "learning-sprint-coach":
+    "请结合本次学习计划或匹配差距，帮我把重点缺口拆解为本周可执行的冲刺任务、知识精读重点与自测验收标准。",
+  "career-strategy-diagnosis":
+    "请结合本次岗位匹配信息与我当前的求职阶段，帮我诊断投递卡点、策略取舍和近期止损调整动作。",
 };
 
 /** Return the linked context category declared by a skill or its static default. */
@@ -45,7 +54,9 @@ export function skillContextTypeFor(
 ): SkillContextType {
   const item = skills.find((sk) => sk.id === id);
   if (item) {
-    return item.context === "match" || item.context === "interview"
+    return item.context === "match" ||
+      item.context === "interview" ||
+      item.context === "learning"
       ? item.context
       : "";
   }

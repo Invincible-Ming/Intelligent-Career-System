@@ -338,16 +338,12 @@ async def analyze_intent(message: str, *, previous: BusinessIntent | None = None
                 result = await _jev_intent(message, previous)
                 if result is not None:
                     return result
-            model = settings.CHAT_INTENT_MODEL or settings.BAILIAN_CHAT_MODEL
-            options = (
-                {"reasoning_effort": "low"}
-                if model.strip().casefold().removeprefix("zhipu/") == "glm-5.3"
-                else {"enable_thinking": False}
-            )
+            model = settings.CHAT_INTENT_MODEL or settings.chat_model
             raw = await bailian_service.chat(
                 messages=[{"role": "system", "content": CHAT_INTENT_SYSTEM_PROMPT},
                           {"role": "user", "content": prompt_data(message=message, previous_intent=previous)}],
-                temperature=0, json_mode=True, model=model, max_output_tokens=320, max_retries=0, **options,
+                temperature=0, json_mode=True, model=model, max_output_tokens=320, max_retries=0,
+                enable_thinking=False,
             )
             labels = ModelIntent.model_validate_json(raw)
         return _decision(intents=labels.intents, risks=labels.risk_flags, confidence=labels.confidence, source="model")

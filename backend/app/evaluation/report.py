@@ -379,6 +379,8 @@ class ReportGenerator:
         design_label = {
             'retrieval_ablation': '统一 RAG 引用策略的四组检索消融',
             'rerank_ablation': '重排两组消融（Hybrid 与 Hybrid+重排）',
+            'wiki_ablation': '原文 Top-4 / 原文 Top-4＋按需 Wiki（总上限 4 条）',
+            'topk_ablation': 'Top-4 / Top-6 引用条数对照',
         }.get(report_data.get('experiment_design'), '策略评测或对照')
         return f"""
         <div class="header">
@@ -477,6 +479,10 @@ class ReportGenerator:
     ) -> str:
         """渲染指标对比。"""
 
+        design = report_data.get('experiment_design')
+        if design in {'wiki_ablation', 'topk_ablation'}:
+            return self._render_citation_comparison(report_data['wiki_comparison'], wiki=design == 'wiki_ablation')
+
         configs = report_data["configs"]
 
         metrics_html = ""
@@ -528,6 +534,34 @@ class ReportGenerator:
         </div>
         """
 
+    def _render_citation_comparison(self, comparison, *, wiki):
+        count = comparison['paired_cases']
+        title = 'Wiki 对照指标' if wiki else 'Top-4 / Top-6 对照指标'
+        wiki_column = '<th>触发 Wiki 的题数</th><th>合并的 Wiki 命中</th>' if wiki else ''
+
+        def ratio(numerator, denominator):
+            return f'{numerator / denominator:.2%}（{numerator}/{denominator}）' if denominator else '—'
+
+        def seconds(value):
+            return f'{value / 1000:.2f} 秒' if value is not None else '—'
+
+        rows = ''.join(f"<tr><th>{group['name']}</th><td>{ratio(group['evidence_hits'], count)}</td>"
+                       f"<td>{ratio(group['supported'], group['cited'])}</td><td>{seconds(group['p50_ms'])}</td>"
+                       f"<td>{seconds(group['p95_ms'])}</td>"
+                       + (f"<td>{group['wiki_queries']}</td><td>{group['merged_wiki_hits']}</td>" if wiki else '') + "</tr>"
+                       for group in comparison['groups'])
+        misses = ''.join(f"<li>{case.get('case_id') or ''} {case['query']} · {case.get('source_article') or ''}</li>"
+                         for case in comparison['missed_by_both'])
+        gained = '、'.join(filter(None, comparison.get('gained_evidence', []))) or '无'
+        lost = '、'.join(filter(None, comparison.get('lost_evidence', []))) or '无'
+        return f'''<section class="section"><h2 class="section-title">{title}</h2>
+            <p>共同成功题 {count}/{comparison['total_cases']}。引用准确性由模型核对摘录对对应说法的支持程度。
+            首字延迟使用同题共享的原文检索耗时，加上各组的证据准备与模型流式首字耗时。</p>
+            <table class="metrics-table"><thead><tr><th>方案</th><th>参考证据命中率</th><th>引用准确性</th>
+            <th>首字延迟 P50</th><th>首字延迟 P95</th>{wiki_column}</tr></thead><tbody>{rows}</tbody></table>
+            <p>变体补中的题：{gained}。变体丢失的题：{lost}。</p>
+            <details><summary>两组均未命中的题</summary><ul>{misses or '<li>无</li>'}</ul></details></section>'''
+
     def _render_detailed_results(
             self,
             report_data: dict[str, Any],
@@ -552,7 +586,8 @@ class ReportGenerator:
 
             results_html = ""
 
-            for result in config["results"][:50]:  # 限制显示前 50 个
+            results = config['results'] if 'wiki_comparison' in report_data else config['results'][:50]
+            for result in results:
                 status = result.get("status", "unknown")
 
                 if status == "success":
@@ -567,6 +602,11 @@ class ReportGenerator:
 
                 metrics = result.get("metrics") or result.get("completed_metrics", {})
                 metrics_html = ""
+                if comparison := result.get('wiki_comparison'):
+                    hit = '命中' if comparison['evidence_hit'] else '未命中'
+                    wiki_note = (f" · Wiki 合并 {comparison['merged_wiki_hits']} 条"
+                                 if report_data.get('experiment_design') == 'wiki_ablation' else '')
+                    metrics_html = f"<p>参考证据 {hit} · 首字 {comparison['ttft_ms'] / 1000:.2f} 秒{wiki_note}</p>"
 
                 if metrics:
                     if status != 'success':
@@ -622,7 +662,7 @@ class ReportGenerator:
                 results_html += f"""
                 <div class="test-result">
                     <div class="test-result-header">
-                        <div class="test-query">{result.get('query', 'N/A')}</div>
+                        <div class="test-query">{result.get('case_id') or ''} {result.get('query', 'N/A')}</div>
                         <span class="badge {badge_class}">{badge_text}</span>
                     </div>
                     <div class="test-metrics">

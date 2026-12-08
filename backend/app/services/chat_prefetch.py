@@ -5,6 +5,8 @@ import json
 import logging
 import math
 import re
+import unicodedata
+from difflib import SequenceMatcher
 
 from app.core.config import settings
 from app.core.limits import message_cost
@@ -16,6 +18,7 @@ logger = logging.getLogger(__name__)
 PREFETCH_INTENTS = frozenset({"career_advice", "knowledge_query", "technical_question"})
 DIRECT_ANSWER_INTENTS = frozenset({"career_advice", "technical_question"})
 _GENERIC_TERMS = frozenset({"帮我", "请你", "我想", "那我", "想找", "方面", "具体", "安排", "希望"})
+_MULTI_PART_QUESTION = re.compile(r'分别|对照|各自|(?:how|what)\b.{0,50}\band\b', re.I)
 
 
 def prefetch_covers_question(question, references):
@@ -64,8 +67,9 @@ def select_confident(results, *, min_score: float, keep_ratio: float, top_k: int
     return [row for _, row in kept[:top_k]]
 
 
-def cache_key(query, document_type=None):
-    return (' '.join(query.split()).casefold(), document_type)
+def cache_key(query, document_type=None, *, public_only=False):
+    key = (' '.join(query.split()).casefold(), document_type)
+    return (*key, True) if public_only else key
 
 
 def deduplicate_references(rows, *, top_k):
@@ -97,6 +101,124 @@ def select_chat_references(rows, *, min_score=None, keep_ratio=None, top_k=None)
     return deduplicate_references(selected, top_k=len(selected))
 
 
+def normalize_passage_text(text: str) -> str:
+    """Normalize whitespace and NFKC width for passage overlap detection."""
+    return ''.join(unicodedata.normalize('NFKC', text).split())
+
+
+def passages_overlap(left_text: str, right_text: str, *, prenormalized: bool = False) -> bool:
+    """Return True when two excerpts refer to overlapping spans of a document."""
+    left = left_text if prenormalized else normalize_passage_text(left_text)
+    right = right_text if prenormalized else normalize_passage_text(right_text)
+    if not left or not right:
+        return False
+    if left == right:
+        return True
+    shorter = min(len(left), len(right))
+    if shorter < 24:
+        return False
+    if right in left or left in right:
+        return True
+    return shorter >= 80 and (
+        SequenceMatcher(None, left, right, autojunk=False).find_longest_match().size >= shorter * .85
+    )
+
+
+def merge_wiki_references(rows, wiki_rows):
+    """Merge overlapping evidence within a file and keep the original retrieval rank."""
+    original = list(rows)
+    wiki_only = []
+    texts = [normalize_passage_text(row['content']) for row in original]
+    for wiki in wiki_rows:
+        identifier = wiki.get('document_id')
+        quote = normalize_passage_text(wiki['content'])
+        duplicate = next(
+            (
+                index
+                for index, row in enumerate(original)
+                if identifier and row.get('document_id') == identifier and passages_overlap(texts[index], quote, prenormalized=True)
+            ),
+            None,
+        )
+        if duplicate is None:
+            wiki_only.append(wiki)
+            continue
+        row = original[duplicate]
+        meta = dict(row.get('chunk_metadata') or {})
+        if not meta.get('wiki_slug'):
+            wiki_meta = wiki.get('chunk_metadata') or {}
+            meta.update({key: wiki_meta[key] for key in ('wiki_slug', 'wiki_title', 'source_filename') if key in wiki_meta})
+        original[duplicate] = {**row, 'chunk_metadata': meta}
+    return original, wiki_only
+
+
+def needs_wiki_evidence(question, rows, *, limit):
+    return (len(rows) < limit or bool(_MULTI_PART_QUESTION.search(question))
+            or not prefetch_covers_question(question, rows))
+
+
+def comparable_rerank_score(
+    score: float,
+    reference: float,
+    *,
+    min_ratio: float,
+    max_logit_drop: float,
+) -> bool:
+    """Compare calibrated rerank probabilities without saturation distortion near 1.0."""
+    if not (math.isfinite(score) and math.isfinite(reference)):
+        return False
+    if score < max(settings.CHAT_PREFETCH_MIN_SCORE, reference * min_ratio):
+        return False
+    if 0.0 < score < 1.0 and 0.0 < reference < 1.0:
+        if score >= 0.95 and max_logit_drop >= 2.0:
+            return True
+        p_cand = min(max(score, 1e-4), 0.995)
+        p_ref = min(max(reference, 1e-4), 0.995)
+        return math.log(p_cand / (1.0 - p_cand)) >= math.log(p_ref / (1.0 - p_ref)) - max_logit_drop
+    return True
+
+
+def limit_wiki_references(original, supplemental, *, limit):
+    """Allow Wiki to fill empty slots or replace at most one comparable original."""
+    if not supplemental:
+        return original[:limit], []
+    if len(original) < limit:
+        orig_scores = [float(item['rerank_score']) for item in original if item.get('rerank_score') is not None]
+        supp_scores = [float(item['rerank_score']) for item in supplemental if item.get('rerank_score') is not None]
+        if orig_scores or supp_scores:
+            baseline = max([*orig_scores, *supp_scores])
+            filtered = [
+                item for item in supplemental
+                if item.get('rerank_score') is None
+                or comparable_rerank_score(
+                    float(item['rerank_score']),
+                    baseline,
+                    min_ratio=settings.CHAT_PREFETCH_KEEP_RATIO,
+                    max_logit_drop=3.5,
+                )
+            ]
+        else:
+            filtered = list(supplemental)
+        wiki_count = min(len(filtered), limit - len(original))
+        return original, filtered[:wiki_count]
+    floor_score = original[limit - 1].get('rerank_score')
+    if floor_score is None:
+        return original[:limit - 1], supplemental[:1]
+    comparable = [
+        item for item in supplemental
+        if item.get('rerank_score') is not None
+        and comparable_rerank_score(
+            float(item['rerank_score']),
+            float(floor_score),
+            min_ratio=0.6,
+            max_logit_drop=1.2,
+        )
+    ]
+    if not comparable:
+        return original[:limit], []
+    return original[:limit - 1], comparable[:1]
+
+
 def reference_message(question, rows):
     """Source data stays in the user role, never concatenated into system rules."""
     return json.dumps({'question': question, 'references': [
@@ -106,8 +228,10 @@ def reference_message(question, rows):
          'content': row['content']} for row in rows]}, ensure_ascii=False, separators=(',', ':'))
 
 
-def reference_budget(system_prompt):
-    return settings.CHAT_CONTEXT_BUDGET - message_cost({'content': system_prompt}) - 32
+def reference_budget(system_prompt, *, context_budget=None):
+    if context_budget is None:
+        context_budget = settings.CHAT_CONTEXT_BUDGET
+    return context_budget - message_cost({'content': system_prompt}) - message_cost({'content': ''})
 
 
 def chat_retrieval_profile():
@@ -142,7 +266,15 @@ def fit_reference_message(question, rows, evidence, *, max_bytes, window='query'
     kept = []
     for row in rows:
         content = window_reference(row, question, window=window)['content']
-        low, high, best = 0, min(MAX_REFERENCE_CHARS, len(content)), None
+        max_len = min(MAX_REFERENCE_CHARS, len(content))
+        if not max_len:
+            continue
+        full_candidate = {**window_reference(row, question, max_chars=max_len, window=window), 'citation_id': '999'}
+        if len(reference_message(question, kept + [full_candidate]).encode('utf-8')) <= max_bytes:
+            if len(full_candidate['content']) >= min(80, len(row['content'].strip())):
+                kept.append(full_candidate)
+            continue
+        low, high, best = 0, max_len - 1, None
         while low <= high:
             count = (low + high) // 2
             candidate = {**window_reference(row, question, max_chars=count, window=window), 'citation_id': '999'}

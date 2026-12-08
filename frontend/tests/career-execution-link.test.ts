@@ -290,6 +290,59 @@ it("renders tailor-resume and resume-evidence-check skill links in completed mat
       query: { skill: "resume-evidence-check", context: "match-done" },
     }),
   );
+  expect(targets).toContain(
+    JSON.stringify({
+      path: "/chat",
+      query: { skill: "learning-sprint-coach", context: "match-done" },
+    }),
+  );
+  expect(targets).toContain(
+    JSON.stringify({
+      path: "/chat",
+      query: { skill: "career-strategy-diagnosis", context: "match-done" },
+    }),
+  );
+});
+
+it("renders learning-sprint-coach link in completed learning plan modal", async () => {
+  route.query.run = "plan-done";
+  vi.mocked(api).mockImplementation(async (path) =>
+    path === "/runs/plan-done"
+      ? {
+          run_id: "plan-done",
+          task_type: "learning_plan",
+          status: "completed",
+          display_title: "Agent 后端研发 · 学习计划",
+          result: { target_role: "Agent 后端研发", summary: "分四周补强", items: [] },
+        }
+      : [],
+  );
+  wrapper = mount(CareerView, {
+    global: {
+      stubs: {
+        RouterLink: {
+          props: ["to"],
+          template: '<a :data-to="JSON.stringify(to)"><slot /></a>',
+        },
+        Modal: {
+          props: ["title", "open", "payload"],
+          template:
+            '<section v-if="open" role="dialog"><slot :payload="payload" /></section>',
+        },
+        Report: true,
+      },
+    },
+  });
+  await flushPromises();
+  const targets = wrapper
+    .findAll('[role="dialog"] a')
+    .map((a) => a.attributes("data-to"));
+  expect(targets).toContain(
+    JSON.stringify({
+      path: "/chat",
+      query: { skill: "learning-sprint-coach", context: "plan-done" },
+    }),
+  );
 });
 
 it("confirms match record deletion in the in-app modal instead of native confirm", async () => {

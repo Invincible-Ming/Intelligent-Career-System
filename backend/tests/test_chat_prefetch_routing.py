@@ -6,9 +6,94 @@ from sqlalchemy import select
 
 from app.api import chat_api
 from app.core.config import settings
-from app.core.models import Document, Message, User
-from app.services import chat_delivery, tool_store
+from app.core.models import CreditEntry, CreditWallet, Document, Message, SkillDraft, User
+from app.services import chat_delivery, credits, tool_store
 from app.services.knowledge_service import knowledge_service
+from app.services.public_wiki import public_wiki_service
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stream', [False, True])
+async def test_skill_reply_saves_original_draft_and_acceptance_together(db, monkeypatch, stream):
+    owner = uuid.uuid4()
+    user = User(id=owner, username=owner.hex[:20], password_hash=uuid.uuid4().hex)
+    async with db() as session:
+        session.add(user)
+        await session.commit()
+
+    draft = '## 本周任务清单\n复现一次检索对照实验并记录结果。'
+    calls = []
+
+    async def answer(**_):
+        calls.append('generate')
+        return draft
+
+    async def stream_answer(**kwargs):
+        yield await answer()
+        kwargs['on_finish']('stop')
+
+    async def unexpected_review(**_):
+        pytest.fail('Missing headings should be handled locally')
+
+    monkeypatch.setattr(chat_api, 'AsyncSessionLocal', db)
+    monkeypatch.setattr(settings, 'CHAT_PREFETCH_ENABLED', False)
+    monkeypatch.setattr(settings, 'SKILL_ACCEPTANCE_ENABLED', True)
+    monkeypatch.setattr(chat_api, 'get_chat_agent_tools', lambda **_: [])
+    monkeypatch.setattr(chat_api.bailian_service, 'chat', answer)
+    monkeypatch.setattr(chat_api.bailian_service, 'stream_messages', stream_answer)
+    monkeypatch.setattr(chat_api.bailian_service, 'structured_chat', unexpected_review)
+    async with db() as session:
+        response = await chat_api._prepare_chat_response(chat_api.ChatRequest(
+            message='请帮我制定一份 Python 后端学习计划。', skill_id='learning-sprint-coach', stream=stream,
+        ), user, session)
+        if stream:
+            assert 'data: [DONE]\n\n' in [chunk async for chunk in response.body_iterator]
+
+    assert calls == ['generate']
+    async with db() as session:
+        reply = await session.scalar(select(Message).where(Message.role == 'assistant'))
+        assert reply.content == draft.replace('本周任务清单', '本周期任务清单')
+        assert reply.meta_data['skill_acceptance']['status'] == 'needs_revision'
+        snapshot = await session.get(SkillDraft, reply.id)
+        assert snapshot.content == draft and snapshot.finish_reason == 'stop'
+
+
+@pytest.mark.asyncio
+async def test_credit_refusal_precedes_retrieval_and_is_saved(db, monkeypatch):
+    owner = uuid.uuid4()
+    user = User(id=owner, username=owner.hex[:20], password_hash=uuid.uuid4().hex)
+    async with db() as session:
+        session.add(user)
+        await session.flush()
+        session.add(CreditWallet(user_id=owner, balance_units=1000, reserved_units=0))
+        await session.commit()
+
+    async def unexpected_call(*_args, **_kwargs):
+        pytest.fail('A low-balance reply must stop before retrieval or model calls')
+
+    monkeypatch.setattr(chat_api, 'AsyncSessionLocal', db)
+    monkeypatch.setattr(credits, 'AsyncSessionLocal', db)
+    monkeypatch.setattr(settings, 'CHAT_PREFETCH_ENABLED', True)
+    monkeypatch.setattr(chat_api.ToolGateway, 'execute', unexpected_call)
+    monkeypatch.setattr(chat_delivery.bailian_service, 'stream_messages', unexpected_call)
+    monkeypatch.setattr(chat_delivery, 'get_chat_mcp_agent', unexpected_call)
+    async with db() as session:
+        with credits.billing_scope(owner, 'chat'):
+            response = await chat_api._prepare_chat_response(
+                chat_api.ChatRequest(message='请查知识库里 Python 的并发资料。', stream=True), user, session,
+            )
+            chunks = [chunk async for chunk in response.body_iterator]
+
+    error = next(json.loads(chunk[6:]) for chunk in chunks if chunk.startswith('data: {"error"'))
+    assert error['error'] == {'type': 'insufficient_credits', 'message': str(credits.InsufficientCredits())}
+    assert error['reply_stats']['credits_used'] == 0
+    assert 'data: [DONE]\n\n' in chunks
+    async with db() as session:
+        reply = await session.scalar(select(Message).where(Message.role == 'assistant'))
+        assert reply.content == ''
+        assert reply.meta_data['incomplete'] is True
+        assert reply.meta_data['interruption_message'] == error['error']['message']
+        assert await session.scalar(select(CreditEntry)) is None
 
 
 @pytest.mark.asyncio
@@ -46,6 +131,11 @@ async def test_fitted_sources_use_one_plain_model_call(db, monkeypatch, stream, 
         model_calls.append(args)
         return '先练基础，再做项目并准备投递。[1][2]'
 
+    async def wiki_search(_session, _query, *, max_pages, original=()):
+        return [{'document_id': str(documents[0]), 'content': paragraphs[0][:40], 'source': 'public_wiki',
+                 'chunk_metadata': {'wiki_slug': 'agent-internship', 'wiki_title': 'Agent 实习准备',
+                                    'source_filename': '0.md'}}]
+
     async def stream_answer(**args):
         yield await answer(**args)
         args['on_finish']('stop')
@@ -68,8 +158,10 @@ async def test_fitted_sources_use_one_plain_model_call(db, monkeypatch, stream, 
     monkeypatch.setattr(chat_api, 'AsyncSessionLocal', db)
     monkeypatch.setattr(tool_store, 'AsyncSessionLocal', db)
     monkeypatch.setattr(settings, 'CHAT_PREFETCH_ENABLED', True)
-    monkeypatch.setattr(settings, 'BAILIAN_CHAT_MODEL', 'glm-5.3')
+    monkeypatch.setattr(settings, 'CHAT_LLM_PROVIDER', 'bailian')
+    monkeypatch.setattr(settings, 'BAILIAN_CHAT_MODEL', 'deepseek-v4.1-flash')
     monkeypatch.setattr(knowledge_service, 'search', search)
+    monkeypatch.setattr(public_wiki_service, 'search_wiki_context', wiki_search)
     monkeypatch.setattr(chat_api.bailian_service, 'chat', answer)
     monkeypatch.setattr(chat_api.bailian_service, 'stream_messages', stream_answer)
     monkeypatch.setattr(chat_api, 'get_chat_mcp_agent', unexpected_agent)
@@ -88,7 +180,8 @@ async def test_fitted_sources_use_one_plain_model_call(db, monkeypatch, stream, 
             assert response['content'] == '先练基础，再做项目并准备投递。[1][2]'
 
     assert searches == [question]
-    assert len(model_calls) == 1 and model_calls[0]['reasoning_effort'] == 'low'
+    assert len(model_calls) == 1
+    assert 'reasoning_effort' not in model_calls[0]
     prompt = model_calls[0]['messages']
     tools_data = prompt[0]['content'].rsplit('【本轮可用工具名称】', 1)[-1]
     assert json.loads(tools_data)['available_tools'] == []
@@ -101,6 +194,8 @@ async def test_fitted_sources_use_one_plain_model_call(db, monkeypatch, stream, 
         answer_row = await session.scalar(select(Message).where(Message.role == 'assistant'))
         assert answer_row.meta_data['knowledge_prefetch']['sufficient'] is not research
         assert len(answer_row.meta_data['tool_execution']) == 1
+        assert answer_row.meta_data['sources'][0]['wiki_slug'] == 'agent-internship'
+        assert answer_row.meta_data['sources'][0]['title'] == '0.md'
 
 
 @pytest.mark.asyncio

@@ -4,6 +4,7 @@ import json
 import uuid
 from collections import Counter
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -14,10 +15,12 @@ from app.evaluation import api
 from app.evaluation import runner as module
 from app.evaluation.checkpoint import EvaluationCheckpoint
 from app.evaluation.config import ExperimentConfig
+from app.evaluation.dataset import TestDataset as EvaluationDataset
 from app.evaluation.metrics import RAGAS_METRIC_NAMES
 from app.evaluation.runner import EvaluationRunner
 from app.evaluation.scope import EvaluationScope
 from app.evaluation.web_checkpoint import WebEvaluationFiles
+from app.services.chat_prefetch import chat_retrieval_profile
 from app.services.experiment_store import ExperimentStore
 
 
@@ -71,6 +74,78 @@ async def seeded(store, owner, config, *, status='running', identifier='experime
     await store.save(owner_id=owner, experiment_id=identifier, status={
         'status': status, 'progress': 0, 'checkpoint_enabled': True, 'experiment_name': config.experiment_name})
     return files
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('design', ['wiki_ablation', 'topk_ablation'])
+async def test_citation_report_pairs_original_retrieval_and_recovers_failed_judge(
+    local_models, monkeypatch, tmp_path, design,
+):
+    _store, owner, _scope, base, calls = local_models
+    policy = {**chat_retrieval_profile(), 'enable_reranker': True}
+    is_wiki = design == 'wiki_ablation'
+    groups = ([{'name': name, 'search': policy} for name in ('仅原文', '原文＋Wiki')] if is_wiki else
+              [{'name': f'Top-{k}', 'search': {**policy, 'top_k': k, 'reranker_top_k': k}} for k in (4, 6)])
+    config = ExperimentConfig(experiment_name='Citation test', test_dataset_path=base.test_dataset_path,
+        design=design, document_scope='public', case_limit=1, max_concurrency=1,
+        baseline=groups[0], variants=groups[1:])
+    raw_dataset = await asyncio.to_thread(Path(config.test_dataset_path).read_bytes)
+    case = EvaluationDataset.model_validate_json(raw_dataset).test_cases[0]
+    doc_id = str(uuid.uuid4())
+    scope = EvaluationScope(owner, (doc_id,), (doc_id,), ({'id': doc_id,
+        'file_sha256': case.metadata['source_sha256']},))
+
+    originals = [f'original {i}' for i in range(6)]
+    delivered = []
+
+    async def fake_raw(_executor, _scope, arm, _case):
+        calls['raw'] += 1
+        assert arm.name == ('仅原文' if is_wiki else 'Top-6')
+        return originals[:4] if is_wiki else originals
+
+    async def fake_wiki(*args):
+        calls['wiki'] += 1
+        return ['wiki']
+
+    async def fake_answer(_case, raw, wiki, *_args, **_kwargs):
+        delivered.append(raw)
+        calls['generate'] += 1
+        hit = bool(wiki) or len(raw) == 6
+        return {'answer': '引用回答 [1]', 'sources': [{'citation_id': '1', 'excerpt': '测试摘录'}],
+            'reference_count': 1, 'ttft_ms': 950 if hit else 900, 'evidence_hit': hit,
+            'cited_gold_evidence': hit, 'cited_ids': ['1'], 'wiki_hits': len(wiki), 'merged_wiki_hits': len(wiki)}
+
+    async def fake_judge(*args):
+        calls['judge'] += 1
+        if calls['judge'] == 1:
+            raise RuntimeError('fixture')
+        return {'1': True}, {'1': True}
+
+    async def wiki_digest(_scope):
+        return 'fixed'
+
+    monkeypatch.setattr(module, 'raw_context', fake_raw)
+    monkeypatch.setattr(module, 'wiki_context', fake_wiki)
+    monkeypatch.setattr(module, 'needs_wiki_evidence', lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(module, 'answer', fake_answer)
+    monkeypatch.setattr(module, 'score_citations', fake_judge)
+    monkeypatch.setattr(module, 'wiki_digest', wiki_digest)
+    monkeypatch.setattr(type(module.bailian_service), 'chat_client', property(lambda _self: None))
+    checkpoint = tmp_path / 'wiki-checkpoint.json'
+    runner = EvaluationRunner(config, owner_id=owner, scope=scope, checkpoint_path=checkpoint)
+    first = await runner.run()
+    assert first['wiki_comparison']['paired_cases'] == 0
+    assert delivered == [originals[:4], originals[:4] if is_wiki else originals]
+    assert calls == Counter(raw=1, wiki=int(is_wiki), generate=2, judge=1)
+    resumed = EvaluationRunner(config, owner_id=owner, scope=scope, checkpoint_path=checkpoint, resume_checkpoint=True)
+    result = await resumed.run()
+    assert calls == Counter(raw=1, wiki=int(is_wiki), generate=2, judge=2)
+    assert result['wiki_comparison']['paired_cases'] == 1
+    assert [group['evidence_hits'] for group in result['wiki_comparison']['groups']] == [0, 1]
+    assert [group['p95_ms'] for group in result['wiki_comparison']['groups']] == [900, 950]
+    html = module.ReportGenerator().generate(result)
+    assert ('Wiki 对照指标' if is_wiki else 'Top-4 / Top-6 对照指标') in html
+    assert '引用准确性' in html and '首字延迟 P95' in html
 
 
 @pytest.mark.asyncio

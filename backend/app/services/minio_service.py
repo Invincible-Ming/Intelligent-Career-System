@@ -66,6 +66,7 @@ class MinioService:
             filename: str,
             data: bytes,
             content_type: str = "application/octet-stream",
+            version: str | None = None,
     ) -> str:
         """
         上传文件并返回 MinIO Object Key。
@@ -80,7 +81,9 @@ class MinioService:
 
         safe_filename = sanitize_filename(filename)
         object_key = (
-            f"documents/{document_id}/{safe_filename}"
+            f"documents/{document_id}/{version}/{safe_filename}"
+            if version
+            else f"documents/{document_id}/{safe_filename}"
         )
 
         await asyncio.to_thread(

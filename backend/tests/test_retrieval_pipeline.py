@@ -237,6 +237,16 @@ def test_prefetch_caps_supplement_even_when_initial_search_found_references():
     assert policy.check({'query': 'Agent 实习 其他岗位'}) == 'knowledge_search_exhausted'
 
 
+def test_wiki_only_evidence_is_found_without_enabling_empty_result_rewrite():
+    policy = KnowledgeSearchPolicy()
+    policy.observe({'query': '混合检索怎么评测'}, {
+        'references': [],
+        'wiki_pages': [{'content': '核验过的原文证据'}],
+    })
+    assert policy.snapshot()['status'] == 'found'
+    assert not policy.snapshot()['can_rewrite']
+
+
 @pytest.mark.asyncio
 async def test_top_one_and_disabled_rerank_use_final_limit(monkeypatch):
     from app.services import hybrid_search as module

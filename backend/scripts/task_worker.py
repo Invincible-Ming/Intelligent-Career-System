@@ -22,6 +22,7 @@ from app.services.local_models import close_local_models
 from app.services.mcp_tools import mcp_service
 from app.services.preparations import preparation_store
 from app.services.redis_pool import close_pool
+from app.services.task_events import WorkerWakeupListener
 from app.services.task_runtime import TaskRuntime
 from app.services.task_store import task_store
 from app.services.task_workspace import workspace_store
@@ -57,37 +58,38 @@ async def run(ready_file=None):
     logger.info("后台排队及执行总上限=%s，单用户上限=%s", settings.TASK_MAX_OUTSTANDING,
                 settings.TASK_MAX_OUTSTANDING_PER_USER)
     try:
-        while not stopped.is_set():
-            try:
-                await task_store.recover()
+        async with WorkerWakeupListener() as wakeup:
+            while not stopped.is_set():
                 try:
-                    await preparation_store.advance_batch()
-                except Exception as exc:
-                    # A broken composite coordinator must not starve ordinary jobs.
-                    logger.warning("组合任务协调暂不可用（%s）", type(exc).__name__)
-                # One short-lived export per Worker. Does not consume model slots.
-                if not exports:
-                    claim = await workspace_store.claim_next()
-                    if claim:
-                        task = asyncio.create_task(export_workspace(claim))
-                        exports.add(task)
+                    await task_store.recover()
+                    try:
+                        await preparation_store.advance_batch()
+                    except Exception as exc:
+                        # A broken composite coordinator must not starve ordinary jobs.
+                        logger.warning("组合任务协调暂不可用（%s）", type(exc).__name__)
+                    # One short-lived export per Worker. Does not consume model slots.
+                    if not exports:
+                        claim = await workspace_store.claim_next()
+                        if claim:
+                            task = asyncio.create_task(export_workspace(claim))
+                            exports.add(task)
+                            task.add_done_callback(finished)
+                    while len(active) < settings.TASK_WORKER_CONCURRENCY and not stopped.is_set():
+                        claim = await task_store.claim_next()
+                        if claim is None:
+                            break
+                        task = asyncio.create_task(TaskRuntime(claim).execute())
+                        active.add(task)
                         task.add_done_callback(finished)
-                while len(active) < settings.TASK_WORKER_CONCURRENCY and not stopped.is_set():
-                    claim = await task_store.claim_next()
-                    if claim is None:
-                        break
-                    task = asyncio.create_task(TaskRuntime(claim).execute())
-                    active.add(task)
-                    task.add_done_callback(finished)
-                await asyncio.wait_for(stopped.wait(), settings.TASK_WORKER_POLL_SECONDS)
-            except TimeoutError:
-                pass
-            except Exception as exc:
-                logger.warning("后台队列暂不可用（%s），稍后继续领取", type(exc).__name__)
-                try:
-                    await asyncio.wait_for(stopped.wait(), settings.TASK_WORKER_POLL_SECONDS)
+                    await wakeup.wait(stopped, settings.TASK_WORKER_POLL_SECONDS)
                 except TimeoutError:
                     pass
+                except Exception as exc:
+                    logger.warning("后台队列暂不可用（%s），稍后继续领取", type(exc).__name__)
+                    try:
+                        await asyncio.wait_for(stopped.wait(), settings.TASK_WORKER_POLL_SECONDS)
+                    except TimeoutError:
+                        pass
     finally:
         if ready_file:
             ready_file.unlink(missing_ok=True)

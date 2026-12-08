@@ -99,6 +99,23 @@ async function page(path = "/interview/a?mode=text") {
   await flushPromises();
   return router;
 }
+it("keeps local TTS warm during an active voice interview and stops when it is paused", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  try {
+    await page("/interview/a?mode=voice");
+    const keepalives = () => vi.mocked(api).mock.calls.filter(([p]) => p.endsWith("/voice-keepalive"));
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(keepalives()).toHaveLength(1);
+    expect(keepalives()[0].slice(0, 2)).toEqual(["/interview-sessions/a/voice-keepalive", "POST"]);
+
+    await w.findAll("button").find((b) => b.text().includes("暂停面试"))!.trigger("click");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(keepalives()).toHaveLength(1);
+    expect(keepalives()[0][3]?.aborted).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
+});
 it("reinitializes the reused room and ignores late data from the previous interview", async () => {
   const late = deferred(),
     original = vi.mocked(api).getMockImplementation()!;
@@ -219,6 +236,89 @@ it("shows interview-retrospective link on completed mock interview report", asyn
   const link = w.findAll("a").find((a) => a.text().includes("去对话复盘本次面试"));
   expect(link).toBeDefined();
   expect(link!.attributes("href")).toContain("/chat?skill=interview-retrospective&context=prac-88");
+});
+
+it.each(["text", "voice"] as const)("can choose and redo a report question in %s mode", async (mode) => {
+  const selected = mode === "text" ? 1 : 2;
+  const originalPractice = {
+    ...practice("a"),
+    status: "completed",
+    question: null,
+    question_count: 2,
+    answered_count: 2,
+    turns: [
+      { number: 1, question: "解释检索融合", answer: "第一次只讲了向量召回", feedback: { score: 80 } },
+      { number: 2, question: "解释重排", answer: "第一次只介绍了模型", feedback: { score: 50 } },
+    ],
+    report: { score: 65, answered: 2, total: 2, improvements: [] },
+  };
+  const turn = originalPractice.turns[selected - 1];
+  const nextAnswer = "我的新回答补上了延迟的取舍";
+  const retry = {
+    ...practice("retry"),
+    question_count: 1,
+    question: { number: 1, text: turn.question },
+    retry: { session_id: "a", question_number: selected },
+    turns: [],
+  };
+  const completed = {
+    ...retry,
+    status: "completed",
+    question: null,
+    report: { score: 90, answered: 1, total: 1, improvements: [] },
+    retry_comparison: {
+      question: turn.question,
+      before_answer: turn.answer,
+      after_answer: nextAnswer,
+      points: [{
+        point: "说明延迟取舍",
+        before: { status: "missing", quote: "" },
+        after: { status: "covered", quote: "延迟的取舍" },
+      }],
+    },
+  };
+  const originalApi = vi.mocked(api).getMockImplementation()!;
+  vi.mocked(api).mockImplementation(async (...args) => {
+    switch (args[0]) {
+      case "/interview-sessions/a": return originalPractice;
+      case "/interview-sessions/a/retry-question":
+      case "/interview-sessions/retry": return retry;
+      case "/interview-sessions/retry/transcribe": return { text: nextAnswer };
+      default: return originalApi(...args);
+    }
+  });
+  vi.mocked(stream).mockImplementationOnce(async (_path, _body, receive) => {
+    receive({ type: "result", practice: completed });
+  });
+
+  const router = await page();
+  await w.findAll("button").find((button) => button.text() === "针对弱项继续练")!.trigger("click");
+  const dialog = w.get('[role="dialog"]');
+  const choices = dialog.findAll<HTMLInputElement>('input[type="radio"]');
+  expect(choices[0].element.checked).toBe(true);
+  expect(choices[0].element.value).toBe("2");
+  if (selected === 1) await choices[1].setValue(true);
+  await dialog.findAll("button").find((button) => button.text() === (mode === "text" ? "文字复练" : "语音复练"))!.trigger("click");
+  await flushPromises();
+  expect(api).toHaveBeenCalledWith("/interview-sessions/a/retry-question", "POST", {
+    request_id: expect.any(String), question_number: selected,
+  }, expect.any(AbortSignal));
+  expect(router.currentRoute.value.fullPath).toBe(`/interview/retry?mode=${mode}`);
+  expect(w.text()).toContain(turn.question);
+  expect(w.text()).not.toContain(turn.answer);
+
+  if (mode === "text") {
+    await w.get("textarea").setValue(nextAnswer);
+    await w.get("form").trigger("submit");
+  } else {
+    await w.findAll("button").find((button) => button.text().includes("回答完毕"))!.trigger("click");
+    expect(api).toHaveBeenCalledWith("/interview-sessions/retry/transcribe", "POST", expect.any(FormData), expect.any(AbortSignal));
+  }
+  await flushPromises();
+  expect(stream).toHaveBeenCalledWith("/interview-sessions/retry/answers/stream", expect.objectContaining({ answer: nextAnswer }), expect.any(Function), expect.any(AbortSignal));
+  expect(w.text()).toContain(turn.answer);
+  expect(w.text()).toContain(nextAnswer);
+  expect(w.text()).toContain("已补上");
 });
 
 it("confirms early finish in the in-app modal instead of native confirm", async () => {

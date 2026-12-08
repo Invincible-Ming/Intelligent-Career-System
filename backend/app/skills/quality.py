@@ -13,7 +13,7 @@ from app.core.limits import BudgetExceeded, InvocationBudget, invocation_budget
 from app.services.credits import InsufficientCredits
 from app.services.execution_manifest import capture_manifest, fingerprint
 from app.skills.acceptance import SkillAcceptance
-from app.skills.contracts import Source, anchor_issues, has_material, structure_issues
+from app.skills.contracts import Source, has_material, structure_issues
 from app.skills.registry import get_skill
 
 Decision = Literal['passed', 'needs_revision', 'needs_input', 'not_checked']
@@ -165,7 +165,7 @@ async def judge_draft(case):
         try:
             async with asyncio.timeout(settings.SKILL_ACCEPTANCE_TIMEOUT+1):
                 audit = await checker.review(case.draft, lambda: None)
-            anchors, _ = anchor_issues(case.draft, audit, checker.sources, skill.acceptance.profile)
+            anchors, _ = checker.check_anchors(case.draft, audit)
             issues = list(dict.fromkeys([*anchors, *audit.issues]))
             if not audit.material_sufficient:
                 status, issues = 'needs_input', list(dict.fromkeys(['missing_material', *issues]))

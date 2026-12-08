@@ -12,6 +12,8 @@ export interface Source {
   title: string;
   excerpt: string;
   url?: string;
+  wiki_slug?: string;
+  wiki_title?: string;
   section?: string;
   visibility?: string;
 }
@@ -25,6 +27,8 @@ export interface Message {
   reply_stats?: Row;
   created_at?: string;
   incomplete?: boolean;
+  interruption_reason?: string;
+  interruption_message?: string;
   configuration_changed?: boolean;
   reasoning?: string;
   progress?: Row;
